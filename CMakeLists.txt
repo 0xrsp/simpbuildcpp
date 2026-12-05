@@ -23,11 +23,33 @@ target_include_directories(sb_flags INTERFACE ${CMAKE_SOURCE_DIR}/src)
 add_library(sb_warnings INTERFACE)
 target_compile_options(sb_warnings INTERFACE /W4 -Wno-missing-field-initializers -Wno-unused-parameter)
 
-# libzcomms (git submodule). SB_ZCOMMS_DIR lets a worktree without the submodule checked out use another copy.
+# libzcomms (git submodule). It builds with simpbuild itself (libzcomms.sb), so the areas simpbuild needs are compiled
+# here directly, with the same flags (libzcomms.sb: zc_flags, Control Flow Guard on). SB_ZCOMMS_DIR lets a worktree
+# without the submodule checked out use another copy.
 set(SB_ZCOMMS_DIR ${CMAKE_SOURCE_DIR}/third_party/libzcomms CACHE PATH "libzcomms checkout")
-set(ZCOMMS_UI OFF CACHE BOOL "" FORCE)
-set(ZCOMMS_TESTS OFF CACHE BOOL "" FORCE)
-add_subdirectory(${SB_ZCOMMS_DIR} ${CMAKE_BINARY_DIR}/libzcomms EXCLUDE_FROM_ALL)
+add_library(zc_flags INTERFACE)
+target_compile_options(zc_flags INTERFACE /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus
+    /guard:cf)
+target_compile_definitions(zc_flags INTERFACE
+    _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+function(sb_zc_lib name)
+    cmake_parse_arguments(A "" "" "SRC;DEPS" ${ARGN})
+    add_library(${name} STATIC ${A_SRC})
+    target_include_directories(${name} PUBLIC ${SB_ZCOMMS_DIR}/include)
+    target_link_libraries(${name} PUBLIC ${A_DEPS} PRIVATE zc_flags sb_warnings)
+endfunction()
+foreach(area core text fs os net)
+    file(GLOB zc_${area}_src CONFIGURE_DEPENDS ${SB_ZCOMMS_DIR}/src/${area}/*.cpp ${SB_ZCOMMS_DIR}/src/${area}/*.c)
+endforeach()
+sb_zc_lib(zc_core SRC ${zc_core_src} DEPS kernel32 bcrypt)
+sb_zc_lib(zc_text SRC ${zc_text_src} DEPS zc_core)
+sb_zc_lib(zc_fs   SRC ${zc_fs_src}   DEPS zc_text zc_core advapi32 shell32 ole32 shlwapi)
+sb_zc_lib(zc_os   SRC ${zc_os_src}   DEPS zc_core advapi32 shell32 ole32 bcrypt dbghelp)
+sb_zc_lib(zc_net  SRC ${zc_net_src}  DEPS zc_core winhttp ws2_32 bcrypt crypt32 advapi32)
+sb_zc_lib(zc_test SRC ${SB_ZCOMMS_DIR}/src/test/test.cpp DEPS zc_core)
+foreach(area core text fs os net)
+    target_include_directories(zc_${area} PRIVATE ${SB_ZCOMMS_DIR}/src/${area})
+endforeach()
 
 # Core: everything but the exe's entry points, one directory per area (picked up by glob).
 file(GLOB SB_CORE_SRC CONFIGURE_DEPENDS src/sb/*.cpp src/cc/*.cpp src/cache/*.cpp src/os/*.cpp src/serve/*.cpp
@@ -41,8 +63,8 @@ target_link_libraries(simpbuild PRIVATE sb_core sb_flags sb_warnings)
 target_link_options(simpbuild PRIVATE /MANIFEST:NO)
 
 file(GLOB SB_TEST_SRC CONFIGURE_DEPENDS tests/*.cpp)
-add_executable(simpbuild-tests ${SB_TEST_SRC})
+add_executable(simpbuild-tests ${SB_TEST_SRC} ${SB_ZCOMMS_DIR}/src/test/test_main.cpp)
 target_include_directories(simpbuild-tests PRIVATE tests)
-target_link_libraries(simpbuild-tests PRIVATE sb_core zc_test_main sb_flags sb_warnings)
+target_link_libraries(simpbuild-tests PRIVATE sb_core zc_test sb_flags sb_warnings)
 add_dependencies(simpbuild-tests simpbuild)
 target_compile_definitions(simpbuild-tests PRIVATE SB_EXE="$<TARGET_FILE:simpbuild>")

@@ -590,7 +590,7 @@ bool mf_lower(Mf* m, Graph* g) {
         return mf_fail_plain(m, "path too long: %s", m->tools);
     for (u32 i = 0; i < m->targets.count; i++) {
         const Target* t = &m->targets.data[i];
-        if (t->kind == TK_FLAGS) continue;
+        if (t->kind == TK_FLAGS || !t->live) continue;
         if (!lower_target(&L, i)) return false;
         t = &m->targets.data[i];
         const char* n = t->name;
@@ -632,7 +632,8 @@ bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
         if (!m.root[0] || !m.build[0]) ok = mf_fail_plain(&m, "source root / build dir path too long");
         else if (!o->clang_cl || !m.tools[0]) ok = mf_fail_plain(&m, "no clang-cl path");
     }
-    if (ok) ok = mf_parse_file(&m, file, m.root, ~0u);
+    if (ok) ok = mf_parse_file(&m, file, m.root, ~0u, 0);
+    if (ok) ok = mf_mark_live(&m);
     if (ok && strcmp(m.config, "debug") && strcmp(m.config, "release")) {
         bool known = false;
         for (u32 i = 0; i < m.configs.count; i++) known |= !strcmp(m.configs.data[i].name, m.config);

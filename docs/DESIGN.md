@@ -283,22 +283,29 @@ inside a block, a line indented deeper than the block's first property line cont
 Blank and comment lines don't end a block.
 
 `$(...)` is expanded in every token (paths come out with forward slashes): `$(root)` source root, `$(build)` build
-dir, `$(config)`, `$(dir)` directory of the manifest file holding the token (for a variable: holding its `set`),
-`$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a `set` variable,
-`$$` a `$`. A whole unquoted `$(var)` token gives one value per value of the variable; inside a longer token the values
-are joined with spaces. Expansion happens after every manifest is read, so the last `set` of a name wins everywhere
-(an `import` line is expanded when read: variables set so far, no `$(out:...)`).
+dir, `$(config)`, `$(dir)` directory of the manifest file holding the token (for a variable: holding its `set` /
+`default`), `$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a
+variable, `$$` a `$`. A whole unquoted `$(var)` token gives one value per value of the variable; inside a longer token
+the values are joined with spaces. Expansion happens after every manifest is read, so the last `set` of a name wins
+everywhere, falling back to the last `default` when no `set` exists (`import` and `require` lines are expanded when
+read: variables set so far, no `$(out:...)`).
 
 Top-level statements:
 ```
 project <name>
-set <var> <value...>                       # variable (later `set` wins)
-cstd 11 | 17                               # default 11
-cxxstd 17 | 20 | 23                        # default 20
+set <var> <value...>                       # variable (later `set` wins over earlier `set` and any `default`)
+default <var> <value...>                   # default value used only when no `set` of <var> exists
+cstd 11 | 17                               # default 11 (project manifest only, forbidden in packages)
+cxxstd 17 | 20 | 23                        # default 20 (project manifest only, forbidden in packages)
 import <file.sb> [base <dir>]              # another manifest (path relative to this manifest's directory); its
                                            # relative paths resolve against <dir> (relative to this file's base dir;
                                            # default: the imported file's own directory); names are global; the same
                                            # file imported again with the same base is a no-op
+require <name> <dir>                       # package manifest <dir>/<name>.sb (base = <dir>, relative to this file's
+                                           # base dir): registered when the file is read before its statements run so
+                                           # the outermost manifest's dir wins for diamond deps; loaded at most once;
+                                           # its targets (and any it imports) are on demand — only lowered/built when
+                                           # reachable from a non-package target via `use`, `after`, or `$(out:...)`
 config <name>                              # adds to a configuration (debug / release are built in, see 10.3)
     <property lines>                       # include / sysinclude / defines / cflags / ldflags / syslibs, applied to
                                            # every compile / link of that config (first, before the target's)

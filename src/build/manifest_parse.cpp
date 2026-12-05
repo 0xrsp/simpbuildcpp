@@ -1,4 +1,4 @@
-// Manifest lexer and statement parser (DESIGN.md §10.2): logical lines, tokens, blocks, imports.
+// Manifest lexer and statement parser (DESIGN.md §10.2): logical lines, tokens, blocks, imports, packages.
 #include "build/manifest_internal.h"
 #include "os/os.h"
 #include "zc/fileio.h"
@@ -69,6 +69,7 @@ void mf_free(Mf* m) {
     vec_free(&m->lines);
     vec_free(&m->toks);
     vec_free(&m->vars);
+    vec_free(&m->pkgs);
     arena_free(&m->arena);
 }
 
@@ -267,7 +268,88 @@ static bool parse_import(Mf* m, u32 li) {
     }
     if (m->import_depth >= 32) return mf_fail(m, li, "imports nested too deep");
     m->import_depth++;
-    ok = mf_parse_file(m, path, base, li);
+    ok = mf_parse_file(m, path, base, li, f->pkg);
+    m->import_depth--;
+    return ok;
+}
+
+// ---- packages ----------------------------------------------------------------------------------------------------
+
+static i32 find_pkg(const Mf* m, const char* name) {
+    for (u32 i = 0; i < m->pkgs.count; i++)
+        if (!strcmp(m->pkgs.data[i].name, name)) return (i32)i;
+    return -1;
+}
+
+// `require <name> <dir>`: the name (a literal) and the package's absolute dir (relative to the file's base dir).
+static bool require_args(Mf* m, u32 li, const char** name, char* dir) {
+    const MLine* l = &m->lines.data[li];
+    if (l->ntok != 3 || m->toks.data[l->tok + 1].quoted || !valid_name(m->toks.data[l->tok + 1].s))
+        return mf_fail(m, li, "usage: require <name> <dir>   (loads <dir>/<name>.sb)");
+    *name = m->toks.data[l->tok + 1].s;
+    Vec<const char*> v = {};
+    m->in_import = true;
+    bool ok = mf_expand(m, li, l->tok + 2, 1, &v);
+    m->in_import = false;
+    if (ok && v.count != 1) ok = mf_fail(m, li, "require: one dir expected");
+    if (ok) {
+        path_absolute(v.data[0], m->files.data[l->file].base, dir, PATH_CAP);
+        if (!dir[0]) ok = mf_fail(m, li, "require: path too long");
+    }
+    vec_free(&v);
+    return ok;
+}
+
+// Registers every `require` of the file's lines [from, to) whose name isn't registered yet (an outer manifest's
+// registration wins). Two requires of one name with different dirs in the same file are an error.
+static bool register_requires(Mf* m, u32 file, u32 from, u32 to) {
+    for (u32 li = from; li < to; li++) {
+        const MLine* l = &m->lines.data[li];
+        if (l->is_prop || strcmp(m->toks.data[l->tok].s, "require") || m->toks.data[l->tok].quoted) continue;
+        const char* name;
+        char dir[PATH_CAP];
+        if (!require_args(m, li, &name, dir)) return false;
+        const i32 k = find_pkg(m, name);
+        if (k >= 0) {
+            const Pkg* p = &m->pkgs.data[k];
+            if (p->file_idx == file && !str_ieq(p->dir, dir))
+                return mf_fail(m, li, "package '%s' is already required from %s", name, p->dir);
+            continue;
+        }
+        char path[PATH_CAP];
+        if (snprintf(path, sizeof(path), "%s\\%s.sb", dir, name) >= (int)sizeof(path))
+            return mf_fail(m, li, "require: path too long");
+        Pkg* p = vec_push(&m->pkgs);
+        if (!p) return mf_fail(m, li, "out of memory");
+        *p = {name, mf_strdup(m, dir), mf_strdup(m, path), file, li, 0};
+    }
+    return true;
+}
+
+// A `require` statement: loads the package (once, from its registered dir).
+static bool parse_require(Mf* m, u32 li) {
+    const char* name;
+    char dir[PATH_CAP];
+    if (!require_args(m, li, &name, dir)) return false;
+    const i32 k = find_pkg(m, name);
+    if (k < 0) return mf_fail(m, li, "package '%s' isn't registered", name);     // can't happen
+    if (m->pkgs.data[k].loaded) return true;
+    m->pkgs.data[k].loaded = 1;
+    const Pkg p = m->pkgs.data[k];
+    // Imported by path already: the same file with the same base is the same package.
+    for (u32 i = 0; i < m->files.count; i++) {
+        if (!str_ieq(m->files.data[i].path, p.file)) continue;
+        if (str_ieq(m->files.data[i].base, p.dir)) return true;
+        return mf_fail(m, li, "%s is imported with another base dir", p.file);
+    }
+    if (!path_is_file(p.file)) {
+        const MLine* reg = &m->lines.data[p.line];
+        return mf_fail(m, li, "package '%s': %s not found (required at %s:%u; a git submodule not checked out? "
+                       "git submodule update --init)", name, p.file, m->files.data[reg->file].path, reg->line);
+    }
+    if (m->import_depth >= 32) return mf_fail(m, li, "imports nested too deep");
+    m->import_depth++;
+    const bool ok = mf_parse_file(m, p.file, p.dir, li, 1);
     m->import_depth--;
     return ok;
 }
@@ -316,17 +398,19 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
         const MTok* a = &m->toks.data[l.tok + 1];
         if (!strcmp(kw, "project")) {
             if (nargs != 1) return mf_fail(m, li, "usage: project <name>");
-        } else if (!strcmp(kw, "set")) {
-            if (nargs < 1) return mf_fail(m, li, "usage: set <var> <value...>");
+        } else if (!strcmp(kw, "set") || !strcmp(kw, "default")) {
+            if (nargs < 1) return mf_fail(m, li, "usage: %s <var> <value...>", kw);
             const char* name = a[0].s;
             if (!valid_name(name) || strchr(name, ':'))
                 return mf_fail(m, li, "bad variable name '%s'", name);
             if (!strcmp(name, "root") || !strcmp(name, "build") || !strcmp(name, "config") || !strcmp(name, "dir"))
                 return mf_fail(m, li, "$(%s) is built in", name);
             Var* v = vec_push(&m->vars);
-            *v = {name, li, l.tok + 2, nargs - 1};
+            *v = {name, li, l.tok + 2, nargs - 1, (u8)(kw[0] == 'd')};
         } else if (!strcmp(kw, "cstd") || !strcmp(kw, "cxxstd")) {
             const bool c = kw[1] == 's';
+            if (m->files.data[l.file].pkg)
+                return mf_fail(m, li, "%s belongs in the project's manifest, not in a package", kw);
             if (nargs != 1) return mf_fail(m, li, "usage: %s <version>", kw);
             const char* s = a[0].s;
             u32 val = (u32)atoi(s);
@@ -336,6 +420,8 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             (c ? m->cstd : m->cxxstd) = val;
         } else if (!strcmp(kw, "import")) {
             if (!parse_import(m, li)) return false;
+        } else if (!strcmp(kw, "require")) {
+            if (!parse_require(m, li)) return false;
         } else if (!strcmp(kw, "config")) {
             if (nargs != 1 || !valid_name(a[0].s)) return mf_fail(m, li, "usage: config <name>");
             i32 found = -1;
@@ -376,6 +462,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             t->name = a[0].s;
             t->kind = kind;
             t->windows = windows;
+            t->pkg = m->files.data[l.file].pkg;
             t->decl = li;
             blk_idx = (i32)m->targets.count - 1;
             blk_is_config = false;
@@ -386,7 +473,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
     return true;
 }
 
-bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line) {
+bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line, u8 pkg) {
     Vec<char> text = {};
     if (!file_read(path, &text)) {
         vec_free(&text);
@@ -399,11 +486,13 @@ bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line) {
     f->path = mf_strdup(m, path);
     f->dir = mf_strdup(m, dir);
     f->base = mf_strdup(m, base);
+    f->pkg = pkg;
     const u32 file = m->files.count - 1;
     const u32 first = m->lines.count;
     bool ok = lex_file(m, file, text.data ? text.data : "", text.count);
     vec_free(&text);
-    return ok && parse_statements(m, first, m->lines.count);
+    const u32 end = m->lines.count;
+    return ok && register_requires(m, file, first, end) && parse_statements(m, first, end);
 }
 
 }   // namespace sb

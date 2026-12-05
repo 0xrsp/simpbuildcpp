@@ -17,12 +17,16 @@ void push_unique(Vec<const char*>* v, const char* s) {
 
 static bool expand_tok(Mf* m, u32 line, const MTok* t, Vec<const char*>* out, u32 depth);
 
+// The last `set` of the name, else its last `default`.
 static const Var* find_var(const Mf* m, const char* name, u32 n) {
+    const Var* dflt = nullptr;
     for (u32 i = m->vars.count; i-- > 0;) {
         const Var* v = &m->vars.data[i];
-        if (strlen(v->name) == n && memcmp(v->name, name, n) == 0) return v;
+        if (strlen(v->name) != n || memcmp(v->name, name, n) != 0) continue;
+        if (!v->dflt) return v;
+        if (!dflt) dflt = v;
     }
-    return nullptr;
+    return dflt;
 }
 
 static void append_fwd(Vec<char>* b, const char* s) {
@@ -440,19 +444,109 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
     return ok;
 }
 
-bool mf_resolve(Mf* m) {
-    // Output paths first ($(out:x) anywhere), then commands (their outputs are valid sources), then the rest.
+// ---- liveness (packages) -----------------------------------------------------------------------------------------
+
+struct Live {
+    Mf* m;
+    Vec<u32> work;              // live targets whose references aren't scanned yet
+    Vec<u8> var_seen;           // per Mf::vars index
+};
+
+static void make_live(Live* L, u32 t) {
+    if (L->m->targets.data[t].live) return;
+    L->m->targets.data[t].live = 1;
+    vec_push(&L->work, t);
+}
+
+static void scan_text(Live* L, const char* s, u32 depth);
+
+// Every definition of a variable (not just the one that wins: over-approximating is safe).
+static void scan_var(Live* L, const char* name, u32 n, u32 depth) {
+    Mf* m = L->m;
+    if (depth > 16) return;
+    for (u32 i = 0; i < m->vars.count; i++) {
+        const Var* v = &m->vars.data[i];
+        if (L->var_seen.data[i] || strlen(v->name) != n || memcmp(v->name, name, n) != 0) continue;
+        L->var_seen.data[i] = 1;
+        for (u32 k = 0; k < v->count; k++) scan_text(L, m->toks.data[v->first + k].s, depth + 1);
+    }
+}
+
+// $(out:x) references in a token, directly or through variables.
+static void scan_text(Live* L, const char* s, u32 depth) {
+    while ((s = strstr(s, "$(")) != nullptr) {
+        const char* name = s + 2;
+        const char* close = strchr(name, ')');
+        if (!close) return;
+        const u32 n = (u32)(close - name);
+        if (n > 4 && memcmp(name, "out:", 4) == 0) {
+            char tn[256];
+            if (n - 4 < sizeof(tn)) {
+                memcpy(tn, name + 4, n - 4);
+                tn[n - 4] = 0;
+                const i32 t = mf_find_target(L->m, tn);
+                if (t >= 0) make_live(L, (u32)t);
+            }
+        } else {
+            scan_var(L, name, n, depth);
+        }
+        s = close + 1;
+    }
+}
+
+static bool scan_props(Live* L, const Vec<MProp>* props) {
+    Mf* m = L->m;
+    Vec<const char*> v = {};
+    bool ok = true;
+    for (u32 pi = 0; pi < props->count && ok; pi++) {
+        const MProp p = props->data[pi];
+        const MLine* l = &m->lines.data[p.line];
+        for (u32 k = p.first; k < l->tok + l->ntok; k++) scan_text(L, m->toks.data[k].s, 0);
+        if (p.kind != P_USE && p.kind != P_AFTER) continue;
+        v.count = 0;
+        ok = prop_values(m, &p, &v);
+        for (u32 i = 0; ok && i < v.count; i++) {
+            const i32 t = mf_find_target(m, v.data[i]);
+            if (t >= 0) make_live(L, (u32)t);      // unknown names: reported by resolve_target
+        }
+    }
+    vec_free(&v);
+    return ok;
+}
+
+bool mf_mark_live(Mf* m) {
+    Live L = {m, {}, {}};
+    for (u32 i = 0; i < m->vars.count; i++) vec_push(&L.var_seen, (u8)0);
     for (u32 i = 0; i < m->targets.count; i++)
-        if (m->targets.data[i].kind != TK_FLAGS && !out_path(m, i, m->targets.data[i].decl)) return false;
+        if (!m->targets.data[i].pkg) make_live(&L, i);
+    bool ok = true;
+    for (u32 i = 0; ok && i < m->configs.count; i++)
+        if (!strcmp(m->configs.data[i].name, m->config)) ok = scan_props(&L, &m->configs.data[i].props);
+    while (ok && L.work.count) {
+        const u32 t = L.work.data[--L.work.count];
+        ok = scan_props(&L, &m->targets.data[t].props);
+    }
+    vec_free(&L.work);
+    vec_free(&L.var_seen);
+    return ok;
+}
+
+bool mf_resolve(Mf* m) {
+    // Output paths first ($(out:x) anywhere), then commands (their outputs are valid sources), then the rest. Targets
+    // that aren't live (a package's, nothing uses them) are skipped: they're not part of this build.
+    for (u32 i = 0; i < m->targets.count; i++)
+        if (m->targets.data[i].live && m->targets.data[i].kind != TK_FLAGS && !out_path(m, i, m->targets.data[i].decl))
+            return false;
     for (u32 i = 0; i < m->targets.count; i++) {
         Target* t = &m->targets.data[i];
-        if (t->kind != TK_CMD) continue;
+        if (t->kind != TK_CMD || !t->live) continue;
         if (!resolve_target(m, &m->targets, i)) return false;
         t = &m->targets.data[i];
         if (!t->runs.count) return mf_fail(m, t->decl, "command '%s' has no `run`", t->name);
     }
     for (u32 i = 0; i < m->targets.count; i++)
-        if (m->targets.data[i].kind != TK_CMD && !resolve_target(m, &m->targets, i)) return false;
+        if (m->targets.data[i].live && m->targets.data[i].kind != TK_CMD && !resolve_target(m, &m->targets, i))
+            return false;
     for (u32 i = 0; i < m->configs.count; i++)
         if (!strcmp(m->configs.data[i].name, m->config) && !resolve_target(m, &m->configs, i)) return false;
     return true;

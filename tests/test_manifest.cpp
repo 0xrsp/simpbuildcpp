@@ -553,6 +553,113 @@ TEST(test_mf_imports, "manifest: imports with base dirs, global names") {
     graph_free(&l.g);
 }
 
+// ---- packages ----------------------------------------------------------------------------------------------------
+
+static bool named(const Loaded* l, const char* name) {
+    for (u32 i = 0; i < l->g.target_names.count; i++)
+        if (!strcmp(l->g.target_names.data[i], name)) return true;
+    return false;
+}
+
+// A package `libz` at <d>/<dir>: lib z (public define $(zflag), default ZDEFAULT), lib zui (needs the host's `gui`),
+// exe ztool.
+static void put_libz(const char* d, const char* dir) {
+    char f[CAP];
+    snprintf(f, sizeof(f), "%s/src/z.cpp", dir);
+    put(d, f, "");
+    snprintf(f, sizeof(f), "%s/src/ui.cpp", dir);
+    put(d, f, "");
+    snprintf(f, sizeof(f), "%s/libz.sb", dir);
+    put(d, f,
+        "default zflag ZDEFAULT\n"
+        "lib z\n"
+        "    src src/z.cpp\n"
+        "    public defines $(zflag)\n"
+        "lib zui\n"
+        "    src src/ui.cpp\n"
+        "    public use z gui\n"
+        "exe ztool\n"
+        "    src src/z.cpp\n");
+}
+
+TEST(test_mf_require, "manifest: require (outermost dir wins, once per name, on-demand targets, default)") {
+    char d[CAP];
+    proj("mf-require", d);
+    // libz: the app's copy at third/libz, plus a nested copy inside third/liby (a submodule of a submodule).
+    put_libz(d, "third/libz");
+    put_libz(d, "third/liby/third/libz");
+    put(d, "third/liby/src/y.cpp", "");
+    put(d, "third/liby/liby.sb",
+        "require libz third/libz\n"                     // its own submodule: overridden by the app's
+        "lib y\n"
+        "    src src/y.cpp\n"
+        "    public use z\n"
+        "    after ztool\n");                           // an exe of a package, reached by `after`
+    put(d, "main.cpp", "");
+    put(d, "simpbuild.sb",
+        "require liby third/liby\n"                     // before libz: the app's registration of libz still wins
+        "require libz third/libz\n"
+        "require libz third/libz\n"                     // again: a no-op
+        "set zflag ZAPP\n"
+        "exe app\n"
+        "    src main.cpp\n"
+        "    use y\n");
+    Loaded l;
+    load(&l, d);
+    LOAD_OK(l);
+    CHECK(edge(&l, "CC third/libz/src/z.cpp") != nullptr);
+    CHECK(edge(&l, "CC third/liby/third/libz/src/z.cpp") == nullptr);
+    CHECK(has(edge(&l, "CC main.cpp"), " -DZAPP"));      // `set` beats the package's `default`
+    CHECK(!has(edge(&l, "CC main.cpp"), "ZDEFAULT"));
+    CHECK(edge(&l, "CC third/libz/src/ui.cpp") == nullptr);     // zui: not used, not built, `gui` not needed
+    CHECK(named(&l, "app") && named(&l, "y") && named(&l, "z") && named(&l, "ztool") && !named(&l, "zui"));
+    CHECK(edge(&l, "LINK ztool.exe") != nullptr);
+    CHECK(l.g.manifest_files.count == 3);
+    graph_free(&l.g);
+
+    // Without the app's registration, liby's own nested copy is used; the default applies.
+    put(d, "simpbuild.sb",
+        "require liby third/liby\n"
+        "exe app\n"
+        "    src main.cpp\n"
+        "    use y\n");
+    load(&l, d);
+    LOAD_OK(l);
+    CHECK(edge(&l, "CC third/liby/third/libz/src/z.cpp") != nullptr);
+    CHECK(edge(&l, "CC third/libz/src/z.cpp") == nullptr);
+    CHECK(has(edge(&l, "CC main.cpp"), " -DZDEFAULT"));
+    graph_free(&l.g);
+
+    // Using zui without a `gui` target: the error points into the package.
+    put(d, "simpbuild.sb",
+        "require libz third/libz\n"
+        "exe app\n"
+        "    src main.cpp\n"
+        "    use zui\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "libz.sb:7: unknown target 'gui'"), "%s", l.err);
+    graph_free(&l.g);
+
+    // A package that isn't there (submodule not checked out).
+    put(d, "simpbuild.sb", "require libq third/libq\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "simpbuild.sb:1: package 'libq'") && strstr(l.err, "not found"), "%s", l.err);
+    graph_free(&l.g);
+
+    // Two dirs for one name in the same file.
+    put(d, "simpbuild.sb", "require libz third/libz\nrequire libz third/liby/third/libz\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "simpbuild.sb:2: package 'libz' is already required"), "%s", l.err);
+    graph_free(&l.g);
+
+    // A package can't set the project's language standards.
+    put(d, "third/libq/libq.sb", "cxxstd 17\n");
+    put(d, "simpbuild.sb", "require libq third/libq\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "libq.sb:1: cxxstd belongs in the project's manifest"), "%s", l.err);
+    graph_free(&l.g);
+}
+
 // ---- errors ------------------------------------------------------------------------------------------------------
 
 static void expect_error(const char* name, const char* text, const char* want_line, const char* want_msg) {

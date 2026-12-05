@@ -11,6 +11,18 @@ struct MFile {
     const char* path;           // absolute, normalized
     const char* dir;            // its directory ($(dir))
     const char* base;           // base dir for relative paths (top: the source root; import: `base` or dir)
+    u8 pkg;                     // loaded by `require` (or imported from such a file): its targets are on demand
+};
+
+// A `require`d package: the first registration of a name wins (DESIGN.md §10.2). Every `require` line of a file is
+// registered when the file is read, before its statements run, so the outermost manifest decides where it lives.
+struct Pkg {
+    const char* name;
+    const char* dir;            // absolute, normalized: the package's base dir
+    const char* file;           // <dir>/<name>.sb
+    u32 file_idx;               // Mf::files index of the registering file
+    u32 line;                   // MLine of the registering `require`
+    u8 loaded;
 };
 
 struct MTok {
@@ -71,6 +83,8 @@ struct Target {
     u8 manual;                  // opt-in target: omitted from default build (explicit target name still builds it)
     u8 out_state;               // 0 = out path not computed, 1 = computing ($(out:) cycle check), 2 = done
     u8 resolved;
+    u8 pkg;                     // declared in a package file: part of the build only when `live`
+    u8 live;                    // reachable from a non-package target (use / after / $(out:...)), or not a package's
     u32 decl;                   // MLine of the statement
     Vec<MProp> props;
     // Resolved (mf_resolve):
@@ -94,6 +108,7 @@ struct Var {
     u32 line;                   // MLine of the `set`
     u32 first;                  // first value token
     u32 count;
+    u8 dflt;                    // `default`: used only when no `set` of the name exists
 };
 
 struct Mf {
@@ -109,6 +124,7 @@ struct Mf {
     Vec<Target> targets;
     Vec<Target> configs;        // config blocks, merged by name
     Vec<Var> vars;
+    Vec<Pkg> pkgs;
     u32 cstd, cxxstd;
     u32 import_depth;
     bool in_import;             // expanding an import line: $(out:...) not allowed
@@ -124,8 +140,9 @@ bool mf_fail(Mf* m, u32 line, const char* fmt, ...) PRINTF_FMT(3, 4);
 // "<message>" (no position) into m->err; returns false.
 bool mf_fail_plain(Mf* m, const char* fmt, ...) PRINTF_FMT(2, 3);
 i32 mf_find_target(const Mf* m, const char* name);
-// Reads `path` (absolute) and everything it imports. base = base dir for its relative paths.
-bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line);
+// Reads `path` (absolute) and everything it imports / requires. base = base dir for its relative paths; pkg = a
+// package file (or imported from one).
+bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line, u8 pkg);
 void mf_free(Mf* m);
 
 // ---- globs (manifest_glob.cpp) -----------------------------------------------------------------------------------
@@ -142,7 +159,10 @@ bool glob_expand(Arena* a, const char* pat, Vec<const char*>* out, char* err, u3
 bool mf_expand(Mf* m, u32 line, u32 first, u32 count, Vec<const char*>* out);
 // Absolute normalized path of `s` relative to the base dir of line's file. False (err) when it doesn't fit.
 bool mf_path(Mf* m, u32 line, const char* s, char* out, u32 cap);
-// Computes every target's properties (out paths, sources, flags, uses). Call once after parsing.
+// Marks the targets that are part of the build: every non-package target, then whatever they reach through use /
+// after / $(out:...) (also through variables), transitively. Call once after parsing, before mf_resolve.
+bool mf_mark_live(Mf* m);
+// Computes every live target's properties (out paths, sources, flags, uses). Call once after parsing.
 bool mf_resolve(Mf* m);
 // Compile-side usage requirements of a target (own items, then those of its uses, transitively over public uses).
 struct CompileReqs {
