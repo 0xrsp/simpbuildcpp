@@ -1,6 +1,7 @@
 // clang-cl command lines (args.h): response files, classification, key material, the command actually run.
 // Option forms below were checked against clang-cl 23.1.5 (`clang-cl -### ...`):
-//   - joined only: /Fo<x> /Fd<x> (a separate "-Fo x" makes x an input), /FA /Fa /Fe /Fi /Fp /Fm /Yc /Yu.
+//   - joined only: /Fo<x> /Fd<x> (a separate "-Fo x" makes x an input), /FA /Fa /Fe /Fi /Fp /Fm /Yc /Yu ("/Yc x"
+//     = /Yc without a header (#pragma hdrstop mode) + input x; "/Fp x" = empty /Fp + input x).
 //   - joined or separate: /D /U /I /FI /imsvc /external:I /o /Tc /Tp /Fo: /Fe: /Fa: /Fi: /Fp: /winsysroot
 //     /vctoolsdir /vctoolsversion /winsdkdir /winsdkversion /diasdkdir /sourceDependencies, -x; separate: -Xclang
 //     -mllvm -target -resource-dir -vfsoverlay -Xlinker.
@@ -13,6 +14,8 @@
 //   - /TC /TP: any extension compiles as C / C++; -x c / -x c++ before the source beats them. Without either the
 //     extension decides, case-sensitively (.c = C; .C .cc .CC .cp .cpp .CPP .cxx .CXX .c++ .C++ = C++; .Cpp is a
 //     linker input).
+//   - PCH: /Fp<x> /Fp:<x> /Fp: <x>, last one wins, ".pch" appended when the file name has no extension (a value
+//     ending in a separator gives "<dir>\.pch"). /Yc beats /Yu when both are given; /Y- turns both off.
 //   - @file: relative to the cwd (nested ones too), expanded anywhere (also after "--"); a missing one is left as
 //     a literal input by clang-cl (we report an error instead: passthrough).
 #include "cc/args.h"
@@ -236,6 +239,9 @@ struct Parse {
     const char* mf;
     const char* mt;
     u32 n_mt;
+    u32 n_yc, n_yu;         // /Yc[hdr] /Yu[hdr]
+    bool y_minus;           // /Y-
+    const char* fp;         // last /Fp value (null = none)
 };
 
 void nc(Parse* p, const char* fmt, ...) PRINTF_FMT(2, 3);
@@ -285,7 +291,11 @@ void option_value(Parse* p, const char* o, const char* v, u32 oi, u32 vi) {
     if (!strcmp(o, "o") || !strcmp(o, "Fo:")) return set_obj(p, v, oi, vi);
     if (!strcmp(o, "Tc") || !strcmp(o, "Tp")) return nc(p, "/%s<file>", o);
     if (!strcmp(o, "x")) return set_x(p, v);
-    if (!strcmp(o, "Fe:") || !strcmp(o, "Fa:") || !strcmp(o, "Fi:") || !strcmp(o, "Fp:")) return nc(p, "/%s", o);
+    if (!strcmp(o, "Fp:")) {
+        p->fp = v;
+        return;
+    }
+    if (!strcmp(o, "Fe:") || !strcmp(o, "Fa:") || !strcmp(o, "Fi:")) return nc(p, "/%s", o);
     if (starts(o, "sourceDependencies")) return nc(p, "/%s", o);
     if (!strcmp(o, "Xclang")) return check_xclang(p, v);
 }
@@ -310,11 +320,16 @@ void option_joined(Parse* p, const char* o, u32 i) {
         set_obj(p, o + 1, i, i);
     } else if (starts(o, "x")) {
         set_x(p, o + 1);
-    } else if (starts(o, "FA") || starts(o, "Fa") || starts(o, "Fe") || starts(o, "Fm") || starts(o, "Fi") ||
-               starts(o, "Fp")) {
+    } else if (starts(o, "Fp")) {
+        p->fp = o + (starts(o, "Fp:") ? 3 : 2);
+    } else if (starts(o, "FA") || starts(o, "Fa") || starts(o, "Fe") || starts(o, "Fm") || starts(o, "Fi")) {
         nc(p, "/%.2s", o);
-    } else if (starts(o, "Yc") || starts(o, "Yu") || !strcmp(o, "Y-")) {
-        nc(p, "/%.2s (PCH)", o);
+    } else if (starts(o, "Yc")) {
+        p->n_yc++;
+    } else if (starts(o, "Yu")) {
+        p->n_yu++;
+    } else if (!strcmp(o, "Y-")) {
+        p->y_minus = true;
     } else if (!strcmp(o, "E") || !strcmp(o, "EP") || !strcmp(o, "P") || !strcmp(o, "Zs") ||
                !strcmp(o, "fsyntax-only") || !strcmp(o, "emit-ast") || !strcmp(o, "###") ||
                !strcmp(o, "fdriver-only")) {
@@ -388,6 +403,28 @@ bool ext_is(const char* ext, const char* const* list, u32 n) {
     return false;
 }
 
+// PCH classification (DESIGN.md §9.2), after everything else: sets a->pch only when the command is otherwise
+// cacheable.
+void finish_pch(Parse* p) {
+    CcArgs* a = p->a;
+    if (p->y_minus) return nc(p, "/Y- (PCH)");
+    if (!p->n_yc && !p->n_yu && !p->fp) return;
+    if (p->n_yc && p->n_yu) return nc(p, "/Yc with /Yu");
+    if (p->n_yc + p->n_yu > 1) return nc(p, "%u /Yc / /Yu", p->n_yc + p->n_yu);
+    if (!p->n_yc && !p->n_yu) return nc(p, "/Fp without /Yc or /Yu");
+    if (!p->fp) return nc(p, "%s without /Fp", p->n_yc ? "/Yc" : "/Yu");
+    const char* fp = p->fp;
+    const char* name = file_part(fp);
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return nc(p, "/Fp%s", fp);
+    char path[PATH_CAP];
+    const int n = snprintf(path, sizeof(path), strchr(name, '.') ? "%s" : "%s.pch", fp);
+    if (n < 0 || (u32)n >= sizeof(path)) return nc(p, "PCH path too long");
+    if (!a->cacheable) return;
+    strcpy_s(a->pch_path, path);
+    a->pch = p->n_yu ? PCH_USE : PCH_CREATE;
+    if (a->pch == PCH_CREATE) nc(p, "/Yc (PCH create)");
+}
+
 void finish(Parse* p) {
     CcArgs* a = p->a;
     if (p->stop) return;
@@ -443,7 +480,8 @@ void finish(Parse* p) {
         strcpy_s(a->depfile, p->mf);
         if (p->mt) strcpy_s(a->dep_target, p->mt);
     }
-    if (a->cacheable) a->src_index = p->src;
+    finish_pch(p);
+    if (a->cacheable || a->pch == PCH_CREATE) a->src_index = p->src;
 }
 
 // The "--" right before the source, if any (after "--" everything is an input, so with exactly one source the
@@ -523,7 +561,7 @@ bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, cha
         option_joined(&p, o, i);
     }
     finish(&p);
-    if (!a->cacheable) a->src_index = -1;
+    if (!a->cacheable && a->pch != PCH_CREATE) a->src_index = -1;
     return true;
 }
 
@@ -540,7 +578,8 @@ void cc_free(CcArgs* a) {
 static u32 path_option_prefix(const char* s) {
     static const char* const PREFIXES[] = {
         "/external:I", "-external:I", "-clang:-isystem", "/clang:-isystem", "-clang:-I", "/clang:-I",
-        "-imsvc", "/imsvc", "-isystem", "-I", "/I", "/FI", "-FI", "/Fp", "-Fp", "/Yu", "-Yu", "/Yc", "-Yc",
+        "-imsvc", "/imsvc", "-isystem", "-I", "/I", "/FI", "-FI", "/Fp:", "-Fp:", "/Fp", "-Fp", "/Yu", "-Yu",
+        "/Yc", "-Yc",
     };
     for (const char* p : PREFIXES) {
         const u32 n = (u32)strlen(p);
@@ -578,7 +617,7 @@ void cc_hash_args(const CcArgs* a, const char* root, Hasher* h) {
 void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
     if (!a->argv.count) return;
     cmdline_arg(cmdline, a->argv.data[0]);
-    if (a->src_index < 0) {     // not cacheable: everything as parsed
+    if (a->src_index < 0) {     // not cacheable (and not PCH_CREATE): everything as parsed
         for (u32 i = 1; i < a->argv.count; i++) cmdline_arg(cmdline, a->argv.data[i]);
         return;
     }

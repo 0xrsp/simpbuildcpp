@@ -5,25 +5,35 @@
 namespace sb {
 
 enum CcLang : u8 { LANG_C, LANG_CXX };
+enum CcPch : u8 {
+    PCH_NONE,
+    PCH_CREATE,                 // /Yc[hdr] + /Fp: not cacheable, but src_index / obj / depfile are filled like a
+                                // cacheable command's (the driver compiles it and writes the PCH key, DESIGN.md §9.2)
+    PCH_USE,                    // /Yu[hdr] + /Fp: cacheable (the driver adds the PCH key to key1)
+};
 
 struct CcArgs {
     Vec<char*> argv;            // expanded (response files inlined); argv[0] = the compiler as given. Owned (malloc).
     Vec<u8> skip;               // per argv index: 1 = output / dependency argument (see cc_hash_args, cc_run_cmdline)
     bool cacheable;
-    char why[160];              // passthrough reason when !cacheable ("no -c", "/Yu (PCH)", "2 sources", ...)
-    i32 src_index;              // argv index of the one source; -1 when !cacheable
+    char why[160];              // passthrough reason when !cacheable ("no -c", "/Y- (PCH)", "2 sources", ...)
+    i32 src_index;              // argv index of the one source; -1 when !cacheable (unless PCH_CREATE)
     u8 lang;                    // CcLang: /Tc /TC -x c / .c = C; /Tp /TP -x c++ / anything else = C++
     char obj[PATH_CAP];         // object output as given: /Fo<x>, /Fo: <x>, -o <x>, else derived "<stem>.obj";
                                 // a /Fo naming a directory (trailing separator) gets "<stem>.obj" appended
     char depfile[PATH_CAP];     // -MF value ("" = the caller asked for no depfile)
     char dep_target[PATH_CAP];  // -MT / -MQ value ("" = none given)
     bool show_includes;         // /showIncludes given (left in the run command; its output is replayed verbatim)
+    u8 pch;                     // CcPch. /Yc /Yu /Fp stay in the run command and in the key (as path options)
+    char pch_path[PATH_CAP];    // PCH_CREATE / PCH_USE: the .pch as clang-cl names it: the last /Fp<x> / /Fp:<x> /
+                                // /Fp: <x> value, ".pch" appended when its file name has no extension; else ""
 };
 
 // Parses argv[0..argc) (argv[0] = compiler). `@file` response files are expanded (path relative to cwd; UTF-8 or
 // UTF-16 LE with BOM; Windows quoting rules), recursively up to depth 8. Options may use '/' or '-'; clang driver
 // options may come wrapped as /clang:<opt> or -clang:<opt> (e.g. "-clang:-MD", "-clang:-MF<file>",
-// "-clang:-MT<target>"). Everything after "--" is an input. Fills `cacheable` / `why` per DESIGN.md §4.
+// "-clang:-MT<target>"). Everything after "--" is an input. Fills `cacheable` / `why` per DESIGN.md §4, `pch` /
+// `pch_path` per §9.2 (/Y-, /Yc or /Yu without /Fp, /Fp alone, both /Yc and /Yu: passthrough).
 // Returns false only when a response file can't be read (err filled); everything else is a classification.
 bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, char* err, u32 cap);
 void cc_free(CcArgs* a);

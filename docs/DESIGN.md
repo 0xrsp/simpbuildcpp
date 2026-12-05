@@ -152,14 +152,38 @@ shared with other work: single runs vary ±30 %.
 A PCH embeds absolute paths and the inputs' mtimes (clang validates them on load), so `.pch` files are never cached or
 shared. What is shared is everything compiled *with* one:
 
-- **`/Yc`** (create): compiled every time (under a slot, not cached). After success simpbuild writes a sidecar
-  `<pch>.sbkey`: one line, the hex of H("simpbuild-pch", key1 of this compile — same rules as any key1 — and every
-  dependency's (path with `<root>`, identity) from its depfile). It is worktree-independent like any key. Written
-  temp + rename after the `.pch` exists, so sidecar mtime ≥ pch mtime.
-- **`/Yu`** (use): cacheable. key1 additionally hashes the sidecar's digest. No sidecar, unreadable, or older than the
-  `.pch` → passthrough (`why` = "pch without simpbuild key"). The `.pch` path itself (`/Fp`) is a path option.
-- `/Y-`, `/Yc` without `/Fp`, `/Yu` without `/Fp` → passthrough (MSVC default-name rules aren't worth replicating).
-- Verified (test): the same TU compiled `/Yu` in two worktrees gives byte-identical objects.
+- **`/Yc`** (create): compiled every time like a miss (under a slot, remap flags, a depfile; not cached; logged as
+  `passthrough`). The old sidecar `<pch>.sbkey` is deleted first; after success simpbuild writes a new one: one line,
+  the hex of H("simpbuild-pch", key1 of this compile — same rules as any key1 — and every dependency's (path with
+  `<root>`, identity) from its depfile). It is worktree-independent like any key. Written temp + rename after the
+  `.pch` exists, so sidecar mtime ≥ pch mtime. A failed compile, `__DATE__` / a dependency modified < 2 s ago, or no
+  `.pch` → no sidecar.
+- **`/Yu`** (use): cacheable. key1 additionally hashes the sidecar's digest. No sidecar, malformed, or older than the
+  `.pch` → passthrough (`why` = "pch without simpbuild key"); no `.pch` → passthrough ("PCH not found").
+- `/Fp<x>` `/Fp:<x>` `/Fp: <x>` (last wins, `.pch` appended without an extension, like clang-cl), `/Yc` `/Yu`
+  (joined only: `/Yc x` makes x an input) are path options in the key and stay in the command run.
+- `/Y-`, `/Yc` or `/Yu` without `/Fp`, `/Fp` alone, both `/Yc` and `/Yu` → passthrough (MSVC default-name rules
+  aren't worth replicating).
+
+Verified with clang-cl 23.1.5 (`/Yc"pch.h" /Fp<t>.pch /FIpch.h` on a generated pch.cpp, `/Yu"pch.h" /Fp<t>.pch
+/FIpch.h` on a source, with the remap flags; `tests/test_pch.cpp` repeats (a)):
+- (a) Two worktrees, each with its own `.pch`: the `/Yu` objects are **byte-identical** (so are the `/Yc` objects);
+  the `.pch` files differ (absolute paths inside).
+- (b) The `/Yu` depfile lists every header inside the PCH and the PCH's source (pch.cpp), plus the TU's own
+  includes — the same list as the `/Yc` depfile + the TU. The `.pch` file itself is *not* listed (so its
+  worktree-specific bytes never reach a key; the build tool must depend on it explicitly).
+- (c) Stale `.pch` (a header inside it changed after `/Yc`): `/Yu` fails with "fatal error: file '...' has been
+  modified since the precompiled header '...' was built" — also when only the mtime changed (same content). clang
+  checks size + mtime only: same size + same mtime with other content compiles silently against the old PCH. Neither
+  can make simpbuild return a wrong object: the sidecar binds the PCH's inputs (content identities), the `/Yu`
+  manifest entry binds the current ones, so a hit needs the same (sidecar, dependencies) pair — the object clang
+  gives for those inputs. (A hit can succeed where clang would reject a merely touched header.)
+
+Consequences: the PCH's inputs are in every `/Yu` key twice (sidecar + depfile), harmless. Generated PCH files
+(pch.h / pch.cpp) are content-identified dependencies under the root: they must not contain the root (CMake's
+`cmake_pch.hxx` names project headers by absolute path, so CMake-PCH TUs are cached per worktree only) and must be
+rewritten only when their content changes (a fresh mtime invalidates the `.pch`, and a dependency < 2 s old means no
+sidecar for that build).
 
 ### 9.3 `simpbuild serve`: compile on save
 
