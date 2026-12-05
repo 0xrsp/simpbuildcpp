@@ -91,8 +91,12 @@ Notes: clang-cl's `/Zi` == `/Z7` (debug info in the `.obj`, `/Fd` ignored), so o
 
 H(compiler path, size, mtime; the `-internal-isystem` dirs `clang-cl -###` reports; env `INCLUDE`
 `EXTERNAL_INCLUDE` `VCToolsInstallDir` `WindowsSdkDir` `WindowsSDKVersion` `VCINSTALLDIR`). The `-###` run (~50 ms) is
-cached in `<cache>\tc\`, keyed by compiler identity + env, and redone when the mtime of any parent of those include
-dirs changes (a new SDK / MSVC version appears next to the old one).
+cached in `<cache>\tc\`, keyed by compiler identity + env, and redone when the mtime of any parent or grandparent of
+those include dirs changes (a new SDK / MSVC version appears next to the old one: `...\MSVC\<ver>\include` → watch
+`...\MSVC`). Also hashed: `-triple`, `-resource-dir`, `-fms-compatibility-version`, env `CL` `_CL_` `CPATH`
+`C_INCLUDE_PATH` `CPLUS_INCLUDE_PATH`. Only one process per toolchain runs `-###` at a time (named mutex
+`Local\simpbuild-tc-<key>`): with an empty cache every compile of a starting build would otherwise run it at once —
+measured, that alone made a cold sane-win-term build ~60 % slower than plain.
 
 ## 6. Job slots
 
