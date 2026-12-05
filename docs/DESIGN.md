@@ -108,15 +108,30 @@ acquired. Every build of every worktree / agent on the machine shares the same N
 ```
 m\<2 hex>\<key1 hex>            manifest (text, format in src/cache/store.h)
 r\<2 hex>\<result hex>.obj      object
-r\<2 hex>\<result hex>.out      compiler output (+ normalized depfile), text
+r\<2 hex>\<result hex>.out      "simpbuild-result 1 <obj size> <obj sha256>" (checked on every get: a torn
+                                object is a miss), then the driver's blob: output + dependency list, root → <root>
 tc\<hex>                        toolchain fingerprints
 log\events.log                  one line per invocation (stats source; rotated at 8 MB)
 ```
-All writes are temp file + `MoveFileEx(REPLACE_EXISTING)`. A hit touches the object's mtime (LRU). Size limit
+All writes are temp file + rename; the rename uses POSIX semantics (`FileRenameInfoEx`, NTFS, Windows 10 1809+) so it
+replaces a target another process has open, falling back to retried `MoveFileExW`. Objects are copied with a fresh
+mtime (Ninja must see the output newer than its inputs). On a hit the depfile is rebuilt from the stored dependency
+list with the caller's `-MT` target (Ninja rejects a depfile naming another target). A hit touches the object's mtime (LRU). Size limit
 `SIMPBUILD_MAX_SIZE` (default 20 GB): roughly every 200th store runs a trim to 90 % of it, oldest objects first.
 Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | help`.
 
-## 8. Later phases
+## 8. Results (2026-12-05, `tools/bench.ps1`: two copies of the project, wt2 built after wt1 filled the cache)
+
+| project | plain | cold (empty cache) | warm (new worktree) | tests from the warm build |
+|---|---|---|---|---|
+| sane-win-term (debug) | 14.1 s | 13.9 s | 4.6 s | 100 / 100 pass |
+| lw-github-gui (debug) | 9.1 s | 14.8 s ¹ | 3.3 s | 205 / 205 pass |
+
+¹ before the single `-###` fix (§5). A clean rebuild of the same tree from the cache: 1.5–2.9 s vs ~9 s. Average hit
+21–88 ms (process start + header stats + object copy). PDBs of warm builds name only wt2's sources. The machine was
+shared with other work: single runs vary ±30 %.
+
+## 9. Later phases
 
 - **Phase 2**: PCH-aware caching (`/Yu` keyed by the PCH's own key, not its bytes, so it survives worktrees); a
   link cache; a background service with an in-memory identity table (no per-compile header hashing) and file
@@ -125,7 +140,7 @@ Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | he
   custom commands) replacing CMake + Ninja, auto-PCH from the common include prefix, `compile_commands.json`.
   Migrate sane-win-term → lw-github-gui → multi-acc-ade → peregrine-decomp (its `cmake/*.cmake` long tail last).
 
-## 9. Code map
+## 10. Code map
 
 | dir | what |
 |---|---|
@@ -136,7 +151,7 @@ Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | he
 | `src/cmd` | the `simpbuild` exe: `cc`, `run`, admin commands (`cmd.h`) |
 | `tests` | unit tests (zc_test); `tools/e2e.ps1` end-to-end on a scratch project |
 
-## 10. Decisions
+## 11. Decisions
 
 - Launcher before replacement: the worktree cache is the biggest win and needs no project migration.
 - clang.exe, not libclang: process spawn is ~1–2 s of a 44 s build; in-process compiling would tie us to LLVM's C++ API.

@@ -127,6 +127,18 @@ static void add_watch_dir(Vec<char>* list, const char* dir) {
     vec_append(list, "\n", 1);
 }
 
+namespace {
+struct TcLock {
+    HANDLE h;
+    ~TcLock() {
+        if (h) {
+            ReleaseMutex(h);
+            CloseHandle(h);
+        }
+    }
+};
+}   // namespace
+
 bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* out, char* err, u32 cap) {
     *out = {};
     if (cap) err[0] = 0;
@@ -158,6 +170,23 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     int k = snprintf(file, sizeof(file), "%s%stc\\%s", store_dir, sl && is_sep(store_dir[sl - 1]) ? "" : "\\", hex);
     const bool have_file = k > 0 && (u32)k < sizeof(file);
     if (have_file && tc_load(file, out)) return true;
+
+    // One -### per toolchain at a time: at the start of a build with an empty cache every compile gets here at once.
+    // The others wait, then find the file written. Released (or abandoned at exit) on every path out.
+    TcLock lock = {};
+    if (have_file) {
+        wchar_t name[64];
+        swprintf(name, ARRAY_COUNT(name), L"Local\\simpbuild-tc-%.16hs", hex);
+        lock.h = CreateMutexW(nullptr, FALSE, name);
+        if (lock.h) {
+            const DWORD w = WaitForSingleObject(lock.h, 30000);
+            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+                CloseHandle(lock.h);
+                lock.h = nullptr;
+            }
+        }
+        if (lock.h && tc_load(file, out)) return true;
+    }
 
     // Ask the driver which system include dirs it uses (NUL: an input that exists, -### doesn't read it).
     Vec<char> cmd = {};
