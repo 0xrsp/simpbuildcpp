@@ -46,6 +46,9 @@ struct Cc {
 
     char obj_run[PATH_CAP];         // object path given to the compiler (relative to cwd when under it)
     char obj_abs[PATH_CAP];
+
+    char pch_abs[PATH_CAP];         // /Yc /Yu (DESIGN.md §9.2): the .pch, absolute
+    char pch_key[PATH_CAP];         // its sidecar "<pch>.sbkey"
 };
 
 u32 elapsed_ms(const Cc* c) {
@@ -197,6 +200,42 @@ bool try_hit(Cc* c) {
     return hit;
 }
 
+// ---- PCH (DESIGN.md §9.2) -------------------------------------------------------------------------------------
+
+// /Yu: the digest in the .pch's sidecar. False (`why` set) when there is no usable one: the compile passes through.
+bool pch_key_read(Cc* c, Digest* out, char* why, u32 cap) {
+    u64 pch_mtime = 0, key_mtime = 0, size = 0;
+    if (!file_stat(c->pch_abs, &pch_mtime, &size)) return why_false(why, cap, "PCH not found: %s", c->pch_abs);
+    if (!file_stat(c->pch_key, &key_mtime, &size) || key_mtime < pch_mtime || size > 66)
+        return why_false(why, cap, "pch without simpbuild key");
+    char text[80];
+    const u32 n = file_read_head(c->pch_key, text, sizeof(text));
+    char hex[65];
+    if (n == ~0u || n < 64 || (n > 64 && strcmp(text + 64, "\n") != 0 && strcmp(text + 64, "\r\n") != 0))
+        return why_false(why, cap, "pch without simpbuild key");
+    memcpy(hex, text, 64);
+    hex[64] = 0;
+    if (!digest_parse(hex, out) || digest_is_zero(*out)) return why_false(why, cap, "pch without simpbuild key");
+    return true;
+}
+
+// /Yc, after a successful compile: writes the sidecar (temp + rename) once the .pch exists, so its mtime is >= the
+// .pch's. False (`why` set) when it couldn't (later /Yu compiles then pass through).
+bool pch_key_write(Cc* c, const Digest& d, char* why, u32 cap) {
+    u64 pch_mtime = 0, key_mtime = 0, size = 0;
+    if (!file_stat(c->pch_abs, &pch_mtime, &size)) return why_false(why, cap, "/Yc: no PCH written");
+    char text[66];
+    digest_hex(d, text);
+    text[64] = '\n';
+    text[65] = 0;
+    if (!write_file_atomic(c->pch_key, text, 65)) return why_false(why, cap, "/Yc: can't write %s", c->pch_key);
+    if (!file_stat(c->pch_key, &key_mtime, &size) || key_mtime < pch_mtime) {
+        file_delete(c->pch_key);
+        return why_false(why, cap, "/Yc: PCH key older than the PCH");
+    }
+    return true;
+}
+
 // ---- miss ------------------------------------------------------------------------------------------------------
 
 // After a successful compile: identities of every dependency, then the result + manifest entry. Returns false with
@@ -255,7 +294,7 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
     if (ok) {
         Hasher h;
         hasher_begin(&h);
-        hasher_str(&h, "simpbuild-result");
+        hasher_str(&h, c->args.pch == PCH_CREATE ? "simpbuild-pch" : "simpbuild-result");
         hasher_digest(&h, c->key1);
         hasher_u64(&h, e.deps.count);
         for (u32 i = 0; i < e.deps.count; i++) {
@@ -268,7 +307,9 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
             ok = false;
         }
     }
-    if (ok) {
+    if (ok && c->args.pch == PCH_CREATE) {
+        ok = pch_key_write(c, e.result, why, cap);
+    } else if (ok) {
         Vec<char> out_norm = {};
         Vec<char> blob = {};
         normalize_text(c, &out_norm, rr.output.data ? rr.output.data : "", rr.output.count);
@@ -333,12 +374,16 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
 
     *exit_code = rr.exit_code;
     if (rr.exit_code != 0) {
-        log_event(c, EV_MISS, "failed");
+        log_event(c, c->args.pch == PCH_CREATE ? EV_PASSTHROUGH : EV_MISS, "failed");
     } else {
         char nostore[PATH_CAP + 64] = "";
         if (store_result(c, rr, dep_abs, nostore, sizeof(nostore))) {
-            log_event(c, EV_MISS, c->args.argv.data[c->args.src_index]);
-            store_maybe_trim(&c->store);
+            if (c->args.pch == PCH_CREATE) {
+                log_event(c, EV_PASSTHROUGH, "/Yc: PCH key written");
+            } else {
+                log_event(c, EV_MISS, c->args.argv.data[c->args.src_index]);
+                store_maybe_trim(&c->store);
+            }
         } else {
             log_event(c, EV_NOSTORE, nostore);
         }
@@ -361,8 +406,18 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
         return why_false(why, cap, "response file: %s", err);
     c->store_ok = store_open(&c->store, nullptr, err, sizeof(err));
     if (!c->store_ok) return why_false(why, cap, "cache: %s", err);
-    if (!c->args.cacheable || c->args.src_index < 0 || (u32)c->args.src_index >= c->args.argv.count)
+    const bool pch_create = c->args.pch == PCH_CREATE;     // compiled under our flags, never cached (§9.2)
+    if ((!c->args.cacheable && !pch_create) || c->args.src_index < 0 ||
+        (u32)c->args.src_index >= c->args.argv.count)
         return why_false(why, cap, "%s", c->args.why[0] ? c->args.why : "not cacheable");
+    if (c->args.pch != PCH_NONE) {
+        path_absolute(c->args.pch_path, c->cwd, c->pch_abs, sizeof(c->pch_abs));
+        int n = snprintf(c->pch_key, sizeof(c->pch_key), "%s.sbkey", c->pch_abs);
+        if (!c->pch_abs[0] || n < 0 || (u32)n >= sizeof(c->pch_key))
+            return why_false(why, cap, "PCH path: %s", c->args.pch_path);
+        // A new .pch is coming: its old key must not survive a failed /Yc (it's rewritten after success).
+        if (pch_create) file_delete(c->pch_key);
+    }
     const char* src = c->args.argv.data[c->args.src_index];     // expanded argv (response files inlined)
 
     // Root (DESIGN.md §2) and its spelling in this command (§3: the prefix map must match the command's paths).
@@ -419,9 +474,21 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     hasher_str_n(&h, src_norm.data ? src_norm.data : "", src_norm.count);
     vec_free(&src_norm);
     hasher_digest(&h, c->src_id);
+    // The object path as given: it's written into the object (S_OBJNAME, DESIGN.md §9.1).
+    Vec<char> obj_norm = {};
+    normalize_text(c, &obj_norm, c->args.obj, (u32)strlen(c->args.obj));
+    hasher_str_n(&h, obj_norm.data ? obj_norm.data : "", obj_norm.count);
+    vec_free(&obj_norm);
+    if (c->args.pch == PCH_USE) {       // what the PCH was built from (§9.2)
+        Digest pch;
+        if (!pch_key_read(c, &pch, why, cap)) return false;
+        hasher_str(&h, "pch");
+        hasher_digest(&h, pch);
+    }
     for (const char* name : KEY_ENV) hash_env(&h, name);
     c->key1 = hasher_end(&h);
     if (digest_is_zero(c->key1)) return fail(c, why, cap, "hash failed");
+    if (pch_create) return compile(c, exit_code, why, cap);
 
     if (!(c->src_flags & ID_TIME_MACRO) && try_hit(c)) {
         log_event(c, EV_HIT, src);
