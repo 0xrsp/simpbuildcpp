@@ -30,9 +30,10 @@ set(ZCOMMS_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(${SB_ZCOMMS_DIR} ${CMAKE_BINARY_DIR}/libzcomms EXCLUDE_FROM_ALL)
 
 # Core: everything but the exe's entry points, one directory per area (picked up by glob).
-file(GLOB SB_CORE_SRC CONFIGURE_DEPENDS src/sb/*.cpp src/cc/*.cpp src/cache/*.cpp src/os/*.cpp)
+file(GLOB SB_CORE_SRC CONFIGURE_DEPENDS src/sb/*.cpp src/cc/*.cpp src/cache/*.cpp src/os/*.cpp src/serve/*.cpp
+    src/build/*.cpp)
 add_library(sb_core STATIC ${SB_CORE_SRC})
-target_link_libraries(sb_core PUBLIC sb_flags zc_core zc_text zc_fs zc_os PRIVATE sb_warnings)
+target_link_libraries(sb_core PUBLIC sb_flags zc_core zc_text zc_fs zc_os zc_net PRIVATE sb_warnings)
 
 file(GLOB SB_CMD_SRC CONFIGURE_DEPENDS src/cmd/*.cpp)
 add_executable(simpbuild ${SB_CMD_SRC})

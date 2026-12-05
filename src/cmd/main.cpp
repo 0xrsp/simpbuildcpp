@@ -53,6 +53,8 @@ static const char USAGE[] =
     "  clear                                    delete every cached object and manifest\n"
     "  trim [--max-size <size>]                 shrink the cache to <size> (default: the size limit)\n"
     "  config                                   cache dir, limits, root of the cwd, toolchain\n"
+    "  serve [--detach|--stop|--status]         compile-on-save daemon (warms the cache while you edit)\n"
+    "  build [-f <sb>] [-c <config>] [targets]  build a project from its manifest (replaces CMake + Ninja)\n"
     "  version                                  print the version\n"
     "  help                                     this text\n"
     "\n"
@@ -73,6 +75,8 @@ static int dispatch(int argc, char** argv) {
     if (strcmp(c, "clear") == 0) return cmd_clear(n, a);
     if (strcmp(c, "trim") == 0) return cmd_trim(n, a);
     if (strcmp(c, "config") == 0) return cmd_config(n, a);
+    if (strcmp(c, "serve") == 0) return cmd_serve(n, a);
+    if (strcmp(c, "build") == 0) return cmd_build(n, a);
     if (strcmp(c, "version") == 0 || strcmp(c, "--version") == 0) {
         static const char v[] = "simpbuild 0.1.0\n";
         out_write(v, sizeof(v) - 1);

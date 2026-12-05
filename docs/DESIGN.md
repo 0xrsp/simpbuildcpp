@@ -135,16 +135,171 @@ Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | he
 21–88 ms (process start + header stats + object copy). PDBs of warm builds name only wt2's sources. The machine was
 shared with other work: single runs vary ±30 %.
 
-## 9. Later phases
+## 9. Phase 2: PCH caching, compile-on-save
 
-- **Phase 2**: PCH-aware caching (`/Yu` keyed by the PCH's own key, not its bytes, so it survives worktrees); a
-  link cache; a background service with an in-memory identity table (no per-compile header hashing) and file
-  watching that compiles on save.
-- **Phase 3**: `simpbuild build` — a small declarative manifest per project (targets, globs, flag sets, deps,
-  custom commands) replacing CMake + Ninja, auto-PCH from the common include prefix, `compile_commands.json`.
-  Migrate sane-win-term → lw-github-gui → multi-acc-ade → peregrine-decomp (its `cmake/*.cmake` long tail last).
+### 9.1 Key rules added after phase 1
 
-## 10. Code map
+- The root is replaced by `<root>` only inside path options (`-I` `/I` `-imsvc` `/external:I` `-isystem` `/FI` `/Fp`
+  `/Yc` `/Yu`, joined or separate). Everything else is hashed verbatim: a `-D` value holding the root
+  (`-DST_GUI_EXE="K:/wt1/build/x.exe"`) ends up in the object as text, so such TUs are never shared across worktrees.
+  (Phase 1 replaced it everywhere: a wt2 hit returned an object naming wt1's exe. Fixed, regression test in
+  `test_args.cpp`.)
+- The object path as given (`/Fo`, relative to the cwd) is part of the key: it is written into the object
+  (`S_OBJNAME`, relative thanks to `-fdebug-compilation-dir=.`).
+
+### 9.2 PCH (`/Yc` `/Yu` `/Fp`, clang-cl)
+
+A PCH embeds absolute paths and the inputs' mtimes (clang validates them on load), so `.pch` files are never cached or
+shared. What is shared is everything compiled *with* one:
+
+- **`/Yc`** (create): compiled every time (under a slot, not cached). After success simpbuild writes a sidecar
+  `<pch>.sbkey`: one line, the hex of H("simpbuild-pch", key1 of this compile — same rules as any key1 — and every
+  dependency's (path with `<root>`, identity) from its depfile). It is worktree-independent like any key. Written
+  temp + rename after the `.pch` exists, so sidecar mtime ≥ pch mtime.
+- **`/Yu`** (use): cacheable. key1 additionally hashes the sidecar's digest. No sidecar, unreadable, or older than the
+  `.pch` → passthrough (`why` = "pch without simpbuild key"). The `.pch` path itself (`/Fp`) is a path option.
+- `/Y-`, `/Yc` without `/Fp`, `/Yu` without `/Fp` → passthrough (MSVC default-name rules aren't worth replicating).
+- Verified (test): the same TU compiled `/Yu` in two worktrees gives byte-identical objects.
+
+### 9.3 `simpbuild serve`: compile on save
+
+A per-user background process that warms the cache while you edit, so the next build is all hits.
+
+- `simpbuild serve` (foreground), `serve --detach` (starts one detached, exits; no-op if one runs), `serve --stop`,
+  `serve --status`. One daemon per user + cache dir: named pipe `\\.\pipe\simpbuild-<user>-<first 16 hex of
+  H(cache dir)>` (current user only, like `zc/pipe.h`).
+- **Recording**: after every cacheable `simpbuild cc` (hit or miss), the client sends the daemon one message (fire and
+  forget, ≤ 50 ms connect timeout, nothing if no daemon): cwd, root, the full argv, and the dependency list (absolute).
+  The daemon keeps the latest record per (cwd, object path), in memory, capped (e.g. 20000 records).
+- **Watching**: `ReadDirectoryChangesW` (recursive) on every root seen in a record. A changed file that is the source
+  or a dependency of records → after 300 ms of quiet, those records are compiled again with
+  `simpbuild cc --prewarm <argv>` in their cwd, at below-normal priority, at most half the job slots at a time,
+  newest change first. Changes under `build*` dirs and to objects / depfiles are ignored.
+- **`cc --prewarm`**: compiles exactly like a miss (same key: the caller's object path is used for the key and passed
+  as `-Xclang -object-file-name=<obj>`, verified to give a byte-identical object) but writes the object and depfile
+  to temp files, stores the result, prints nothing, never touches the caller's outputs, and is a no-op when the
+  key already hits. Logged as `prewarm`.
+- Nothing depends on the daemon: without it everything works as in phase 1. It never writes into build dirs.
+
+Not done (low value measured): an in-memory identity service. A cache hit's header stats cost ~8 ms and trusting
+a watcher instead of stat would allow stale identities (wrong objects) in the window before a change notification.
+
+## 10. Phase 3: `simpbuild build`
+
+Replaces CMake + Ninja for these projects: a manifest (`*.sb`) is read on every run (no configure step, no generated
+files), lowered to a graph of commands, executed with its own dependency log. Compiles go through `simpbuild cc`
+(cache, slots, remap); every other command through `simpbuild run` (slots).
+
+### 10.1 Command line
+
+```
+simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|release] [-j N] [-k] [-v]
+                [--no-cache] [--clean] [--compdb] [targets...]
+```
+- `-f` default `simpbuild.sb` in the cwd. `-S` default: the manifest's directory (lets manifests live outside the
+  project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`.
+- `-j` default `slots_count() + 2` (the machine-wide slots are the real limit). `-k` keep going after failures.
+- `--no-cache`: compile edges run clang-cl directly (still through `simpbuild run` for slots) — for benchmarks.
+- Always writes `<build dir>\compile_commands.json` (when changed). `--compdb` writes it and stops.
+- Output: `[done/total] <description>` lines (overwritten in place on a console, one per line when piped), the
+  output of every command that printed something, `FAILED: <description>` + its command line on failure; exit 1 on
+  failure. A no-op build prints `simpbuild: no work to do.`
+
+### 10.2 Manifest language
+
+Line based. `#` starts a comment (outside quotes). Tokens split on whitespace; `"..."` (with `\"` and `\\`) or
+`'...'` (verbatim) for tokens with spaces or quotes. A line starting at column 0 starts a statement / block; indented
+lines belong to the block above. `$(...)` is expanded in every token (paths come out with forward slashes):
+`$(root)` source root, `$(build)` build dir, `$(config)`, `$(dir)` directory of the current manifest file,
+`$(out:<target>)` output file of a target (exe / lib / dll path), `$(var)` a `set` variable.
+
+Top-level statements:
+```
+project <name>
+set <var> <value...>                       # variable (later `set` wins)
+cstd 11 | 17                               # default 11
+cxxstd 17 | 20 | 23                        # default 20
+import <file.sb> [base <dir>]              # another manifest; its relative paths resolve against <dir>
+                                           # (default: the imported file's own directory); names are global
+config <name>                              # adds to a configuration (debug / release are built in, see 10.3)
+    <property lines>                       # apply to every compile / link of that config
+flags <name>                               # a flag set (CMake INTERFACE library): all properties are public
+lib <name>                                 # static library
+exe <name> [console|windows]               # executable (default console)
+dll <name>                                 # DLL (+ import library)
+command <name>                             # custom command
+    in <files...>                          # inputs (rebuild when they change)
+    out <files...>                         # outputs (relative to the build dir)
+    run <command line tokens...>           # several `run` lines run in order (cmd.exe /C a && b)
+    cwd <dir>                              # default: the build dir
+```
+Target properties (one per line, `public` prefix = also applies to users; flag sets are always public):
+```
+src <files / globs...>       # relative to the target's base dir; * and ? within a name, ** = any depth;
+                             # !<glob> removes; .c = C, .cpp .cc .cxx = C++, .rc = resource
+include <dirs...>            # -I
+sysinclude <dirs...>         # -imsvc (CMake SYSTEM)
+defines <NAME[=value]...>    # -D
+cflags <flags...>            # compile flags, in order after the config's
+ldflags <flags...>           # link flags (exe / dll); public ones propagate to whoever links this
+syslibs <names...>           # system libraries (.lib added when missing); propagate with the link closure
+use <targets...>             # flag sets / libs: their public properties apply here; libs are linked
+after <targets...>           # build those first (order only)
+rcdeps <files...>            # extra inputs of this target's .rc compiles (rc files aren't dependency-scanned)
+name <base name>             # output file name (default: the target name)
+pch <headers...>             # precompiled header: <windows.h> / "imgui.h" entries, in order (see 10.4)
+pch-exclude <globs...>       # sources compiled without the PCH
+```
+Usage requirements follow CMake: `use X` applies X's public properties to this target; `public use X` also passes
+them on to this target's users. Linking takes the transitive closure of libs (private uses included: a static lib's
+dependencies must be linked by the exe), deepest last, plus their syslibs and public ldflags.
+
+### 10.3 Lowering (what the commands look like)
+
+CMake-equivalent flags so a migrated build compiles the same code the same way:
+- debug: compile `/DWIN32 /D_WINDOWS /Ob0 /Od /RTC1 -MTd -Zi`, link `/machine:x64 /debug /INCREMENTAL`;
+  release: `/DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG -MT`, link `/machine:x64 /INCREMENTAL:NO`. Default system libs
+  `kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32`.
+- compile: `<clang-cl> /nologo -TP|-TC <-D...> <-I...> <-imsvc...> <config flags> -std:c++20|-std:c11 <use flags,
+  then own cflags> -clang:-MD -clang:-MT<obj> -clang:-MF<obj>.d /Fo<obj> -c -- <source>`; cwd = build dir, object
+  paths relative to it: `obj\<target>\<source path relative to root>.obj` (`..` → `__`).
+- static lib: `llvm-lib /nologo /machine:x64 /out:<name>.lib @<rsp>`; exe / dll: `lld-link /nologo @<rsp>
+  /out:<name>.exe /pdb:<name>.pdb /subsystem:console|windows /PDBSOURCEPATH:<root> <config link flags> <ldflags>
+  <libs> <syslibs>` (dll: `/dll /implib:<name>.lib`). Outputs in the build dir root (tests find `$(out:x)` there).
+- rc: `llvm-rc /nologo /FO <obj>.res -D... -I... <file.rc>` with the target's defines / includes, `rcdeps` as
+  implicit inputs.
+- Tools are found next to clang-cl (PATH): clang-cl, lld-link, llvm-lib, llvm-rc.
+
+### 10.4 PCH
+
+`pch <headers...>` on a target: `gen\<target>\pch.h` (`#include` lines in order) and `gen\<target>\pch.cpp`
+(`#include "pch.h"`); `pch.cpp` compiles with `/Yc"pch.h" /Fp<target>.pch /FIpch.h`, every other C++ source of the
+target with `/Yu"pch.h" /Fp... /FIpch.h` (+ an order-only dependency on the PCH edge, implicit dependency on the .pch).
+C sources and `pch-exclude` matches don't use it. Choice of headers is explicit: an automatic choice from direct
+includes misses the real cost (windows.h / STL arrive through project headers) and a forced include changes what a TU
+sees, so it's decided per target and verified by building (a TU that breaks with it goes into `pch-exclude`).
+
+### 10.5 Execution
+
+- Graph (`src/build/graph.h`): nodes = files, edges = commands with explicit / implicit / order-only inputs, outputs,
+  optional depfile. Duplicate outputs or cycles → error before anything runs.
+- Dirty check per edge: an output is missing; or the edge's command hash differs from the log; or any input
+  (explicit, implicit, or discovered from its depfile last time) has an mtime different from the one recorded when the
+  edge last ran (different, not newer: going back in git history counts). Recorded mtimes are taken *before* the
+  command runs, so an edit during a compile triggers a rebuild next time.
+- Log: `<build dir>\.sb_log` (text, append-only, compacted when > 2× live size): per edge `<output> <cmd hash>
+  <dep count>` then `<mtime> <path>` lines. Depfiles are read after success, folded into the log and deleted.
+- Scheduling: ready edges start in graph order up to `-j`; compile edges run as `simpbuild cc --root=<root> <cmd>`,
+  others as `simpbuild run -- <cmd>` (job slots are taken there); outputs are re-stat'ed when an edge finishes.
+  Ctrl-C kills running children and keeps the log consistent (finished edges recorded, others not).
+
+### 10.6 Migration
+
+Manifests for sane-win-term and lw-github-gui (+ libzcomms, imported) live in `projects/` here until the projects
+adopt them. Checked by building with both build systems and running each project's test exe from the simpbuild build.
+multi-acc-ade (CEF packaging) and peregrine-decomp (fixture custom commands) come later.
+
+## 11. Code map
 
 | dir | what |
 |---|---|
@@ -152,10 +307,13 @@ shared with other work: single runs vary ±30 %.
 | `src/cc` | clang-cl command line: parse, classify, key args, run args, depfile / showIncludes parsing (`args.h`) |
 | `src/cache` | store: manifests, results, event log, stats, trim, clear (`store.h`) |
 | `src/os` | root detection, file identity, toolchain fingerprint, job slots, running processes (`os.h`) |
-| `src/cmd` | the `simpbuild` exe: `cc`, `run`, admin commands (`cmd.h`) |
+| `src/cmd` | the `simpbuild` exe: `cc`, `run`, `serve`, `build`, admin commands (`cmd.h`) |
+| `src/serve` | the compile-on-save daemon and its client (`serve.h`) |
+| `src/build` | manifests (`manifest.h`), the graph (`graph.h`), the executor (`exec.h`) |
+| `projects` | manifests of the migrated projects |
 | `tests` | unit tests (zc_test); `tools/e2e.ps1` end-to-end on a scratch project |
 
-## 11. Decisions
+## 12. Decisions
 
 - Launcher before replacement: the worktree cache is the biggest win and needs no project migration.
 - clang.exe, not libclang: process spawn is ~1–2 s of a 44 s build; in-process compiling would tie us to LLVM's C++ API.
