@@ -30,6 +30,8 @@ struct IdCtx {
     Vec<Digest> ids;
     Vec<u32> flags;
     Vec<u8> ok;
+    StrPool paths;              // the lower-cased paths (a hash64 collision must never return another file's id)
+    Vec<u32> path_off;          // per entry: offset in paths
 };
 void id_init(IdCtx* c, const char* root, u64 not_after);
 void id_free(IdCtx* c);
@@ -43,9 +45,10 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags);
 // (path_long). False when not found.
 bool find_program(const char* name, char* out, u32 cap);
 // DESIGN.md §5. compiler: absolute path. The fingerprint is cached in <store_dir>\tc\<H(compiler path, size, mtime,
-// env)> (text: digest line, then "<dir> <mtime>" lines for the parents of the reported include dirs) and recomputed
-// when one of those mtimes changed. The -### run: "<compiler> -### /c /TP <tmp>.cpp" (a temp source that doesn't need
-// to exist: -### doesn't open it), parsing the "-internal-isystem" "<dir>" pairs from stderr.
+// env)> (text: digest line, then "<mtime> <dir>" lines for the parents and grandparents of the reported include dirs:
+// a new SDK / MSVC version appears next to the used one) and recomputed when one of those mtimes changed. The -### run:
+// "<compiler> -### /c /TP NUL" (the input must exist, -### doesn't read it), parsing the "-internal-isystem" "<dir>"
+// pairs (+ -triple, -resource-dir, -fms-compatibility-version) from stderr. g_tc_runs (toolchain.cpp) counts the runs.
 bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* out, char* err, u32 cap);
 
 // ---- job slots (DESIGN.md §6) ------------------------------------------------------------------------------------
@@ -57,7 +60,9 @@ u32 slots_count();              // env SIMPBUILD_JOBS (1..64) else the logical p
 // "simpbuild-slot" (WAIT_ABANDONED counts as acquired).
 // timeout_ms = 0xFFFFFFFF waits forever. False on timeout or a system error (the caller then runs without a slot).
 bool slot_acquire(Slot* s, u32 timeout_ms = 0xFFFFFFFFu);
-void slot_release(Slot* s);     // safe on a slot not held
+// Safe on a slot not held. Call it on the thread that acquired the slot (mutex ownership is per thread; another
+// thread acquiring again while one holds a slot gets that same mutex recursively).
+void slot_release(Slot* s);
 
 // ---- processes ---------------------------------------------------------------------------------------------------
 struct RunResult {
