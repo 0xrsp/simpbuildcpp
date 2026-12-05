@@ -28,5 +28,10 @@ struct ExecResult {
 bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap);
 // Deletes every edge output and the log (--clean).
 bool exec_clean(Graph* g, char* err, u32 cap);
+// Writes <build dir>\compile_commands.json (graph_compdb) when its content changed (--compdb; exec_build does it too).
+bool exec_compdb(const Graph* g, char* err, u32 cap);
+// What Ctrl-C does, for tests: a running exec_build starts nothing more, waits for the running commands (they keep
+// running: only a real Ctrl-C reaches them), records the ones that succeed and returns false with interrupted set.
+void exec_request_stop();
 
 }   // namespace sb
