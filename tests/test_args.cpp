@@ -725,3 +725,17 @@ TEST(test_args_clang_live, "args: clang-cl end to end") {
     free(objs[0]);
     free(objs[1]);
 }
+
+TEST(test_args_key_root_only_in_paths, "args: root replaced in path options only, never in -D values") {
+    // Include dirs (joined and separate) may differ by worktree root and still share a key...
+    Digest a = key_of("clang-cl -c -IK:/w1/src /I K:/w1/inc -imsvcK:/w1/tp /FIK:/w1/pch.h -- K:/w1/a.cpp", "K:/w1");
+    Digest b = key_of("clang-cl -c -IK:/w2/src /I K:/w2/inc -imsvcK:/w2/tp /FIK:/w2/pch.h -- K:/w2/a.cpp", "K:/w2");
+    CHECK(digest_eq(a, b));
+    // ...but a root inside a define ends up in the object as text: different worktrees, different keys.
+    Digest c = key_of("clang-cl -c \"-DEXE=\\\"K:/w1/build/x.exe\\\"\" -- K:/w1/a.cpp", "K:/w1");
+    Digest d = key_of("clang-cl -c \"-DEXE=\\\"K:/w2/build/x.exe\\\"\" -- K:/w2/a.cpp", "K:/w2");
+    CHECK(!digest_eq(c, d));
+    Digest e = key_of("clang-cl -c /D \"EXE=K:/w1/x\" -- K:/w1/a.cpp", "K:/w1");
+    Digest f = key_of("clang-cl -c /D \"EXE=K:/w2/x\" -- K:/w2/a.cpp", "K:/w2");
+    CHECK(!digest_eq(e, f));
+}

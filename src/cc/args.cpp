@@ -532,15 +532,35 @@ void cc_free(CcArgs* a) {
     vec_free(&a->skip);
 }
 
+// Options whose value is only a path clang looks files up through (include dirs, forced includes, the PCH): the
+// root in them never reaches the object (file names are remapped, contents are identified separately), so it is
+// replaced by ROOT_TOKEN in the key. Every other argument is hashed verbatim: a root inside a -D value or another
+// flag can end up in the object as text (e.g. -DTEST_EXE="K:/wt1/build/x.exe"), so it must keep worktrees apart.
+// Returns the prefix length when s is such an option (== strlen(s): the value is the next argument), else 0.
+static u32 path_option_prefix(const char* s) {
+    static const char* const PREFIXES[] = {
+        "/external:I", "-external:I", "-clang:-isystem", "/clang:-isystem", "-clang:-I", "/clang:-I",
+        "-imsvc", "/imsvc", "-isystem", "-I", "/I", "/FI", "-FI", "/Fp", "-Fp", "/Yu", "-Yu", "/Yc", "-Yc",
+    };
+    for (const char* p : PREFIXES) {
+        const u32 n = (u32)strlen(p);
+        if (strncmp(s, p, n) == 0) return n;
+    }
+    return 0;
+}
+
 void cc_hash_args(const CcArgs* a, const char* root, Hasher* h) {
     const i32 sep = separator_index(a);
     const bool replace = root && *root;
     Vec<char> buf = {};
+    bool value_is_path = false;     // previous argument was a path option without a joined value
     for (u32 i = 1; i < a->argv.count; i++) {
-        if ((i < a->skip.count && a->skip.data[i]) || (i32)i == a->src_index || (i32)i == sep) continue;
         const char* s = a->argv.data[i];
         const u32 len = (u32)strlen(s);
-        if (!replace) {
+        const bool is_path = value_is_path || path_option_prefix(s) != 0;
+        value_is_path = !value_is_path && path_option_prefix(s) == len;
+        if ((i < a->skip.count && a->skip.data[i]) || (i32)i == a->src_index || (i32)i == sep) continue;
+        if (!replace || !is_path) {
             hasher_str_n(h, s, len);
             continue;
         }
