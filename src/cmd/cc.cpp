@@ -5,6 +5,7 @@
 #include "cc/args.h"
 #include "cache/store.h"
 #include "os/os.h"
+#include "serve/serve.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include <stdarg.h>
@@ -46,6 +47,9 @@ struct Cc {
 
     char obj_run[PATH_CAP];         // object path given to the compiler (relative to cwd when under it)
     char obj_abs[PATH_CAP];
+
+    bool prewarm;                   // --prewarm (DESIGN.md §9.3): store the result, never touch the caller's outputs
+    Vec<char*> rec_deps;            // absolute dependencies of this compile, for serve_record (hit or miss)
 };
 
 u32 elapsed_ms(const Cc* c) {
@@ -132,6 +136,50 @@ void touch_now(const char* path) {
     file_set_mtime_ms(path, unix_ms);
 }
 
+// ---- simpbuild serve (DESIGN.md §9.3) ---------------------------------------------------------------------------
+
+// Dependencies of a matched manifest entry, absolute, into c->rec_deps.
+void rec_deps_from_entry(Cc* c, const ManifestEntry& e) {
+    char path[PATH_CAP];
+    for (u32 i = 0; i < e.deps.count; i++) {
+        if (!e.deps.data[i].path || !expand_dep(c, e.deps.data[i].path, path, sizeof(path))) continue;
+        char* p = (char*)malloc(strlen(path) + 1);
+        if (p && vec_push(&c->rec_deps, p)) strcpy(p, path);
+        else free(p);
+    }
+}
+
+// Dependencies from the depfile the compiler wrote, absolute, into c->rec_deps.
+void rec_deps_from_depfile(Cc* c, const char* dep_abs) {
+    Vec<char> text = {};
+    Vec<char*> deps = {};
+    if (file_read(dep_abs, &text) && depfile_parse(text.data, text.count, &deps)) {
+        char abs[PATH_CAP];
+        for (u32 i = 0; i < deps.count; i++) {
+            path_absolute(deps.data[i], c->cwd, abs, sizeof(abs));
+            char* p = abs[0] ? (char*)malloc(strlen(abs) + 1) : nullptr;
+            if (p && vec_push(&c->rec_deps, p)) strcpy(p, abs);
+            else free(p);
+        }
+    }
+    str_list_free(&deps);
+    vec_free(&text);
+}
+
+// Tells a running `simpbuild serve` about this compile (nothing when none runs).
+void send_record(Cc* c) {
+    if (!c->rec_deps.count || !c->store_ok) return;
+    CompileRecord r = {};
+    r.cwd = c->cwd;
+    r.root = c->has_root ? c->root : "";
+    r.obj = c->args.obj;
+    r.argc = c->argc;
+    r.argv = c->argv;
+    r.dep_count = c->rec_deps.count;
+    r.deps = c->rec_deps.data;
+    serve_record(c->store.dir, &r);
+}
+
 // ---- hit -------------------------------------------------------------------------------------------------------
 
 // Every recorded dependency has its recorded identity now.
@@ -190,7 +238,27 @@ bool try_hit(Cc* c) {
                 hit = replay(c, text);
             else if (err[0])
                 log_event(c, EV_ERROR, err);
+            if (hit) rec_deps_from_entry(c, e);
             vec_free(&text);
+        }
+    }
+    manifest_free(&m);
+    return hit;
+}
+
+// --prewarm: a manifest entry matches now and its object is still in the cache.
+bool key_hits(Cc* c) {
+    Manifest m = {};
+    bool hit = false;
+    if (store_manifest_load(&c->store, c->key1, &m)) {
+        for (u32 i = 0; i < m.entries.count && !hit; i++) {
+            const ManifestEntry& e = m.entries.data[i];
+            if (!entry_matches(c, e)) continue;
+            char hex[65], sub[160], obj[PATH_CAP];
+            digest_hex(e.result, hex);
+            snprintf(sub, sizeof(sub), "r\\%.2s\\%s.obj", hex, hex);
+            store_path(&c->store, obj, sizeof(obj), sub);
+            hit = obj[0] && path_is_file(obj);
         }
     }
     manifest_free(&m);
@@ -296,7 +364,7 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
 bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     char dep_abs[PATH_CAP];
     char dep_run[PATH_CAP];
-    bool temp_dep = !c->args.depfile[0];
+    bool temp_dep = !c->args.depfile[0] || c->prewarm;
     if (temp_dep) {
         char dir[PATH_CAP];
         path_dir_of(dir, sizeof(dir), c->obj_abs);
@@ -309,8 +377,18 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
         path_absolute(c->args.depfile, c->cwd, dep_abs, sizeof(dep_abs));
     }
 
+    // --prewarm: the object goes to a temp file but names the caller's path (S_OBJNAME), as a normal compile would.
+    char obj_tmp[PATH_CAP] = "";
+    if (c->prewarm) {
+        char dir[PATH_CAP];
+        path_dir_of(dir, sizeof(dir), c->obj_abs);
+        if (dir[0]) temp_path(obj_tmp, sizeof(obj_tmp), dir, "simpbuild-prewarm");
+        if (!obj_tmp[0]) return fail(c, why, cap, "temp object path");
+    }
+
     RunSpec rs = {};
-    rs.obj = c->obj_run;
+    rs.obj = c->prewarm ? obj_tmp : c->obj_run;
+    rs.object_name = c->prewarm ? c->obj_run : nullptr;
     rs.depfile = dep_run;
     rs.dep_target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
     rs.root = c->has_root ? c->root_sp : nullptr;
@@ -332,19 +410,22 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     }
 
     *exit_code = rr.exit_code;
+    if (c->prewarm) str_copy(c->obj_abs, sizeof(c->obj_abs), obj_tmp);    // what store_result stores
     if (rr.exit_code != 0) {
-        log_event(c, EV_MISS, "failed");
+        log_event(c, c->prewarm ? EV_PREWARM : EV_MISS, "failed");
     } else {
         char nostore[PATH_CAP + 64] = "";
         if (store_result(c, rr, dep_abs, nostore, sizeof(nostore))) {
-            log_event(c, EV_MISS, c->args.argv.data[c->args.src_index]);
+            log_event(c, c->prewarm ? EV_PREWARM : EV_MISS, c->args.argv.data[c->args.src_index]);
             store_maybe_trim(&c->store);
         } else {
-            log_event(c, EV_NOSTORE, nostore);
+            log_event(c, c->prewarm ? EV_PREWARM : EV_NOSTORE, nostore);
         }
+        if (!c->prewarm) rec_deps_from_depfile(c, dep_abs);
     }
-    if (rr.output.count) out_write(rr.output.data, rr.output.count);
+    if (rr.output.count && !c->prewarm) out_write(rr.output.data, rr.output.count);
     if (temp_dep) file_delete(dep_abs);
+    if (obj_tmp[0]) file_delete(obj_tmp);
     run_result_free(&rr);
     return true;
 }
@@ -423,6 +504,13 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     c->key1 = hasher_end(&h);
     if (digest_is_zero(c->key1)) return fail(c, why, cap, "hash failed");
 
+    if (c->prewarm) {
+        if (!(c->src_flags & ID_TIME_MACRO) && key_hits(c)) {
+            *exit_code = 0;
+            return true;
+        }
+        return compile(c, exit_code, why, cap);
+    }
     if (!(c->src_flags & ID_TIME_MACRO) && try_hit(c)) {
         log_event(c, EV_HIT, src);
         *exit_code = 0;
@@ -461,11 +549,13 @@ int cmd_cc(int argc, char** argv) {
     for (; i < argc; i++) {
         if (strncmp(argv[i], "--root=", 7) == 0)
             c->root_opt = argv[i] + 7;
+        else if (strcmp(argv[i], "--prewarm") == 0)
+            c->prewarm = true;
         else
             break;
     }
     if (i >= argc) {
-        err_printf("usage: simpbuild cc [--root=<dir>] <compiler> <args...>\n");
+        err_printf("usage: simpbuild cc [--root=<dir>] [--prewarm] <compiler> <args...>\n");
         free(c);
         return 2;
     }
@@ -478,7 +568,12 @@ int cmd_cc(int argc, char** argv) {
     }
 
     int code;
-    if (cmd_env_flag("SIMPBUILD_DISABLE")) {
+    if (c->prewarm) {
+        // Only ever stores a result: not cacheable / internal failure / disabled = nothing to do.
+        i32 ec = 0;
+        char why[PATH_CAP + 64] = "";
+        code = !cmd_env_flag("SIMPBUILD_DISABLE") && cc_cached(c, &ec, why, sizeof(why)) ? ec : 0;
+    } else if (cmd_env_flag("SIMPBUILD_DISABLE")) {
         code = 1;
         char err[512] = "";
         i32 ec = 1;
@@ -489,12 +584,14 @@ int cmd_cc(int argc, char** argv) {
     } else {
         i32 ec = 0;
         char why[PATH_CAP + 64] = "";
-        if (cc_cached(c, &ec, why, sizeof(why)))
+        if (cc_cached(c, &ec, why, sizeof(why))) {
             code = ec;
-        else
+            if (ec == 0) send_record(c);
+        } else
             code = run_passthrough(c->store_ok ? &c->store : nullptr, c->raw.data, c->t0, why);
     }
 
+    str_list_free(&c->rec_deps);
     if (c->ids_ok) id_free(&c->ids);
     if (c->args_ok) cc_free(&c->args);
     vec_free(&c->raw);

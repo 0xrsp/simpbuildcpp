@@ -163,23 +163,64 @@ shared. What is shared is everything compiled *with* one:
 
 ### 9.3 `simpbuild serve`: compile on save
 
-A per-user background process that warms the cache while you edit, so the next build is all hits.
+A per-user background process that warms the cache while you edit, so the next build is all hits. Code:
+`src/serve/` (`serve.h` contract, `proto.*` pipe protocol, `client.cpp`, `daemon.cpp`), `src/cmd/serve_cmd.cpp`,
+the `--prewarm` / recording parts of `src/cmd/cc.cpp`.
 
-- `simpbuild serve` (foreground), `serve --detach` (starts one detached, exits; no-op if one runs), `serve --stop`,
-  `serve --status`. One daemon per user + cache dir: named pipe `\\.\pipe\simpbuild-<user>-<first 16 hex of
-  H(cache dir)>` (current user only, like `zc/pipe.h`).
-- **Recording**: after every cacheable `simpbuild cc` (hit or miss), the client sends the daemon one message (fire and
-  forget, ≤ 50 ms connect timeout, nothing if no daemon): cwd, root, the full argv, and the dependency list (absolute).
-  The daemon keeps the latest record per (cwd, object path), in memory, capped (e.g. 20000 records).
-- **Watching**: `ReadDirectoryChangesW` (recursive) on every root seen in a record. A changed file that is the source
-  or a dependency of records → after 300 ms of quiet, those records are compiled again with
-  `simpbuild cc --prewarm <argv>` in their cwd, at below-normal priority, at most half the job slots at a time,
-  newest change first. Changes under `build*` dirs and to objects / depfiles are ignored.
-- **`cc --prewarm`**: compiles exactly like a miss (same key: the caller's object path is used for the key and passed
-  as `-Xclang -object-file-name=<obj>`, verified to give a byte-identical object) but writes the object and depfile
-  to temp files, stores the result, prints nothing, never touches the caller's outputs, and is a no-op when the
-  key already hits. Logged as `prewarm`.
-- Nothing depends on the daemon: without it everything works as in phase 1. It never writes into build dirs.
+- `simpbuild serve` (foreground, prints every prewarm; Ctrl-C stops it), `serve --detach` (starts `<self> serve` with
+  `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no inherited handles, leaving the caller's job when allowed; waits
+  until it answers; no-op if one already answers), `serve --stop` (a pipe message; waits until the process is gone),
+  `serve --status`. One daemon per user + cache dir: pipe `\\.\pipe\simpbuild-<user>-<16 hex of hash64(cache dir
+  lower-cased)>` (zc `pipe_server`: DACL = current user only, own integrity label, no remote clients, first instance;
+  clients check the owner), single instance by the named mutex `Local\simpbuild-serve-<same hex>`. Its cwd is the
+  cache dir.
+- **Protocol** (`proto.h`): one line per request, tab-separated fields with `%`-escapes for `% \t \n \r`. `rec` (cwd,
+  root, object as given, compiler argv, environment, absolute dependencies) → `ok`; `status` → length-prefixed text;
+  `stop`, `ping` → `ok`. Everything is untrusted: line ≤ 4 MiB, field ≤ 32 KiB, ≤ 4096 args / 64 env entries /
+  32768 dependencies, exact field counts, absolute paths < `PATH_CAP`, only the four escapes. Anything else gets no
+  reply and is counted as a bad message (tests send junk, binary, a 4 MiB+ line, 2000 bad lines in one write).
+- **Recording**: at the end of every cacheable `simpbuild cc` that succeeded (hit: the matched manifest entry's
+  dependencies, `<root>` expanded; miss: the depfile), the client sends one `rec` and waits for the ack (a client that
+  closes right after writing can lose its message: the server instance may not be connected yet). The record
+  carries the build's `PATH INCLUDE EXTERNAL_INCLUDE VCToolsInstallDir VCINSTALLDIR WindowsSdkDir WindowsSDKVersion
+  CL _CL_ CCC_OVERRIDE_OPTIONS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH SIMPBUILD_REMAP` (set / unset), so the prewarm
+  computes the same key whatever environment the daemon was started from. Measured (release): **~60 µs without a
+  daemon** (one failing `CreateFileW`; ~45 µs of it is `GetUserNameW` for the name), ~300 µs with one (connect,
+  owner check, a new server thread, ack).
+- **Records**: latest per (cwd, object), in memory, at most 20000 (least recently recorded evicted). An index maps
+  every dependency under a known root (lower-cased path) to its records; dependencies outside every root (SDK,
+  MSVC) aren't indexed (never watched anyway). Re-recording the same compile replaces it in place.
+- **Watching**: one overlapped recursive `ReadDirectoryChangesW` per root (file name, last write, size), handle
+  opened with `FILE_LIST_DIRECTORY`, `FILE_SHARE_READ|WRITE|DELETE`, `FILE_FLAG_BACKUP_SEMANTICS`, all on one I/O
+  completion port; closed when no record uses the root, retried every 10 s when it fails (root deleted). Ignored:
+  anything under a `build*` or `.git` directory, `.obj .d .pch .tmp .sbkey .res .lib .exe .pdb .ilk` files, removals.
+  Buffer overflow (64 KiB) = the root changed unseen: its 256 most recently recorded records are prewarmed (a prewarm
+  whose key still hits is one process start). Test: daemon threads suspended while 300 files are written.
+- **Scheduling**: a changed dependency marks its records pending. They are queued (newest change first, no
+  duplicates, a running record is not started twice) once there was no relevant change for 300 ms **and** the last
+  one is 2.1 s old: `cc` stores nothing built from a file modified < 2 s before it started (§2), so an earlier
+  prewarm would compile for nothing. At most max(1, `slots_count()`/2) run at once, each `"<self> cc --prewarm
+  [--root=<root>] <argv...>"` in the record's cwd with the record's environment + `SIMPBUILD_DIR`, in a job object
+  (below-normal priority class for the whole tree, killed with the daemon), and still under a machine-wide job slot.
+  Exit codes feed `--status` (done / failed / last 8 errors); a prewarm running > 15 min is killed.
+- **`cc --prewarm`**: compiles exactly like a miss (same key: the caller's object path) but `/Fo` is a temp file in
+  the object's directory and `-Xclang -object-file-name=<object path as a normal compile passes it>` keeps
+  `S_OBJNAME` the same: byte-identical object (test: the hit after a prewarm vs a fresh compile in an empty cache).
+  The depfile is a temp too; the result is stored, nothing printed, the caller's object / depfile never touched, temp
+  files deleted. Returns 0 without compiling when a manifest entry matches and its object is still in the cache. Not
+  cacheable, internal failure or `SIMPBUILD_DISABLE` → does nothing, exit 0 (never a passthrough). Logged as event
+  `prewarm` (`simpbuild stats`: "prewarms"; nostore reasons and "failed" go in its detail).
+- **Measured** (debug simpbuild built through `simpbuild cc` with the daemon, 68 records): save of `src/sb/base.h` →
+  first prewarmed object stored 2.4 s later, all 30 dependent TUs stored after 4.1 s (8 at a time); the rebuild that
+  followed was all hits for the cacheable ones (13 TUs of this repo include a header mentioning `__DATE__` and are
+  never stored). The e2e test (one small TU): save → stored in 2.2–2.3 s.
+- Nothing depends on the daemon: without it everything works as in phase 1.
+
+Limitations: a dependency in a root no record has (e.g. headers of another checkout not built through simpbuild) is
+never watched; renames of whole directories aren't followed (only file names); records are lost on restart (the
+next build records them again); a TU that is never stored (`__DATE__`, ...) is recompiled by every prewarm of it;
+the foreground daemon writes progress to stdout while holding its lock (a parent that never reads that pipe would
+stall it — `--detach` has no stdout).
 
 Not done (low value measured): an in-memory identity service. A cache hit's header stats cost ~8 ms and trusting
 a watcher instead of stat would allow stale identities (wrong objects) in the window before a change notification.

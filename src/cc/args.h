@@ -38,6 +38,8 @@ struct RunSpec {
     const char* depfile;        // always set: the caller's -MF path or a temp one
     const char* dep_target;     // -MT value
     const char* root;           // non-null: add the remap flags for this root (DESIGN.md §3)
+    const char* object_name;    // non-null: also -Xclang -object-file-name=<it> right after /Fo (the object is
+                                // written elsewhere but must name this path: cc --prewarm)
 };
 // Appends the command line actually run (Windows quoting, zc/proc.h cmdline_arg) to *cmdline: argv[0] and every
 // argument not marked in `skip`, in their order, except that these are inserted right before "--" (or before the

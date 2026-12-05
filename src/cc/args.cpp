@@ -590,6 +590,10 @@ void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
     for (u32 i = 1; i < a->argv.count; i++) {
         if ((i32)i == at) {
             arg_joined(cmdline, &tmp, "/Fo", rs->obj ? rs->obj : a->obj);
+            if (rs->object_name) {
+                cmdline_arg(cmdline, "-Xclang");
+                arg_joined(cmdline, &tmp, "-object-file-name=", rs->object_name);
+            }
             const char* dep = rs->depfile ? rs->depfile : a->depfile;
             if (*dep) {
                 cmdline_arg(cmdline, "-clang:-MD");
