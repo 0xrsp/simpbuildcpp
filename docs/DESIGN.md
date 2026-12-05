@@ -80,7 +80,7 @@ Notes: clang-cl's `/Zi` == `/Z7` (debug info in the `.obj`, `/Fd` ignored), so o
   `--` is an input.
 - **Cacheable**: `-c` / `/c`, exactly one C / C++ source, an object output (`/Fo`, `-o`, or the default
   `<stem>.obj`).
-- **Passthrough**: no `-c`, several sources, `/E` `/EP` `/P` `/Zs` `-fsyntax-only`, `/Yc` `/Yu` `/Fp` (PCH, phase 2),
+- **Passthrough**: no `-c`, several sources, `/E` `/EP` `/P` `/Zs` `-fsyntax-only`, `/Y-` and `/Yc` / `/Yu` without `/Fp` (PCH with `/Fp`: §9.2),
   `/FA*` `/Fa` `/Fe` `/Fm` `/Fi` `/sourceDependencies` `/doc` `/analyze` `-ftime-trace*` `--analyze` `-save-temps`
   `-fmodules*` `/link` `-MD` without `-MF`, `-M` `-MM`, `-fcrash-diagnostics-dir`, unknown `@` failures.
 - Key: every argument except the compiler path (fingerprinted instead), the source (identity instead), `/Fo` / `-o`,
