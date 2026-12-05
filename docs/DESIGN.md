@@ -434,8 +434,7 @@ named like a wingdi.h macro (`SB_NONE`) breaks under a forced `<windows.h>`.
 Manifests for sane-win-term and lw-github-gui (+ libzcomms, imported with `base third_party/libzcomms`; its zc_ui uses
 the importer's `imgui`) live in `projects/` here until the projects adopt them (`-S <project dir>`). Checked
 (2026-12-05): every compile / rc / link command set equals CMake's (§10.3), and builds running every edge in
-dependency order with plain clang-cl (`simpbuild-tests.exe --sb-run <manifest> <source> <build> <config>`, until the
-executor exists) link both projects warning-free, debug and release; `sane-term-tests.exe` 100 / 100 and
+dependency order with plain clang-cl (a test-exe helper, removed once the executor existed) link both projects warning-free, debug and release; `sane-term-tests.exe` 100 / 100 and
 `lw-gh-tests.exe` 221 / 221 pass from those builds. CMake's `zc_test_main` OBJECT library is a static lib here (lld-link
 finds `wmain` in the archive). multi-acc-ade (CEF packaging) and peregrine-decomp (fixture custom commands) come later.
 

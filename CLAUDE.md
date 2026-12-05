@@ -1,8 +1,10 @@
 # simpbuild
 
-Build accelerator for the clang-cl + lld projects in `K:\source` (lw-github-gui, peregrine-decomp, multi-acc-ade,
-sane-win-term). Phase 1: `simpbuild cc`, a compiler launcher for the existing CMake + Ninja builds with a cache shared
-by every git worktree on the machine and a machine-wide job limit. Architecture, measurements and decisions:
+Build accelerator and build tool for the clang-cl + lld projects in `K:\source` (lw-github-gui, peregrine-decomp,
+multi-acc-ade, sane-win-term): `simpbuild cc`, a compiler launcher for CMake + Ninja builds with a cache shared by
+every git worktree on the machine and a machine-wide job limit (phase 1), PCH-aware caching and a compile-on-save
+daemon `simpbuild serve` (phase 2), and `simpbuild build`, which replaces CMake + Ninja with a manifest per project
+(phase 3; manifests in `projects/`). Architecture, measurements and decisions:
 [docs/DESIGN.md](docs/DESIGN.md) — read it first and keep it updated. Conventions follow `K:\source\sane-win-term`.
 
 ## Git
@@ -32,4 +34,5 @@ by every git worktree on the machine and a machine-wide job limit. Architecture,
 - `cmake --preset debug` then `cmake --build --preset debug` (or `release`). Warning-free in both.
 - Tests: `build/debug/simpbuild-tests.exe [filter...] [-v]`. Tests use temp dirs only (`test_temp_path8`) and an
   explicit cache dir (never the user's `%LOCALAPPDATA%\simpbuild`).
+- Areas also include `src/serve` (`serve.h`) and `src/build` (`graph.h`, `manifest.h`, `exec.h`).
 - A worktree without the submodule checked out: `cmake --preset debug -DSB_ZCOMMS_DIR=K:/source/simpbuildcpp/third_party/libzcomms`.

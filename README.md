@@ -1,6 +1,7 @@
 # simpbuild
 
-A compiler cache and machine-wide job limit for clang-cl + lld builds on Windows (CMake + Ninja).
+A compiler cache, machine-wide job limit and build tool for clang-cl + lld projects on Windows. Use it as a
+compiler launcher under CMake + Ninja, or replace both with `simpbuild build` and a small manifest.
 
 - **One cache for every git worktree.** Objects are compiled worktree-independent (the root is remapped out of the
   object), so a new worktree of a project that was built anywhere else on the machine gets its objects from the cache
@@ -75,7 +76,37 @@ linker turns them back into absolute paths (`K:\src\myproj-wt3\src\a.cpp`) with 
 | `simpbuild trim [--max-size <size>]` | delete the least recently used objects down to `<size>` (default: the size limit) |
 | `simpbuild config` | cache dir, size limit, job slots, root of the current directory, clang-cl and its toolchain fingerprint |
 | `simpbuild serve [--detach \| --stop \| --status]` | compile on save (below) |
+| `simpbuild build [-f <sb>] [-S <src>] [-B <dir>] [-c <config>] [-j N] [-k] [-v] [--no-cache] [--clean] [--compdb] [targets]` | build from a manifest (below) |
 | `simpbuild version`, `simpbuild help` | |
+
+## Without CMake: `simpbuild build`
+
+A project described by a manifest (`*.sb`) builds with no configure step and no generated build files: the manifest is
+read on every run (a few ms), every compile goes through the cache and job slots, and a `.sb_log` in the build dir
+records what ran. The language (flag sets, static libs, exes, DLLs, custom commands, globs, usage requirements like
+CMake's PUBLIC / PRIVATE, precompiled headers) is in [docs/DESIGN.md §10](docs/DESIGN.md).
+
+```
+simpbuild build -f projects\sane-win-term.sb -S K:\source\sane-win-term -c debug
+simpbuild build -f projects\lw-github-gui.sb -S K:\source\lw-github-gui -c release lw-gh-tests
+```
+
+`-S` is the source root (default: the manifest's directory), `-B` the build dir (default `<src>\build\sb-<config>`).
+The commands match what CMake generates for the same project (same defines, include dirs and flags per source), plus
+`/PDBSOURCEPATH`. `compile_commands.json` is written into the build dir. Manifests for sane-win-term, lw-github-gui
+and libzcomms are in [projects/](projects).
+
+```
+lib core
+    src src/core/*.cpp
+    public include src
+    use base_flags
+exe app windows
+    src src/app/*.cpp src/app/app.rc
+    use core
+    syslibs d3d11 dxgi
+    pch <windows.h> <atomic>
+```
 
 ## Compile on save: `simpbuild serve`
 
