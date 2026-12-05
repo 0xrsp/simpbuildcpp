@@ -53,7 +53,8 @@ struct Slot {
     void* h;                    // the owned mutex; null = none held
 };
 u32 slots_count();              // env SIMPBUILD_JOBS (1..64) else the logical processor count (capped at 64)
-// Waits for any of the slots_count() mutexes Local\simpbuild-slot-<i> (WAIT_ABANDONED counts as acquired).
+// Waits for any of the slots_count() mutexes Local\<prefix>-<i>, prefix = env SIMPBUILD_SLOT_NAME else
+// "simpbuild-slot" (WAIT_ABANDONED counts as acquired).
 // timeout_ms = 0xFFFFFFFF waits forever. False on timeout or a system error (the caller then runs without a slot).
 bool slot_acquire(Slot* s, u32 timeout_ms = 0xFFFFFFFFu);
 void slot_release(Slot* s);     // safe on a slot not held

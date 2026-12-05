@@ -73,6 +73,8 @@ Notes: clang-cl's `/Zi` == `/Z7` (debug info in the `.obj`, `/Fd` ignored), so o
 ## 4. Command line (clang-cl)
 
 - `@file` response files are expanded (UTF-8 / UTF-16 LE with BOM, Windows quoting rules).
+- **`/MD` `/MT` `/MDd` `/MTd` are the CRT choice in clang-cl**, not depfile options: dependency options exist only
+  wrapped (`-clang:-MD`, `/clang:-MF<file>`, a value may also come as the next `-clang:<value>`). `-MMD` = `-MD`.
 - Options start with `/` or `-`. Values may be joined (`/Fofoo.obj`, `-Ifoo`, `-imsvcfoo`) or separate (`-I foo`,
   `/Fo: foo`, `-Xclang x`, `-o foo`). `/clang:<opt>` and `-clang:<opt>` wrap a clang driver option. Everything after
   `--` is an input.
@@ -82,7 +84,7 @@ Notes: clang-cl's `/Zi` == `/Z7` (debug info in the `.obj`, `/Fd` ignored), so o
   `/FA*` `/Fa` `/Fe` `/Fm` `/Fi` `/sourceDependencies` `/doc` `/analyze` `-ftime-trace*` `--analyze` `-save-temps`
   `-fmodules*` `/link` `-MD` without `-MF`, `-M` `-MM`, `-fcrash-diagnostics-dir`, unknown `@` failures.
 - Key: every argument except the compiler path (fingerprinted instead), the source (identity instead), `/Fo` / `-o`,
-  `/Fd`, `-MF`, `-MT`, `-MQ`, `/showIncludes` (all handled separately), with the root replaced by `<root>` and the
+  `/Fd`, `-MD`, `-MF`, `-MT`, `-MQ` (all handled separately), with the root replaced by `<root>` and the
   remaining absolute cwd-relative paths kept as given.
 
 ## 5. Toolchain fingerprint
@@ -94,7 +96,8 @@ dirs changes (a new SDK / MSVC version appears next to the old one).
 
 ## 6. Job slots
 
-N named mutexes `Local\simpbuild-slot-<i>` (N = `SIMPBUILD_JOBS`, default = logical cores). A compile (miss or
+N named mutexes `Local\simpbuild-slot-<i>` (N = `SIMPBUILD_JOBS`, default = logical cores; the name prefix is
+`SIMPBUILD_SLOT_NAME`, default `simpbuild-slot`, so tests never share slots with real builds). A compile (miss or
 passthrough) waits on all of them with `WaitForMultipleObjects` (any); an abandoned mutex (crashed holder) counts as
 acquired. Every build of every worktree / agent on the machine shares the same N slots, whatever `-j` Ninja uses.
 `simpbuild run -- <cmd...>` runs any command under one slot (links: CMake `RULE_LAUNCH_LINK`).
