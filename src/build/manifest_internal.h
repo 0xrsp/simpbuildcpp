@@ -31,7 +31,7 @@ enum TargetKind : u8 { TK_FLAGS, TK_LIB, TK_EXE, TK_DLL, TK_CMD, TK_CONFIG };
 
 enum PropKind : u8 {
     P_SRC, P_INCLUDE, P_SYSINCLUDE, P_DEFINES, P_CFLAGS, P_LDFLAGS, P_SYSLIBS, P_USE, P_AFTER, P_RCDEPS, P_NAME,
-    P_PCH, P_PCH_EXCLUDE, P_IN, P_OUT, P_RUN, P_CWD, P_COUNT
+    P_PCH, P_PCH_EXCLUDE, P_IN, P_OUT, P_RUN, P_CWD, P_MANUAL, P_COUNT
 };
 
 struct MProp {
@@ -68,6 +68,7 @@ struct Target {
     const char* name;
     u8 kind;                    // TargetKind
     u8 windows;                 // exe: /subsystem:windows
+    u8 manual;                  // opt-in target: omitted from default build (explicit target name still builds it)
     u8 out_state;               // 0 = out path not computed, 1 = computing ($(out:) cycle check), 2 = done
     u8 resolved;
     u32 decl;                   // MLine of the statement

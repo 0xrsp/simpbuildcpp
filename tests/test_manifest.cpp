@@ -627,3 +627,45 @@ TEST(test_mf_config_block, "manifest: config blocks") {
     CHECK(has(e, " -DFAST ") && has(e, " /O1 ") && !has(e, "/GL") && !has(e, " -MT "));
     graph_free(&l.g);
 }
+
+TEST(test_mf_manual_and_cmd_globs, "manifest: manual targets and command input globs") {
+    char d[CAP];
+    proj("mf-manual", d);
+    put(d, "a.cpp", "");
+    put(d, "b.cpp", "");
+    put(d, "data\\keep.txt", "1");
+    put(d, "data\\sub\\also.txt", "2");
+    put(d, "data\\skip.txt", "3");
+    put(d, "simpbuild.sb",
+        "exe app\n"
+        "    src a.cpp\n"
+        "exe extra\n"
+        "    src b.cpp\n"
+        "    manual\n"
+        "command pack\n"
+        "    in data/** !data/skip.txt\n"
+        "    out pack.stamp\n"
+        "    run cmd.exe /c echo ok\n"
+        "    manual\n");
+    Loaded l;
+    load(&l, d);
+    LOAD_OK(l);
+    // Only `app` is in defaults; `extra` and `pack` are manual but still named targets.
+    CHECK(l.g.defaults.count == 1);
+    CHECK(lists(&l, &l.g.defaults, "\\build\\app.exe"));
+    CHECK(!lists(&l, &l.g.defaults, "\\build\\extra.exe"));
+    CHECK(!lists(&l, &l.g.defaults, "\\build\\pack.stamp"));
+    bool found_extra = false, found_pack = false;
+    for (u32 i = 0; i < l.g.target_names.count; i++) {
+        if (!strcmp(l.g.target_names.data[i], "extra")) found_extra = true;
+        if (!strcmp(l.g.target_names.data[i], "pack")) found_pack = true;
+    }
+    CHECK(found_extra && found_pack);
+    const Edge* pk = edge(&l, "CMD pack");
+    CHECK(pk && pk->ins.count == 2);
+    CHECK(pk && lists(&l, &pk->ins, "\\data\\keep.txt") && lists(&l, &pk->ins, "\\data\\sub\\also.txt"));
+    CHECK(pk && !lists(&l, &pk->ins, "\\data\\skip.txt"));
+    graph_free(&l.g);
+    expect_error("mf-e-man1", "exe x\n    src a.cpp\n    manual yes\n", "3", "`manual` takes no arguments");
+    expect_error("mf-e-man2", "flags f\n    manual\n", "2", "not allowed in a flag set");
+}

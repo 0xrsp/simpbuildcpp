@@ -369,7 +369,7 @@ static bool lower_target(Lower* L, u32 ti) {
             e->outs = outs;
             for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
             ok = finish_edge(L, ei);
-            if (ok)
+            if (ok && !t->manual)
                 for (u32 i = 0; i < e->outs.count; i++) vec_push(&g->defaults, g->edges.data[ei].outs.data[i]);
         }
         vec_free(&c.v);
@@ -573,7 +573,7 @@ static bool lower_target(Lower* L, u32 ti) {
     e->outs = outs;
     for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
     ok = finish_edge(L, ei);
-    if (ok) vec_push(&g->defaults, g->edges.data[ei].outs.data[0]);
+    if (ok && !t->manual) vec_push(&g->defaults, g->edges.data[ei].outs.data[0]);
     vec_free(&c.v);
     vec_free(&rsp);
     vec_free(&objs);

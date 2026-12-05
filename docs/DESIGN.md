@@ -307,11 +307,12 @@ lib <name>                                 # static library
 exe <name> [console|windows]               # executable (default console)
 dll <name>                                 # DLL (+ import library)
 command <name>                             # custom command
-    in <files...>                          # inputs (rebuild when they change)
+    in <files / globs...>                  # inputs (globs + !exclude supported; rebuild when they change)
     out <files...>                         # outputs (relative to the build dir)
     run <command line tokens...>           # several `run` lines run in order (cmd.exe /S /C "a && b")
     cwd <dir>                              # default: the build dir
     after <targets...>
+    manual                                 # optional (any lib/exe/dll/command): omitted from default build
 ```
 Target properties (one per line, `public` prefix = also applies to users; flag sets are always public):
 ```
@@ -333,6 +334,7 @@ name <base name>             # output file name (default: the target name)
 pch <headers...>             # precompiled header: `<windows.h>` -> #include <windows.h>, `imgui.h` -> #include
                              # "imgui.h", in order (see 10.4)
 pch-exclude <globs...>       # sources compiled without the PCH
+manual                       # opt-in target: omitted from default build (still buildable by target name)
 ```
 Usage requirements follow CMake: `use X` applies X's public properties to this target; `public use X` also passes
 them on to this target's users. Order: defines / include dirs = the config's, the target's own, then each used
@@ -450,6 +452,17 @@ Headers: `<windows.h> <atomic> <math.h> <stdio.h> <stdlib.h> <string.h>` (libzco
 Inside clang a TU gets ~4× faster (e.g. 216 → 48 ms); what remains of a ~200 ms debug compile is clang-cl process
 cost. No PCH where it doesn't pay: targets with 1–4 TUs (zc_fs measured: no gain), zc_text (no `<windows.h>`), imgui
 (its sources define `IMGUI_DEFINE_MATH_OPERATORS` before `imgui.h`).
+
+### 10.7 Phase 2–3 benchmark (`tools/compare.ps1`, Debug, median of 3 runs)
+
+| scenario | sane-win-term: cmake → sb | lw-github-gui: cmake → sb |
+|---|---|---|
+| `full-cold` (configure + build) | 11.55 s → 6.26 s (1.8×) | 19.12 s → 10.65 s (1.8×; quiet rep 1.2×) |
+| `new-worktree` (warm cache) | 11.77 s → 3.17 s (3.7×) | 29.68 s → 5.56 s (5.3×; quiet rep 2.7×) |
+| `noop` | 0.09 s → 0.02 s | 0.06 s → 0.04 s |
+| `edit-cpp` (1 leaf `.cpp`) | 1.11 s → 0.64 s (1.7×) | 1.14 s → 0.67 s (1.7×; quiet rep 1.2×) |
+| `edit-header` (wide header) | 3.08 s → 2.18 s (1.4×) | 9.20 s → 5.04 s (1.8×; quiet rep 1.0×) |
+| `edit-wait` (header + 8 s + `serve`) | 2.94 s → 0.55 s (5.3×) | 9.53 s → 1.74 s (5.5×; quiet rep 3.5×) |
 
 ## 11. Code map
 

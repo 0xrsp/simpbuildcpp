@@ -315,18 +315,55 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
             }
             break;
         case P_RCDEPS:
-        case P_IN:
             for (u32 i = 0; i < v.count && ok; i++) {
                 if (!mf_path(m, p.line, v.data[i], path, sizeof(path))) {
                     ok = false;
                     break;
                 }
-                if (p.kind == P_RCDEPS && !path_is_file(path) && !is_generated(m, path)) {
+                if (!path_is_file(path) && !is_generated(m, path)) {
                     ok = mf_fail(m, p.line, "file not found: %s", path);
                     break;
                 }
-                vec_push(p.kind == P_RCDEPS ? &t->rcdeps : &t->ins, mf_strdup(m, path));
+                vec_push(&t->rcdeps, mf_strdup(m, path));
             }
+            break;
+        case P_IN:
+            for (u32 i = 0; i < v.count && ok; i++) {
+                const char* s = v.data[i];
+                const bool excl = s[0] == '!';
+                if (!mf_path(m, p.line, excl ? s + 1 : s, path, sizeof(path))) {
+                    ok = false;
+                    break;
+                }
+                if (excl) {
+                    vec_push(&excludes, mf_strdup(m, path));
+                } else if (glob_has_wild(path)) {
+                    found.count = 0;
+                    if (!glob_expand(&m->arena, path, &found, m->err, m->cap)) {
+                        char msg[512];
+                        str_copy(msg, sizeof(msg), m->err);
+                        ok = mf_fail(m, p.line, "%s", msg);
+                        break;
+                    }
+                    for (u32 k = 0; k < found.count; k++) {
+                        bool dup = false;
+                        for (u32 j = 0; j < t->ins.count && !dup; j++) dup = str_ieq(t->ins.data[j], found.data[k]);
+                        if (!dup) vec_push(&t->ins, found.data[k]);
+                    }
+                } else {
+                    const char* dup_s = mf_strdup(m, path);
+                    bool dup = false;
+                    for (u32 j = 0; j < t->ins.count && !dup; j++) dup = str_ieq(t->ins.data[j], dup_s);
+                    if (!dup) vec_push(&t->ins, dup_s);
+                }
+            }
+            break;
+        case P_MANUAL:
+            if (v.count != 0) {
+                ok = mf_fail(m, p.line, "`manual` takes no arguments");
+                break;
+            }
+            t->manual = 1;
             break;
         case P_OUT:
             if (!v.count) {
@@ -388,6 +425,13 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
             if (!drop) t->srcs.data[k++] = t->srcs.data[i];
         }
         t->srcs.count = k;
+        u32 ki = 0;
+        for (u32 i = 0; i < t->ins.count; i++) {
+            bool drop = false;
+            for (u32 e = 0; e < excludes.count && !drop; e++) drop = glob_match(excludes.data[e], t->ins.data[i]);
+            if (!drop) t->ins.data[ki++] = t->ins.data[i];
+        }
+        t->ins.count = ki;
     }
     vec_free(&v);
     vec_free(&excludes);

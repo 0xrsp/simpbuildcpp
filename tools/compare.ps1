@@ -87,8 +87,9 @@ for ($rep = 1; $rep -le $Reps; $rep++) {
         Edit-File (Join-Path $wt2 $Header); $r["edit-header"] += ,(Build $setup $wt2 $false)
         $daemon = $null
         if ($usesCache[$setup]) { $daemon = Start-Process -FilePath $sb -ArgumentList "serve" -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500 }
-        # The daemon learns commands from compiles: one build with it running before the timed edit.
-        Edit-File (Join-Path $wt2 $Leaf); Build $setup $wt2 $false | Out-Null
+        # The daemon learns commands from compiles: rebuild dependents of $Header with it running before the timed edit.
+        Edit-File (Join-Path $wt2 $Header); Build $setup $wt2 $false | Out-Null
+        if ($usesCache[$setup]) { Start-Sleep -Milliseconds 800 }
         Edit-File (Join-Path $wt2 $Header); Start-Sleep -Seconds 8
         $r["edit-wait"] += ,(Build $setup $wt2 $false)
         if ($daemon) { & $sb serve --stop | Out-Null; Start-Sleep -Milliseconds 300; if (-not $daemon.HasExited) { $daemon.Kill() } }

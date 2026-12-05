@@ -202,7 +202,7 @@ static const PropName PROPS[] = {
     {"cflags", P_CFLAGS},   {"ldflags", P_LDFLAGS}, {"syslibs", P_SYSLIBS},       {"use", P_USE},
     {"after", P_AFTER},     {"rcdeps", P_RCDEPS},   {"name", P_NAME},             {"pch", P_PCH},
     {"pch-exclude", P_PCH_EXCLUDE}, {"in", P_IN},   {"out", P_OUT},               {"run", P_RUN},
-    {"cwd", P_CWD},
+    {"cwd", P_CWD},         {"manual", P_MANUAL},
 };
 
 // Which properties a kind of block accepts, and which may be `public`.
@@ -214,7 +214,8 @@ static bool prop_allowed(u8 tkind, u8 prop) {
     case TK_FLAGS:
         return prop == P_INCLUDE || prop == P_SYSINCLUDE || prop == P_DEFINES || prop == P_CFLAGS ||
                prop == P_LDFLAGS || prop == P_SYSLIBS || prop == P_USE;
-    case TK_CMD: return prop == P_IN || prop == P_OUT || prop == P_RUN || prop == P_CWD || prop == P_AFTER;
+    case TK_CMD:
+        return prop == P_IN || prop == P_OUT || prop == P_RUN || prop == P_CWD || prop == P_AFTER || prop == P_MANUAL;
     default: return prop != P_IN && prop != P_OUT && prop != P_RUN && prop != P_CWD;
     }
 }
