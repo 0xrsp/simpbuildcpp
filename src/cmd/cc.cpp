@@ -1,0 +1,505 @@
+// simpbuild cc: the compiler launcher (DESIGN.md §2, §3). Golden rules: never break a build (any internal failure
+// runs the compiler exactly as given) and never return a wrong object (unsure = miss / passthrough).
+#include "cmd/cmd.h"
+#include "cmd/cmd_util.h"
+#include "cc/args.h"
+#include "cache/store.h"
+#include "os/os.h"
+#include "zc/fileio.h"
+#include "zc/str.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+namespace sb {
+
+namespace {
+
+constexpr u64 FILETIME_PER_SEC = 10000000ull;
+const char* const KEY_ENV[] = {"CL", "_CL_", "CCC_OVERRIDE_OPTIONS"};
+
+struct Cc {
+    u64 t0;
+    const char* root_opt;           // --root=<dir> (null = none)
+    int argc;                       // the compiler's argv (argv[0] = compiler)
+    char** argv;
+    Vec<char> raw;                  // the compiler command line as given (raw tail of ours)
+
+    char cwd[PATH_CAP];
+    CcArgs args;
+    bool args_ok;
+    Store store;
+    bool store_ok;
+
+    bool has_root;
+    char root[PATH_CAP];            // normalized, long form (root_detect): identities, stored dep paths
+    char root_sp[PATH_CAP];         // the root as the command spells it (prefix map, <root> in text)
+
+    char compiler[PATH_CAP];
+    Digest toolchain;
+    IdCtx ids;
+    bool ids_ok;
+    char src_abs[PATH_CAP];
+    Digest src_id;
+    u32 src_flags;
+    Digest key1;
+
+    char obj_run[PATH_CAP];         // object path given to the compiler (relative to cwd when under it)
+    char obj_abs[PATH_CAP];
+};
+
+u32 elapsed_ms(const Cc* c) {
+    u64 d = now_ms() - c->t0;
+    return d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)d;
+}
+
+void log_event(Cc* c, u8 ev, const char* detail) {
+    if (c->store_ok) store_log(&c->store, ev, elapsed_ms(c), detail);
+}
+
+// Sets `why` and returns false.
+PRINTF_FMT(3, 4) bool why_false(char* why, u32 cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, cap, fmt, ap);
+    va_end(ap);
+    return false;
+}
+
+// Internal failure: logged as an error; the caller then runs the compiler as given.
+PRINTF_FMT(4, 5) bool fail(Cc* c, char* why, u32 cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(why, cap, fmt, ap);
+    va_end(ap);
+    log_event(c, EV_ERROR, why);
+    return false;
+}
+
+void hash_env(Hasher* h, const char* name) {
+    char v[4096];
+    hasher_str(h, name);
+    bool set = cmd_env(name, v, sizeof(v));
+    hasher_u64(h, set ? 1 : 0);
+    hasher_str(h, set ? v : "");
+}
+
+// `text` with the root replaced by ROOT_TOKEN (no root: as is), appended to *out.
+void normalize_text(const Cc* c, Vec<char>* out, const char* text, u32 len) {
+    if (c->has_root)
+        text_replace_path(out, text, len, c->root_sp, ROOT_TOKEN);
+    else
+        vec_append(out, text, len);
+}
+
+// Recorded dependency path -> absolute path to check now. False when it can't name a file here.
+bool expand_dep(const Cc* c, const char* rec, char* out, u32 cap) {
+    u32 tl = (u32)strlen(ROOT_TOKEN);
+    if (strncmp(rec, ROOT_TOKEN, tl) == 0) {
+        if (!c->has_root) return false;
+        const char* rest = rec + tl;
+        if (*rest && !is_sep(*rest)) return false;
+        int n = snprintf(out, cap, "%s%s", c->root, rest);
+        if (n < 0 || (u32)n >= cap) return false;
+        path_normalize(out);
+        return true;
+    }
+    if (!path_is_absolute(rec)) return false;
+    if (str_copy(out, cap, rec) + 1 >= cap) return false;
+    return true;
+}
+
+// Absolute dependency path -> recorded form ("<root>\..." under the root, else absolute). False when it doesn't fit.
+bool record_dep(const Cc* c, const char* abs, char* out, u32 cap) {
+    u32 off = 0;
+    int n;
+    if (c->has_root && path_under(abs, c->root, &off))
+        n = abs[off] ? snprintf(out, cap, "%s\\%s", ROOT_TOKEN, abs + off) : snprintf(out, cap, "%s", ROOT_TOKEN);
+    else
+        n = snprintf(out, cap, "%s", abs);
+    return n >= 0 && (u32)n < cap;
+}
+
+bool write_file_atomic(const char* path, const void* data, u32 len) {
+    char err[256];
+    return file_write_atomic_ex(path, data, len, ATOMIC_CREATE_DIRS, err, sizeof(err));
+}
+
+// Last-write time = now (CopyFile keeps the cached object's time; Ninja must see the output newer than its inputs).
+void touch_now(const char* path) {
+    u64 ft = now_filetime();
+    u64 unix_ms = (ft - 116444736000000000ull) / 10000ull;
+    file_set_mtime_ms(path, unix_ms);
+}
+
+// ---- hit -------------------------------------------------------------------------------------------------------
+
+// Every recorded dependency has its recorded identity now.
+bool entry_matches(Cc* c, const ManifestEntry& e) {
+    char path[PATH_CAP];
+    for (u32 i = 0; i < e.deps.count; i++) {
+        const DepRec& d = e.deps.data[i];
+        if (!d.path || !expand_dep(c, d.path, path, sizeof(path))) return false;
+        Digest id;
+        u32 flags = 0;
+        if (!file_identity(&c->ids, path, &id, &flags)) return false;
+        if (!digest_eq(id, d.id)) return false;
+    }
+    return e.deps.count > 0;
+}
+
+// Gives the caller the cached result: the object is already in place (store_result_get); writes the depfile and
+// replays the output. False = treat as a miss.
+bool replay(Cc* c, const Vec<char>& text) {
+    ResultBlob b;
+    if (!blob_decode(text.data, text.count, &b)) return false;
+    Vec<char> out = {};
+    Vec<char> dep = {};
+    bool ok = true;
+    if (c->has_root)
+        text_replace_path(&out, b.output, b.output_len, ROOT_TOKEN, c->root_sp);
+    else
+        vec_append(&out, b.output, b.output_len);
+    if (!c->has_root && out.data && strstr(out.data, ROOT_TOKEN)) ok = false;
+    if (ok && c->args.depfile[0]) {
+        const char* target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
+        char dep_abs[PATH_CAP];
+        path_absolute(c->args.depfile, c->cwd, dep_abs, sizeof(dep_abs));
+        ok = depfile_from_deps(&dep, target, b.deps, b.deps_len, c->has_root ? c->root_sp : nullptr) &&
+             write_file_atomic(dep_abs, dep.data, dep.count);
+    }
+    if (ok) {
+        touch_now(c->obj_abs);
+        if (out.count) out_write(out.data, out.count);
+    }
+    vec_free(&out);
+    vec_free(&dep);
+    return ok;
+}
+
+bool try_hit(Cc* c) {
+    Manifest m = {};
+    bool hit = false;
+    if (store_manifest_load(&c->store, c->key1, &m)) {
+        for (u32 i = 0; i < m.entries.count && !hit; i++) {
+            const ManifestEntry& e = m.entries.data[i];
+            if (!entry_matches(c, e)) continue;
+            Vec<char> text = {};
+            char err[512] = "";
+            if (store_result_get(&c->store, e.result, c->obj_abs, &text, err, sizeof(err)))
+                hit = replay(c, text);
+            else if (err[0])
+                log_event(c, EV_ERROR, err);
+            vec_free(&text);
+        }
+    }
+    manifest_free(&m);
+    return hit;
+}
+
+// ---- miss ------------------------------------------------------------------------------------------------------
+
+// After a successful compile: identities of every dependency, then the result + manifest entry. Returns false with
+// `why` set when the result must not be stored (EV_NOSTORE), true when stored or a store error was logged.
+bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u32 cap) {
+    if (c->src_flags & ID_TIME_MACRO) return why_false(why, cap, "__DATE__/__TIME__ in the source");
+    if (c->src_flags & ID_TOO_NEW) return why_false(why, cap, "source modified < 2 s ago");
+    Vec<char> dtext = {};
+    if (!file_read(dep_abs, &dtext)) return why_false(why, cap, "depfile not written");
+    Vec<char*> deps = {};
+    bool parsed = depfile_parse(dtext.data, dtext.count, &deps);
+    vec_free(&dtext);
+    if (!parsed || deps.count == 0) {
+        str_list_free(&deps);
+        return why_false(why, cap, "depfile unreadable");
+    }
+
+    ManifestEntry e = {};
+    Vec<char> dep_lines = {};
+    bool ok = true;
+    char abs[PATH_CAP], rec[PATH_CAP];
+    for (u32 i = 0; i < deps.count && ok; i++) {
+        path_absolute(deps.data[i], c->cwd, abs, sizeof(abs));
+        Digest id;
+        u32 flags = 0;
+        if (!abs[0] || !file_identity(&c->ids, abs, &id, &flags)) {
+            snprintf(why, cap, "can't identify %s", deps.data[i]);
+            ok = false;
+        } else if (flags & ID_TIME_MACRO) {
+            snprintf(why, cap, "__DATE__/__TIME__ in %s", deps.data[i]);
+            ok = false;
+        } else if (flags & ID_TOO_NEW) {
+            snprintf(why, cap, "%s modified < 2 s ago", deps.data[i]);
+            ok = false;
+        } else if (!record_dep(c, abs, rec, sizeof(rec)) || strchr(deps.data[i], '\n')) {
+            snprintf(why, cap, "dependency path too long");
+            ok = false;
+        } else {
+            DepRec* d = vec_push(&e.deps);
+            char* p = d ? (char*)malloc(strlen(rec) + 1) : nullptr;
+            if (!p) {
+                if (d) e.deps.count--;
+                snprintf(why, cap, "out of memory");
+                ok = false;
+            } else {
+                strcpy(p, rec);
+                d->path = p;
+                d->id = id;
+                normalize_text(c, &dep_lines, deps.data[i], (u32)strlen(deps.data[i]));
+                vec_append_str(&dep_lines, "\n");
+            }
+        }
+    }
+    str_list_free(&deps);
+
+    if (ok) {
+        Hasher h;
+        hasher_begin(&h);
+        hasher_str(&h, "simpbuild-result");
+        hasher_digest(&h, c->key1);
+        hasher_u64(&h, e.deps.count);
+        for (u32 i = 0; i < e.deps.count; i++) {
+            hasher_str(&h, e.deps.data[i].path);
+            hasher_digest(&h, e.deps.data[i].id);
+        }
+        e.result = hasher_end(&h);
+        if (digest_is_zero(e.result)) {
+            snprintf(why, cap, "hash failed");
+            ok = false;
+        }
+    }
+    if (ok) {
+        Vec<char> out_norm = {};
+        Vec<char> blob = {};
+        normalize_text(c, &out_norm, rr.output.data ? rr.output.data : "", rr.output.count);
+        blob_encode(&blob, out_norm.data ? out_norm.data : "", out_norm.count, dep_lines.data ? dep_lines.data : "",
+                    dep_lines.count);
+        char err[512] = "";
+        if (!blob.data) {
+            log_event(c, EV_ERROR, "out of memory");
+        } else if (!store_result_put(&c->store, e.result, c->obj_abs, blob.data, blob.count, err, sizeof(err))) {
+            log_event(c, EV_ERROR, err[0] ? err : "store_result_put failed");
+        } else if (!store_manifest_add(&c->store, c->key1, e)) {
+            log_event(c, EV_ERROR, "store_manifest_add failed");
+        }
+        vec_free(&out_norm);
+        vec_free(&blob);
+    }
+    for (u32 i = 0; i < e.deps.count; i++) free(e.deps.data[i].path);
+    vec_free(&e.deps);
+    vec_free(&dep_lines);
+    return ok;
+}
+
+// Compiles with the remap flags and a depfile, stores the result when it may. False = couldn't run the compiler
+// (the caller falls back to the command as given).
+bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
+    char dep_abs[PATH_CAP];
+    char dep_run[PATH_CAP];
+    bool temp_dep = !c->args.depfile[0];
+    if (temp_dep) {
+        char dir[PATH_CAP];
+        path_dir_of(dir, sizeof(dir), c->obj_abs);
+        if (!dir[0]) return fail(c, why, cap, "object directory of %s", c->obj_abs);
+        temp_path(dep_abs, sizeof(dep_abs), dir, "simpbuild-dep");
+        if (!dep_abs[0]) return fail(c, why, cap, "temp depfile path");
+        str_copy(dep_run, sizeof(dep_run), dep_abs);
+    } else {
+        str_copy(dep_run, sizeof(dep_run), c->args.depfile);
+        path_absolute(c->args.depfile, c->cwd, dep_abs, sizeof(dep_abs));
+    }
+
+    RunSpec rs = {};
+    rs.obj = c->obj_run;
+    rs.depfile = dep_run;
+    rs.dep_target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
+    rs.root = c->has_root ? c->root_sp : nullptr;
+    Vec<char> cmdline = {};
+    cc_run_cmdline(&c->args, &rs, &cmdline);
+    if (!cmdline.data) return fail(c, why, cap, "out of memory");
+
+    Slot slot = {};
+    slot_acquire(&slot);
+    RunResult rr = {};
+    char err[512] = "";
+    bool started = run_capture(cmdline.data, nullptr, &rr, err, sizeof(err));
+    slot_release(&slot);
+    vec_free(&cmdline);
+    if (!started) {
+        run_result_free(&rr);
+        if (temp_dep) file_delete(dep_abs);
+        return fail(c, why, cap, "can't start the compiler: %s", err);
+    }
+
+    *exit_code = rr.exit_code;
+    if (rr.exit_code != 0) {
+        log_event(c, EV_MISS, "failed");
+    } else {
+        char nostore[PATH_CAP + 64] = "";
+        if (store_result(c, rr, dep_abs, nostore, sizeof(nostore))) {
+            log_event(c, EV_MISS, c->args.argv.data[c->args.src_index]);
+            store_maybe_trim(&c->store);
+        } else {
+            log_event(c, EV_NOSTORE, nostore);
+        }
+    }
+    if (rr.output.count) out_write(rr.output.data, rr.output.count);
+    if (temp_dep) file_delete(dep_abs);
+    run_result_free(&rr);
+    return true;
+}
+
+// ---- the cached path -------------------------------------------------------------------------------------------
+
+// True when handled here (hit, or the compile ran: *exit_code set). False = run the command as given; `why` says
+// why (already logged as EV_ERROR for internal failures).
+bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
+    char err[512] = "";
+    if (!cwd_get(c->cwd, sizeof(c->cwd))) return why_false(why, cap, "can't read the cwd");
+    c->args_ok = true;
+    if (!cc_parse(&c->args, c->argc, c->argv, c->cwd, err, sizeof(err)))
+        return why_false(why, cap, "response file: %s", err);
+    c->store_ok = store_open(&c->store, nullptr, err, sizeof(err));
+    if (!c->store_ok) return why_false(why, cap, "cache: %s", err);
+    if (!c->args.cacheable || c->args.src_index < 0 || (u32)c->args.src_index >= c->args.argv.count)
+        return why_false(why, cap, "%s", c->args.why[0] ? c->args.why : "not cacheable");
+    const char* src = c->args.argv.data[c->args.src_index];     // expanded argv (response files inlined)
+
+    // Root (DESIGN.md §2) and its spelling in this command (§3: the prefix map must match the command's paths).
+    if (!(cmd_env("SIMPBUILD_REMAP", err, sizeof(err)) && strcmp(err, "0") == 0))
+        c->has_root = root_detect(c->root_opt, c->cwd, c->root, sizeof(c->root));
+    if (c->has_root) {
+        u32 n = (u32)strlen(c->root);
+        while (n > 0 && is_sep(c->root[n - 1])) n--;
+        if (path_is_absolute(src) && path_under(src, c->root, nullptr) && strlen(src) >= n)
+            str_copy_n(c->root_sp, sizeof(c->root_sp), src, n);
+        else
+            str_copy(c->root_sp, sizeof(c->root_sp), c->root);
+    }
+
+    if (!find_program(c->argv[0], c->compiler, sizeof(c->compiler)))
+        return fail(c, why, cap, "compiler not found: %s", c->argv[0]);
+    if (!toolchain_fingerprint(c->store.dir, c->compiler, &c->toolchain, err, sizeof(err)))
+        return fail(c, why, cap, "toolchain fingerprint: %s", err);
+
+    id_init(&c->ids, c->has_root ? c->root : nullptr, now_filetime() - 2 * FILETIME_PER_SEC);
+    c->ids_ok = true;
+    path_absolute(src, c->cwd, c->src_abs, sizeof(c->src_abs));
+    if (!c->src_abs[0] || !file_identity(&c->ids, c->src_abs, &c->src_id, &c->src_flags))
+        return why_false(why, cap, "source not readable: %s", src);
+
+    // Object: relative to the cwd when it's under it (an absolute /Fo lands in S_OBJNAME, DESIGN.md §3).
+    u32 off = 0;
+    if (path_is_absolute(c->args.obj) && path_under(c->args.obj, c->cwd, &off) && c->args.obj[off])
+        str_copy(c->obj_run, sizeof(c->obj_run), c->args.obj + off);
+    else
+        str_copy(c->obj_run, sizeof(c->obj_run), c->args.obj);
+    path_absolute(c->args.obj, c->cwd, c->obj_abs, sizeof(c->obj_abs));
+    if (!c->obj_run[0] || !c->obj_abs[0]) return fail(c, why, cap, "object path: %s", c->args.obj);
+
+    // key1 (DESIGN.md §2).
+    Hasher h;
+    hasher_begin(&h);
+    hasher_str(&h, "simpbuild-key1");
+    hasher_u64(&h, FORMAT_VERSION);
+    hasher_digest(&h, c->toolchain);
+    hasher_u64(&h, c->has_root ? 1 : 0);
+    off = 0;
+    if (c->has_root && path_under(c->cwd, c->root, &off)) {
+        hasher_str(&h, "cwd-rel");
+        hasher_str(&h, c->cwd + off);
+    } else {
+        hasher_str(&h, "cwd-abs");
+        hasher_str(&h, c->cwd);
+    }
+    hasher_u64(&h, c->args.lang);
+    cc_hash_args(&c->args, c->has_root ? c->root_sp : nullptr, &h);
+    Vec<char> src_norm = {};
+    normalize_text(c, &src_norm, src, (u32)strlen(src));
+    hasher_str_n(&h, src_norm.data ? src_norm.data : "", src_norm.count);
+    vec_free(&src_norm);
+    hasher_digest(&h, c->src_id);
+    for (const char* name : KEY_ENV) hash_env(&h, name);
+    c->key1 = hasher_end(&h);
+    if (digest_is_zero(c->key1)) return fail(c, why, cap, "hash failed");
+
+    if (!(c->src_flags & ID_TIME_MACRO) && try_hit(c)) {
+        log_event(c, EV_HIT, src);
+        *exit_code = 0;
+        return true;
+    }
+    return compile(c, exit_code, why, cap);
+}
+
+}   // namespace
+
+// The command as given, under a job slot (DESIGN.md §2 passthrough). store may be null (no log).
+static int run_passthrough(Store* store, const char* cmdline, u64 t0, const char* why) {
+    Slot slot = {};
+    slot_acquire(&slot);
+    i32 code = 1;
+    char err[512] = "";
+    bool ok = run_inherit(cmdline, nullptr, &code, err, sizeof(err));
+    slot_release(&slot);
+    if (!ok) {
+        err_printf("simpbuild: can't run the compiler: %s\n", err);
+        code = 1;
+    }
+    if (store) {
+        u64 d = now_ms() - t0;
+        store_log(store, ok ? EV_PASSTHROUGH : EV_ERROR, d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)d,
+                  ok ? why : err);
+    }
+    return code;
+}
+
+int cmd_cc(int argc, char** argv) {
+    Cc* c = (Cc*)calloc(1, sizeof(Cc));
+    if (!c) return 2;
+    c->t0 = now_ms();
+    int i = 0;
+    for (; i < argc; i++) {
+        if (strncmp(argv[i], "--root=", 7) == 0)
+            c->root_opt = argv[i] + 7;
+        else
+            break;
+    }
+    if (i >= argc) {
+        err_printf("usage: simpbuild cc [--root=<dir>] <compiler> <args...>\n");
+        free(c);
+        return 2;
+    }
+    c->argc = argc - i;
+    c->argv = argv + i;
+    cmd_command_tail(argc, argv, i, &c->raw);
+    if (!c->raw.data) {
+        free(c);
+        return 2;
+    }
+
+    int code;
+    if (cmd_env_flag("SIMPBUILD_DISABLE")) {
+        code = 1;
+        char err[512] = "";
+        i32 ec = 1;
+        if (run_inherit(c->raw.data, nullptr, &ec, err, sizeof(err)))
+            code = ec;
+        else
+            err_printf("simpbuild: can't run the compiler: %s\n", err);
+    } else {
+        i32 ec = 0;
+        char why[PATH_CAP + 64] = "";
+        if (cc_cached(c, &ec, why, sizeof(why)))
+            code = ec;
+        else
+            code = run_passthrough(c->store_ok ? &c->store : nullptr, c->raw.data, c->t0, why);
+    }
+
+    if (c->ids_ok) id_free(&c->ids);
+    if (c->args_ok) cc_free(&c->args);
+    vec_free(&c->raw);
+    free(c);
+    return code;
+}
+
+}   // namespace sb
