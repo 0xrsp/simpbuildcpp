@@ -61,7 +61,7 @@ struct Stats {
     u64 count[EV_COUNT];
     u64 ms[EV_COUNT];           // summed durations per event
     u64 objects, object_bytes;  // r\*.obj
-    u64 total_bytes;            // everything under r\ and m\
+    u64 total_bytes;            // everything under r\ and m\ (bytes)
     u64 manifests;
     u64 since_unix_ms;          // oldest event counted (0 = none)
 };
