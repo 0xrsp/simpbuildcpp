@@ -1,0 +1,82 @@
+#pragma once
+// OS-facing pieces: worktree root, file identity, toolchain fingerprint, job slots, running processes.
+#include "sb/base.h"
+#include "zc/hashmap.h"
+#include "zc/strpool.h"
+
+namespace sb {
+
+// ---- paths / root ------------------------------------------------------------------------------------------------
+bool cwd_get(char* out, u32 cap);
+// GetFullPathNameW (relative to the process cwd) + GetLongPathNameW (8.3 names expanded) + path_normalize.
+// False when the path doesn't exist.
+bool path_long(const char* in, char* out, u32 cap);
+// Absolute form of `path` (relative ones joined to `base`), normalized; doesn't touch the disk.
+void path_absolute(const char* path, const char* base, char* out, u32 cap);
+// Worktree root (DESIGN.md §2): explicit_root (may be null / "") else env SIMPBUILD_ROOT else the nearest ancestor of
+// cwd (cwd itself included) containing ".git" (directory or file). Result through path_long. False when none.
+bool root_detect(const char* explicit_root, const char* cwd, char* out, u32 cap);
+
+// ---- file identity -----------------------------------------------------------------------------------------------
+enum IdFlags : u32 {
+    ID_CONTENT = 1,             // identity is a content hash (file under root); else H(path, size, mtime)
+    ID_TIME_MACRO = 2,          // content under root mentions __DATE__ / __TIME__ / __TIMESTAMP__
+    ID_TOO_NEW = 4,             // last-write time >= not_after (being edited: don't store results built from it)
+};
+struct IdCtx {
+    const char* root;           // may be null: every file is identified by path / size / mtime
+    u64 not_after;              // FILETIME (now_filetime() - 2 s at compile start); 0 = no check
+    HashMap memo;               // hash64 of the lower-cased normalized path -> index into ids / flags
+    Vec<Digest> ids;
+    Vec<u32> flags;
+    Vec<u8> ok;
+};
+void id_init(IdCtx* c, const char* root, u64 not_after);
+void id_free(IdCtx* c);
+// Identity of an absolute, normalized path. Under root: SHA-256 of "c" + content (and the ID_TIME_MACRO scan);
+// elsewhere SHA-256 of "s" + lower-cased path + size + last-write time. Memoized per process (the same path is asked
+// for many times per compile). False when the file doesn't exist / can't be read.
+bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags);
+
+// ---- toolchain -----------------------------------------------------------------------------------------------
+// A bare name ("clang-cl") is searched on PATH (".exe" added when there is no extension); a path is made absolute
+// (path_long). False when not found.
+bool find_program(const char* name, char* out, u32 cap);
+// DESIGN.md §5. compiler: absolute path. The fingerprint is cached in <store_dir>\tc\<H(compiler path, size, mtime,
+// env)> (text: digest line, then "<dir> <mtime>" lines for the parents of the reported include dirs) and recomputed
+// when one of those mtimes changed. The -### run: "<compiler> -### /c /TP <tmp>.cpp" (a temp source that doesn't need
+// to exist: -### doesn't open it), parsing the "-internal-isystem" "<dir>" pairs from stderr.
+bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* out, char* err, u32 cap);
+
+// ---- job slots (DESIGN.md §6) ------------------------------------------------------------------------------------
+struct Slot {
+    void* h;                    // the owned mutex; null = none held
+};
+u32 slots_count();              // env SIMPBUILD_JOBS (1..64) else the logical processor count (capped at 64)
+// Waits for any of the slots_count() mutexes Local\simpbuild-slot-<i> (WAIT_ABANDONED counts as acquired).
+// timeout_ms = 0xFFFFFFFF waits forever. False on timeout or a system error (the caller then runs without a slot).
+bool slot_acquire(Slot* s, u32 timeout_ms = 0xFFFFFFFFu);
+void slot_release(Slot* s);     // safe on a slot not held
+
+// ---- processes ---------------------------------------------------------------------------------------------------
+struct RunResult {
+    i32 exit_code;
+    Vec<char> output;           // stdout and stderr merged in the order written, NUL-terminated
+};
+// Runs a full command line (argv[0] included, Windows quoting) in cwd (null = ours) and captures all output (no size
+// cap). No console window. False when it couldn't start (err filled).
+bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, u32 cap);
+// Runs with our stdin / stdout / stderr handles inherited (no capture) and waits. False when it couldn't start.
+bool run_inherit(const char* cmdline, const char* cwd, i32* exit_code, char* err, u32 cap);
+void run_result_free(RunResult* r);
+// Windows-quoted command line from an argv (round-trips through CommandLineToArgvW).
+void cmdline_from_argv(Vec<char>* out, int argc, const char* const* argv);
+
+// A path for a temp file in dir: dir\<prefix>.<pid>.<tick>.<counter>.tmp (not created).
+void temp_path(char* out, u32 cap, const char* dir, const char* prefix);
+// Reads a whole file (NUL-terminated, count excludes it). False when missing / unreadable.
+bool file_read(const char* path, Vec<char>* out);
+// Last-write time (FILETIME) and size. False when missing.
+bool file_stat(const char* path, u64* mtime, u64* size);
+
+}   // namespace sb

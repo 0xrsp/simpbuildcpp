@@ -1,0 +1,16 @@
+build/
+out/
+.vs/
+.vscode/
+.cache/
+*.user
+CMakeUserPresets.json
+compile_commands.json
+.claude/worktrees/
+*.tmp
+# editor swap / backup files (may contain local paths, user and host names)
+*.swp
+*.swo
+.*.sw?
+*~
+.overseer/
