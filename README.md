@@ -74,7 +74,31 @@ linker turns them back into absolute paths (`K:\src\myproj-wt3\src\a.cpp`) with 
 | `simpbuild clear` | delete every cached object and manifest |
 | `simpbuild trim [--max-size <size>]` | delete the least recently used objects down to `<size>` (default: the size limit) |
 | `simpbuild config` | cache dir, size limit, job slots, root of the current directory, clang-cl and its toolchain fingerprint |
+| `simpbuild serve [--detach \| --stop \| --status]` | compile on save (below) |
 | `simpbuild version`, `simpbuild help` | |
+
+## Compile on save: `simpbuild serve`
+
+```
+simpbuild serve --detach      # start one in the background (does nothing if one runs)
+simpbuild serve --status      # records, watched roots, prewarms done / failed / running / queued, last errors
+simpbuild serve --stop
+simpbuild serve               # the same daemon in the foreground (Ctrl-C stops it; prints every prewarm)
+```
+
+While it runs, every cached `simpbuild cc` (hit or miss) tells it what it compiled and what that depended on. When
+you save a file one of those compiles depends on, the daemon recompiles the affected objects in the background
+(`simpbuild cc --prewarm`, below-normal priority, at most half the job slots) into the cache only: your build dir is
+not touched, and the next build finds them as cache hits. It starts about 2 s after the last save (results built from
+files younger than that aren't stored), newest change first.
+
+- One daemon per user and cache dir. Nothing depends on it: without it everything works as before.
+- It watches the worktree roots it has seen, recursively; changes under `build*` directories and `.git`, and to
+  `.obj .d .pch .tmp .sbkey .res .lib .exe .pdb .ilk` files, are ignored. It holds no file open there except the
+  directory watch handles (they don't block deleting, renaming or writing anything).
+- The prewarm runs with the environment variables of the build that recorded the compile (`PATH`, `INCLUDE`, `CL`,
+  ...), so it computes the same key.
+- Records live in memory only (latest per object, at most 20000); after a restart they come back with the next build.
 
 ## Environment
 
