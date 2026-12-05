@@ -1,0 +1,75 @@
+# sane-win-term, standalone build (sane-term.exe, sane-term-broker.exe, sane-term-tests.exe): mirrors
+# K:\source\sane-win-term\CMakeLists.txt. Sources live in the project:
+#     simpbuild build -f projects/sane-win-term.sb -S K:\source\sane-win-term
+project sane-win-term
+
+# Precompiled header (DESIGN.md §10.4): the SDK + CRT + STL most TUs pull through project headers.
+set sane_pch <windows.h> <atomic> <math.h> <stdio.h> <stdlib.h> <string.h>
+
+# Compile flags for all our code (baseline x86-64-v2, the Windows 11 24H2 floor).
+flags sane_flags
+    cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf /Brepro
+    defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    include src include
+
+# Hardening of our exes: CFG, CET shadow-stack compatible, static imports from System32 only, reproducible output.
+flags sane_exe_flags
+    ldflags /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /Brepro
+
+flags sane_warnings
+    cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+
+# Dear ImGui, docking branch (vendored, warnings off), 32-bit ImWchar.
+lib imgui
+    src third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp
+        third_party/imgui/backends/imgui_impl_win32.cpp third_party/imgui/backends/imgui_impl_dx11.cpp
+    public sysinclude third_party/imgui third_party/imgui/backends
+    public defines IMGUI_DISABLE_OBSOLETE_FUNCTIONS IMGUI_DISABLE_DEMO_WINDOWS IMGUI_USE_WCHAR32
+    defines IMGUI_IMPL_WIN32_DISABLE_GAMEPAD        # no LoadLibrary of xinput
+    cflags /W0
+    use sane_flags
+
+# libzcomms (git submodule): zc_ui builds against our imgui.
+import libzcomms.sb base third_party/libzcomms
+
+# Core: everything that isn't UI (shared by the exes and the tests).
+lib sane_core
+    src src/term/*.cpp src/pty/*.cpp src/shell/*.cpp src/config/*.cpp
+    use sane_flags sane_warnings
+    public use zc_core zc_text zc_fs zc_os
+    public syslibs advapi32 shell32 ole32
+    pch $(sane_pch)
+
+# The library hosts link (sane_term.h): the terminal UI. Only include/ is public.
+lib sane_term
+    src src/ui/*.cpp
+    public include include
+    public use sane_core zc_ui imgui
+    use sane_flags sane_warnings
+    public syslibs comdlg32 shell32 ole32
+    pch $(sane_pch) imgui.h
+
+# The elevated helper on its own (core only: no UI in the elevated process).
+exe sane-term-broker windows
+    src src/broker/main_broker.cpp src/broker/broker.rc
+    use sane_core sane_flags sane_warnings sane_exe_flags
+    ldflags /MANIFEST:NO
+    rcdeps src/app/app.manifest
+
+# sane-term.exe: the standalone host. GUI-only DLLs load on first use (delay-loaded).
+exe sane-term windows
+    src src/app/*.cpp src/app/gui.rc
+    use sane_term sane_flags sane_warnings sane_exe_flags
+    syslibs d3d11 dxgi dwmapi windowscodecs delayimp
+    ldflags /MANIFEST:NO /DELAYLOAD:d3d11.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:d3dcompiler_47.dll
+    rcdeps src/app/app.manifest src/app/sane-term.ico third_party/inter/Inter-Regular.ttf
+
+# Tests (console runner; links the core only). The broker tests start both exes with --pty-broker (non-elevated).
+exe sane-term-tests
+    src tests/*.cpp
+    include tests
+    use sane_core zc_test sane_flags sane_warnings sane_exe_flags
+    defines ST_GUI_EXE="$(out:sane-term)" ST_BROKER_EXE="$(out:sane-term-broker)"
+    after sane-term sane-term-broker
+    pch $(sane_pch)

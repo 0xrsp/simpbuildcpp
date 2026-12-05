@@ -1,0 +1,408 @@
+// Manifest lexer and statement parser (DESIGN.md §10.2): logical lines, tokens, blocks, imports.
+#include "build/manifest_internal.h"
+#include "os/os.h"
+#include "zc/fileio.h"
+#include "zc/str.h"
+#include <stdarg.h>
+#include <stdio.h>
+
+namespace sb {
+
+const char* mf_strndup(Mf* m, const char* s, u32 n) {
+    char* p = arena_strdup(&m->arena, s, n);
+    return p ? p : "";
+}
+
+const char* mf_strdup(Mf* m, const char* s) { return mf_strndup(m, s, (u32)strlen(s)); }
+
+bool mf_fail(Mf* m, u32 line, const char* fmt, ...) {
+    const MLine* l = &m->lines.data[line];
+    int k = snprintf(m->err, m->cap, "%s:%u: ", m->files.data[l->file].path, l->line);
+    if (k < 0 || (u32)k >= m->cap) return false;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(m->err + k, m->cap - k, fmt, ap);
+    va_end(ap);
+    return false;
+}
+
+bool mf_fail_plain(Mf* m, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(m->err, m->cap, fmt, ap);
+    va_end(ap);
+    return false;
+}
+
+i32 mf_find_target(const Mf* m, const char* name) {
+    for (u32 i = 0; i < m->targets.count; i++)
+        if (strcmp(m->targets.data[i].name, name) == 0) return (i32)i;
+    return -1;
+}
+
+static void target_free(Target* t) {
+    vec_free(&t->props);
+    vec_free(&t->defines);
+    vec_free(&t->include);
+    vec_free(&t->sysinclude);
+    vec_free(&t->cflags);
+    vec_free(&t->ldflags);
+    vec_free(&t->syslibs);
+    vec_free(&t->uses);
+    vec_free(&t->afters);
+    vec_free(&t->srcs);
+    vec_free(&t->rcdeps);
+    vec_free(&t->pch);
+    vec_free(&t->pch_exclude);
+    vec_free(&t->ins);
+    vec_free(&t->outs);
+    vec_free(&t->run_args);
+    vec_free(&t->runs);
+}
+
+void mf_free(Mf* m) {
+    for (u32 i = 0; i < m->targets.count; i++) target_free(&m->targets.data[i]);
+    for (u32 i = 0; i < m->configs.count; i++) target_free(&m->configs.data[i]);
+    vec_free(&m->targets);
+    vec_free(&m->configs);
+    vec_free(&m->files);
+    vec_free(&m->lines);
+    vec_free(&m->toks);
+    vec_free(&m->vars);
+    arena_free(&m->arena);
+}
+
+// ---- lexer -------------------------------------------------------------------------------------------------------
+
+static bool is_space(char c) { return c == ' ' || c == '\t'; }
+
+static bool is_block_keyword(const char* s) {
+    return !strcmp(s, "config") || !strcmp(s, "flags") || !strcmp(s, "lib") || !strcmp(s, "exe") ||
+           !strcmp(s, "dll") || !strcmp(s, "command");
+}
+
+// Error at a physical line (no MLine yet).
+static bool fail_phys(Mf* m, u32 file, u32 line, const char* msg) {
+    snprintf(m->err, m->cap, "%s:%u: %s", m->files.data[file].path, line, msg);
+    return false;
+}
+
+// Tokenizes one physical line [p, end) into m->toks. *count = tokens added.
+static bool lex_line(Mf* m, u32 file, u32 lineno, const char* p, const char* end, u32* count) {
+    *count = 0;
+    Vec<char> buf = {};
+    bool ok = true;
+    while (ok) {
+        while (p < end && is_space(*p)) p++;
+        if (p >= end || *p == '#') break;
+        buf.count = 0;
+        u8 quoted = 0;
+        if (*p == '"' || *p == '\'') {
+            const char q = *p++;
+            quoted = 1;
+            bool closed = false;
+            while (p < end) {
+                char c = *p++;
+                if (c == q) {
+                    closed = true;
+                    break;
+                }
+                if (q == '"' && c == '\\' && p < end && (*p == '"' || *p == '\\')) c = *p++;
+                vec_push(&buf, c);
+            }
+            if (!closed) {
+                ok = fail_phys(m, file, lineno, "unterminated quote");
+                break;
+            }
+            if (p < end && !is_space(*p) && *p != '#') {
+                ok = fail_phys(m, file, lineno, "text right after a closing quote (separate tokens with spaces)");
+                break;
+            }
+        } else {
+            while (p < end && !is_space(*p) && *p != '#') vec_push(&buf, *p++);
+        }
+        MTok* t = vec_push(&m->toks);
+        if (!t) {
+            ok = fail_phys(m, file, lineno, "out of memory");
+            break;
+        }
+        t->s = mf_strndup(m, buf.data ? buf.data : "", buf.count);
+        t->quoted = quoted;
+        (*count)++;
+    }
+    vec_free(&buf);
+    return ok;
+}
+
+// Splits a file's text into logical lines (MLines appended to m->lines). Column 0 = statement; an indented line is a
+// property of the block above, or a continuation: of a non-block statement (any indent), or of the previous property
+// line when indented deeper than the block's first property line.
+static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
+    const char* p = text;
+    const char* end = text + len;
+    if (len >= 3 && (u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF) p += 3;    // UTF-8 BOM
+    u32 lineno = 0;
+    i32 cur = -1;               // current MLine (the one a continuation extends)
+    bool in_block = false;      // the current statement opens a block
+    u32 prop_indent = 0;        // indent of the block's first property line (0 = none yet)
+    while (p < end) {
+        lineno++;
+        const char* e = p;
+        while (e < end && *e != '\n') e++;
+        const char* next = e < end ? e + 1 : e;
+        if (e > p && e[-1] == '\r') e--;
+        u32 indent = 0;
+        while (p + indent < e && is_space(p[indent])) indent++;
+        const u32 first = m->toks.count;
+        u32 n;
+        if (!lex_line(m, file, lineno, p, e, &n)) return false;
+        p = next;
+        if (!n) continue;       // blank / comment only
+        if (indent == 0) {
+            MLine* l = vec_push(&m->lines);
+            *l = {file, lineno, first, n, 0};
+            cur = (i32)m->lines.count - 1;
+            in_block = is_block_keyword(m->toks.data[first].s) && !m->toks.data[first].quoted;
+            prop_indent = 0;
+            continue;
+        }
+        if (cur < 0) return fail_phys(m, file, lineno, "indented line without a statement above");
+        if (in_block && (prop_indent == 0 || indent <= prop_indent)) {
+            if (prop_indent == 0) prop_indent = indent;
+            MLine* l = vec_push(&m->lines);
+            *l = {file, lineno, first, n, 1};
+            cur = (i32)m->lines.count - 1;
+            continue;
+        }
+        // Continuation: tokens are contiguous (the current line is always the last one).
+        m->lines.data[cur].ntok += n;
+    }
+    return true;
+}
+
+// ---- statements ----------------------------------------------------------------------------------------------------
+
+static bool valid_name(const char* s) {
+    if (!*s) return false;
+    for (; *s; s++) {
+        char c = *s;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.' || c == '+'))
+            return false;
+    }
+    return true;
+}
+
+struct PropName {
+    const char* name;
+    u8 kind;
+};
+static const PropName PROPS[] = {
+    {"src", P_SRC},         {"include", P_INCLUDE}, {"sysinclude", P_SYSINCLUDE}, {"defines", P_DEFINES},
+    {"cflags", P_CFLAGS},   {"ldflags", P_LDFLAGS}, {"syslibs", P_SYSLIBS},       {"use", P_USE},
+    {"after", P_AFTER},     {"rcdeps", P_RCDEPS},   {"name", P_NAME},             {"pch", P_PCH},
+    {"pch-exclude", P_PCH_EXCLUDE}, {"in", P_IN},   {"out", P_OUT},               {"run", P_RUN},
+    {"cwd", P_CWD},
+};
+
+// Which properties a kind of block accepts, and which may be `public`.
+static bool prop_allowed(u8 tkind, u8 prop) {
+    switch (tkind) {
+    case TK_CONFIG:
+        return prop == P_INCLUDE || prop == P_SYSINCLUDE || prop == P_DEFINES || prop == P_CFLAGS ||
+               prop == P_LDFLAGS || prop == P_SYSLIBS;
+    case TK_FLAGS:
+        return prop == P_INCLUDE || prop == P_SYSINCLUDE || prop == P_DEFINES || prop == P_CFLAGS ||
+               prop == P_LDFLAGS || prop == P_SYSLIBS || prop == P_USE;
+    case TK_CMD: return prop == P_IN || prop == P_OUT || prop == P_RUN || prop == P_CWD || prop == P_AFTER;
+    default: return prop != P_IN && prop != P_OUT && prop != P_RUN && prop != P_CWD;
+    }
+}
+
+static bool prop_can_be_public(u8 prop) {
+    return prop == P_INCLUDE || prop == P_SYSINCLUDE || prop == P_DEFINES || prop == P_CFLAGS || prop == P_LDFLAGS ||
+           prop == P_SYSLIBS || prop == P_USE;
+}
+
+static const char* kind_text(u8 k) {
+    switch (k) {
+    case TK_FLAGS: return "a flag set";
+    case TK_LIB: return "a lib";
+    case TK_EXE: return "an exe";
+    case TK_DLL: return "a dll";
+    case TK_CMD: return "a command";
+    default: return "a config block";
+    }
+}
+
+static bool parse_import(Mf* m, u32 li) {
+    const MLine* l = &m->lines.data[li];
+    Vec<const char*> v = {};
+    m->in_import = true;
+    bool ok = mf_expand(m, li, l->tok + 1, l->ntok - 1, &v);
+    m->in_import = false;
+    if (!ok) {
+        vec_free(&v);
+        return false;
+    }
+    if (!(v.count == 1 || (v.count == 3 && !strcmp(v.data[1], "base")))) {
+        vec_free(&v);
+        return mf_fail(m, li, "usage: import <file.sb> [base <dir>]");
+    }
+    const MFile* f = &m->files.data[l->file];
+    char path[PATH_CAP], base[PATH_CAP];
+    path_absolute(v.data[0], f->dir, path, sizeof(path));
+    if (v.count == 3)
+        path_absolute(v.data[2], f->base, base, sizeof(base));
+    else
+        path_dir_of(base, sizeof(base), path);
+    vec_free(&v);
+    if (!path[0] || !base[0]) return mf_fail(m, li, "import: path too long");
+    // Imported already (diamond): fine with the same base, an error with another one (names would clash).
+    for (u32 i = 0; i < m->files.count; i++) {
+        if (!str_ieq(m->files.data[i].path, path)) continue;
+        if (str_ieq(m->files.data[i].base, base)) return true;
+        return mf_fail(m, li, "%s is imported again with another base dir", path);
+    }
+    if (m->import_depth >= 32) return mf_fail(m, li, "imports nested too deep");
+    m->import_depth++;
+    ok = mf_parse_file(m, path, base, li);
+    m->import_depth--;
+    return ok;
+}
+
+static Target* new_target(Mf* m, Vec<Target>* list) {
+    Target* t = vec_push(list);
+    return t;
+}
+
+// Walks the logical lines [from, to) of one file.
+static bool parse_statements(Mf* m, u32 from, u32 to) {
+    Target* blk = nullptr;      // re-fetched by index: imports grow m->targets
+    i32 blk_idx = -1;
+    bool blk_is_config = false;
+    for (u32 li = from; li < to; li++) {
+        const MLine l = m->lines.data[li];
+        const char* kw = m->toks.data[l.tok].s;
+        if (l.is_prop) {
+            if (blk_idx < 0) return mf_fail(m, li, "property line outside a block");
+            blk = blk_is_config ? &m->configs.data[blk_idx] : &m->targets.data[blk_idx];
+            u32 at = l.tok;
+            u8 pub = 0;
+            if (!strcmp(kw, "public") && !m->toks.data[at].quoted) {
+                pub = 1;
+                at++;
+                if (at >= l.tok + l.ntok) return mf_fail(m, li, "`public` without a property");
+            }
+            const char* pn = m->toks.data[at].s;
+            i32 kind = -1;
+            for (const PropName& p : PROPS)
+                if (!strcmp(p.name, pn)) kind = p.kind;
+            if (kind < 0) return mf_fail(m, li, "unknown property '%s'", pn);
+            if (!prop_allowed(blk->kind, (u8)kind))
+                return mf_fail(m, li, "'%s' is not allowed in %s", pn, kind_text(blk->kind));
+            if (pub && !prop_can_be_public((u8)kind)) return mf_fail(m, li, "'%s' can't be public", pn);
+            if (blk->kind == TK_FLAGS) pub = 1;
+            MProp* p = vec_push(&blk->props);
+            p->kind = (u8)kind;
+            p->pub = pub;
+            p->line = li;
+            p->first = at + 1;
+            continue;
+        }
+        blk_idx = -1;
+        const u32 nargs = l.ntok - 1;
+        const MTok* a = &m->toks.data[l.tok + 1];
+        if (!strcmp(kw, "project")) {
+            if (nargs != 1) return mf_fail(m, li, "usage: project <name>");
+        } else if (!strcmp(kw, "set")) {
+            if (nargs < 1) return mf_fail(m, li, "usage: set <var> <value...>");
+            const char* name = a[0].s;
+            if (!valid_name(name) || strchr(name, ':'))
+                return mf_fail(m, li, "bad variable name '%s'", name);
+            if (!strcmp(name, "root") || !strcmp(name, "build") || !strcmp(name, "config") || !strcmp(name, "dir"))
+                return mf_fail(m, li, "$(%s) is built in", name);
+            Var* v = vec_push(&m->vars);
+            *v = {name, li, l.tok + 2, nargs - 1};
+        } else if (!strcmp(kw, "cstd") || !strcmp(kw, "cxxstd")) {
+            const bool c = kw[1] == 's';
+            if (nargs != 1) return mf_fail(m, li, "usage: %s <version>", kw);
+            const char* s = a[0].s;
+            u32 val = (u32)atoi(s);
+            const bool ok = c ? (!strcmp(s, "11") || !strcmp(s, "17"))
+                              : (!strcmp(s, "17") || !strcmp(s, "20") || !strcmp(s, "23"));
+            if (!ok) return mf_fail(m, li, "%s %s isn't supported (%s)", kw, s, c ? "11, 17" : "17, 20, 23");
+            (c ? m->cstd : m->cxxstd) = val;
+        } else if (!strcmp(kw, "import")) {
+            if (!parse_import(m, li)) return false;
+        } else if (!strcmp(kw, "config")) {
+            if (nargs != 1 || !valid_name(a[0].s)) return mf_fail(m, li, "usage: config <name>");
+            i32 found = -1;
+            for (u32 i = 0; i < m->configs.count; i++)
+                if (!strcmp(m->configs.data[i].name, a[0].s)) found = (i32)i;
+            if (found < 0) {
+                Target* t = new_target(m, &m->configs);
+                if (!t) return mf_fail(m, li, "out of memory");
+                t->name = a[0].s;
+                t->kind = TK_CONFIG;
+                t->decl = li;
+                found = (i32)m->configs.count - 1;
+            }
+            blk_idx = found;
+            blk_is_config = true;
+        } else if (!strcmp(kw, "flags") || !strcmp(kw, "lib") || !strcmp(kw, "exe") || !strcmp(kw, "dll") ||
+                   !strcmp(kw, "command")) {
+            const u8 kind = kw[0] == 'f' ? TK_FLAGS : kw[0] == 'l' ? TK_LIB : kw[0] == 'e' ? TK_EXE
+                          : kw[0] == 'd' ? TK_DLL : TK_CMD;
+            u8 windows = 0;
+            if (kind == TK_EXE) {
+                if (nargs == 2 && !strcmp(a[1].s, "windows"))
+                    windows = 1;
+                else if (!(nargs == 1 || (nargs == 2 && !strcmp(a[1].s, "console"))))
+                    return mf_fail(m, li, "usage: exe <name> [console|windows]");
+            } else if (nargs != 1) {
+                return mf_fail(m, li, "usage: %s <name>", kw);
+            }
+            if (!valid_name(a[0].s)) return mf_fail(m, li, "bad target name '%s'", a[0].s);
+            const i32 dup = mf_find_target(m, a[0].s);
+            if (dup >= 0) {
+                const MLine* d = &m->lines.data[m->targets.data[dup].decl];
+                return mf_fail(m, li, "target '%s' is already defined at %s:%u", a[0].s,
+                               m->files.data[d->file].path, d->line);
+            }
+            Target* t = new_target(m, &m->targets);
+            if (!t) return mf_fail(m, li, "out of memory");
+            t->name = a[0].s;
+            t->kind = kind;
+            t->windows = windows;
+            t->decl = li;
+            blk_idx = (i32)m->targets.count - 1;
+            blk_is_config = false;
+        } else {
+            return mf_fail(m, li, "unknown statement '%s'", kw);
+        }
+    }
+    return true;
+}
+
+bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line) {
+    Vec<char> text = {};
+    if (!file_read(path, &text)) {
+        vec_free(&text);
+        if (from_line != ~0u) return mf_fail(m, from_line, "can't read %s", path);
+        return mf_fail_plain(m, "%s: can't read the manifest", path);
+    }
+    MFile* f = vec_push(&m->files);
+    char dir[PATH_CAP];
+    path_dir_of(dir, sizeof(dir), path);
+    f->path = mf_strdup(m, path);
+    f->dir = mf_strdup(m, dir);
+    f->base = mf_strdup(m, base);
+    const u32 file = m->files.count - 1;
+    const u32 first = m->lines.count;
+    bool ok = lex_file(m, file, text.data ? text.data : "", text.count);
+    vec_free(&text);
+    return ok && parse_statements(m, first, m->lines.count);
+}
+
+}   // namespace sb

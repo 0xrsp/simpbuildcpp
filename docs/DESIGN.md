@@ -207,11 +207,20 @@ simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|re
 
 ### 10.2 Manifest language
 
-Line based. `#` starts a comment (outside quotes). Tokens split on whitespace; `"..."` (with `\"` and `\\`) or
-`'...'` (verbatim) for tokens with spaces or quotes. A line starting at column 0 starts a statement / block; indented
-lines belong to the block above. `$(...)` is expanded in every token (paths come out with forward slashes):
-`$(root)` source root, `$(build)` build dir, `$(config)`, `$(dir)` directory of the current manifest file,
-`$(out:<target>)` output file of a target (exe / lib / dll path), `$(var)` a `set` variable.
+Line based. `#` starts a comment (outside quotes). Tokens split on whitespace; a token *starting* with `"` is quoted
+up to the closing `"` (with `\"` and `\\`), one starting with `'` up to the next `'` (verbatim); a quoted token never
+splits into several values and must be followed by whitespace. A quote inside an unquoted token is literal, so
+`X="$(root)"` defines `X` as a string. A line starting at column 0 starts a statement / block; indented lines belong
+to the block above. Continuation: an indented line after a non-block statement (`set`, `import`, ...) continues it;
+inside a block, a line indented deeper than the block's first property line continues the previous property line.
+Blank and comment lines don't end a block.
+
+`$(...)` is expanded in every token (paths come out with forward slashes): `$(root)` source root, `$(build)` build
+dir, `$(config)`, `$(dir)` directory of the manifest file holding the token (for a variable: holding its `set`),
+`$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a `set` variable,
+`$$` a `$`. A whole unquoted `$(var)` token gives one value per value of the variable; inside a longer token the values
+are joined with spaces. Expansion happens after every manifest is read, so the last `set` of a name wins everywhere
+(an `import` line is expanded when read: variables set so far, no `$(out:...)`).
 
 Top-level statements:
 ```
@@ -219,10 +228,13 @@ project <name>
 set <var> <value...>                       # variable (later `set` wins)
 cstd 11 | 17                               # default 11
 cxxstd 17 | 20 | 23                        # default 20
-import <file.sb> [base <dir>]              # another manifest; its relative paths resolve against <dir>
-                                           # (default: the imported file's own directory); names are global
+import <file.sb> [base <dir>]              # another manifest (path relative to this manifest's directory); its
+                                           # relative paths resolve against <dir> (relative to this file's base dir;
+                                           # default: the imported file's own directory); names are global; the same
+                                           # file imported again with the same base is a no-op
 config <name>                              # adds to a configuration (debug / release are built in, see 10.3)
-    <property lines>                       # apply to every compile / link of that config
+    <property lines>                       # include / sysinclude / defines / cflags / ldflags / syslibs, applied to
+                                           # every compile / link of that config (first, before the target's)
 flags <name>                               # a flag set (CMake INTERFACE library): all properties are public
 lib <name>                                 # static library
 exe <name> [console|windows]               # executable (default console)
@@ -230,54 +242,90 @@ dll <name>                                 # DLL (+ import library)
 command <name>                             # custom command
     in <files...>                          # inputs (rebuild when they change)
     out <files...>                         # outputs (relative to the build dir)
-    run <command line tokens...>           # several `run` lines run in order (cmd.exe /C a && b)
+    run <command line tokens...>           # several `run` lines run in order (cmd.exe /S /C "a && b")
     cwd <dir>                              # default: the build dir
+    after <targets...>
 ```
 Target properties (one per line, `public` prefix = also applies to users; flag sets are always public):
 ```
 src <files / globs...>       # relative to the target's base dir; * and ? within a name, ** = any depth;
-                             # !<glob> removes; .c = C, .cpp .cc .cxx = C++, .rc = resource
+                             # !<glob> removes (from the whole src list of the target); .c = C, .cpp .cc .cxx =
+                             # C++, .rc = resource, other files (headers) are ignored. Each glob's matches are
+                             # sorted (byte order); a glob matching nothing is fine; a literal file that doesn't
+                             # exist is an error unless a command outputs it (generated source)
 include <dirs...>            # -I
 sysinclude <dirs...>         # -imsvc (CMake SYSTEM)
 defines <NAME[=value]...>    # -D
-cflags <flags...>            # compile flags, in order after the config's
+cflags <flags...>            # compile flags, in order after the config's and the used targets'
 ldflags <flags...>           # link flags (exe / dll); public ones propagate to whoever links this
 syslibs <names...>           # system libraries (.lib added when missing); propagate with the link closure
-use <targets...>             # flag sets / libs: their public properties apply here; libs are linked
-after <targets...>           # build those first (order only)
+use <targets...>             # flag sets / libs / dlls: their public properties apply here; libs are linked
+after <targets...>           # build those first (order only, on every edge of this target); not flag sets
 rcdeps <files...>            # extra inputs of this target's .rc compiles (rc files aren't dependency-scanned)
 name <base name>             # output file name (default: the target name)
-pch <headers...>             # precompiled header: <windows.h> / "imgui.h" entries, in order (see 10.4)
+pch <headers...>             # precompiled header: `<windows.h>` -> #include <windows.h>, `imgui.h` -> #include
+                             # "imgui.h", in order (see 10.4)
 pch-exclude <globs...>       # sources compiled without the PCH
 ```
 Usage requirements follow CMake: `use X` applies X's public properties to this target; `public use X` also passes
-them on to this target's users. Linking takes the transitive closure of libs (private uses included: a static lib's
-dependencies must be linked by the exe), deepest last, plus their syslibs and public ldflags.
+them on to this target's users. Order: defines / include dirs = the config's, the target's own, then each used
+target's (depth first, public uses followed transitively); cflags = the config's, the used targets', then the own
+(own last: they win). Duplicates are dropped (first kept), like CMake. Linking takes the transitive closure of libs
+over all uses (private ones included: a static lib's dependencies must be linked by the exe; a dll passes on only its
+public uses), users before their dependencies, plus every syslib in the closure and the public ldflags of everything
+in it (CMake CMP0099: link options are transitive over private dependencies of static libs).
 
 ### 10.3 Lowering (what the commands look like)
 
-CMake-equivalent flags so a migrated build compiles the same code the same way:
+CMake-equivalent flags so a migrated build compiles the same code the same way (checked against CMake 4 + Ninja for
+sane-win-term and lw-github-gui: the set of defines / include dirs / flags of every compile, every rc and every link
+are equal, debug and release):
 - debug: compile `/DWIN32 /D_WINDOWS /Ob0 /Od /RTC1 -MTd -Zi`, link `/machine:x64 /debug /INCREMENTAL`;
-  release: `/DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG -MT`, link `/machine:x64 /INCREMENTAL:NO`. Default system libs
+  release: `/DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG -MT`, link `/machine:x64 /INCREMENTAL:NO`; a manifest-defined config
+  gets `/DWIN32 /D_WINDOWS`, `/machine:x64` and its block. Default system libs
   `kernel32 user32 gdi32 winspool shell32 ole32 oleaut32 uuid comdlg32 advapi32`.
-- compile: `<clang-cl> /nologo -TP|-TC <-D...> <-I...> <-imsvc...> <config flags> -std:c++20|-std:c11 <use flags,
-  then own cflags> -clang:-MD -clang:-MT<obj> -clang:-MF<obj>.d /Fo<obj> -c -- <source>`; cwd = build dir, object
-  paths relative to it: `obj\<target>\<source path relative to root>.obj` (`..` → `__`).
-- static lib: `llvm-lib /nologo /machine:x64 /out:<name>.lib @<rsp>`; exe / dll: `lld-link /nologo @<rsp>
-  /out:<name>.exe /pdb:<name>.pdb /subsystem:console|windows /PDBSOURCEPATH:<root> <config link flags> <ldflags>
-  <libs> <syslibs>` (dll: `/dll /implib:<name>.lib`). Outputs in the build dir root (tests find `$(out:x)` there).
-- rc: `llvm-rc /nologo /FO <obj>.res -D... -I... <file.rc>` with the target's defines / includes, `rcdeps` as
-  implicit inputs.
+- compile: `<clang-cl> /nologo -TP|-TC <-D...> <-I...> <-imsvc...> <config flags> -std:c++20|-std:c11 <-MTd -Zi>
+  <config cflags> <use flags, then own cflags> [pch flags] -clang:-MD -clang:-MT<obj> -clang:-MF<obj>.d /Fo<obj> -c --
+  <source>`; cwd = build dir, object paths relative to it: `obj\<target>\<source path relative to root>.obj` (`..`
+  → `__`; another drive: `_<drive letter>\...`). `Edge.depfile` = `<obj>.d` (absolute), `Edge.source` = the source.
+- static lib: `llvm-lib /nologo /machine:x64 /out:<name>.lib @<rsp>` (ldflags don't apply); exe / dll: `lld-link
+  /nologo @<rsp> /out:<name>.exe /pdb:<name>.pdb /subsystem:console|windows /PDBSOURCEPATH:<root> <config link flags>
+  [/MANIFEST:EMBED] <ldflags> <libs> <syslibs>` (dll: `/dll /implib:<name>.lib` instead of `/subsystem`). The rsp
+  (`<build>\rsp\<output file>.rsp`) lists the objects / .res files relative to the build dir, one per line, quoted
+  Windows-style when needed; libs are relative to the build dir. Outputs in the build dir root (tests find
+  `$(out:x)` there); a link declares the exe / dll (+ the dll's import lib) as outputs, not the pdb.
+- `/MANIFEST:EMBED` unless the ldflags say `/MANIFEST` or `/MANIFEST:...`: CMake (`cmake -E vs_link_exe`) embeds the
+  linker's default manifest (asInvoker) with llvm-mt; lld-link embeds the same one itself.
+- rc: `llvm-rc /nologo <-D defines> -DWIN32 [-D_DEBUG] <-I includes and sysincludes> /FO <obj>.res <file.rc>`, object
+  `obj\<target>\<rc path relative to root>.res`, `rcdeps` as implicit inputs, no depfile. llvm-rc preprocesses by
+  itself: it runs the `clang.exe` next to it (no PATH needed) with `-DRC_INVOKED`, and resolves resource files
+  relative to the .rc. Verified: byte-identical .res to CMake's `cmake -E cmake_llvm_rc` route (clang-cl -E, then
+  llvm-rc on the .pp with `-I <source dir>`).
+- command: one `run` line → its program (a name: searched on PATH when the manifest is loaded; a path: relative to
+  the base dir) with its arguments; several → `cmd.exe /S /C "a && b"` (arguments with `"` `%` `!` are refused).
+  `Edge.cwd` = `cwd` or the build dir. Description `CMD <name>`.
+- Descriptions: `CC src/app/main.cpp`, `PCH <target>`, `RC src/app/gui.rc`, `LIB imgui.lib`, `LINK sane-term.exe`
+  (paths relative to the root, forward slashes). `g->defaults` = every exe / dll / lib output and every command
+  output; `target_names` / `target_nodes` = every target but flag sets, with its output (a command: its first `out`).
 - Tools are found next to clang-cl (PATH): clang-cl, lld-link, llvm-lib, llvm-rc.
+- Not reproduced from CMake (no effect): `/Fd` (clang-cl ignores it), `/version:0.0` (the default), `/implib:` on
+  exes (nothing exported), rc preprocessing depfiles (`rcdeps` instead). Added: `/PDBSOURCEPATH` (§3).
 
 ### 10.4 PCH
 
-`pch <headers...>` on a target: `gen\<target>\pch.h` (`#include` lines in order) and `gen\<target>\pch.cpp`
-(`#include "pch.h"`); `pch.cpp` compiles with `/Yc"pch.h" /Fp<target>.pch /FIpch.h`, every other C++ source of the
-target with `/Yu"pch.h" /Fp... /FIpch.h` (+ an order-only dependency on the PCH edge, implicit dependency on the .pch).
-C sources and `pch-exclude` matches don't use it. Choice of headers is explicit: an automatic choice from direct
-includes misses the real cost (windows.h / STL arrive through project headers) and a forced include changes what a TU
-sees, so it's decided per target and verified by building (a TU that breaks with it goes into `pch-exclude`).
+`pch <headers...>` on a target: `gen\<target>\pch.h` (`#pragma once` + `#include` lines in order) and
+`gen\<target>\pch.cpp` (`#include "pch.h"`), written during manifest loading only when their content changes (a fresh
+mtime would invalidate the .pch); no absolute paths inside (they're content-hashed dependencies, shared across
+worktrees). `pch.cpp` compiles (`EDGE_PCH`) with `/Yc<gen>\pch.h /Fpobj\<target>\<target>.pch /FI<gen>\pch.h` into
+`obj\<target>\pch.cpp.obj` (archived / linked with the target's objects), outputs the object and the .pch; every other
+C++ source of the target compiles with `/Yu<gen>\pch.h /Fp... /FI<gen>\pch.h`, the .pch as an implicit input (it is
+not in /Yu depfiles) and order-only. `<gen>` is the absolute `<build>\gen\<target>` (clang-cl takes /Yc /Yu joined
+only; with the default build dir it's under the root, so cache keys normalize it; no extra -I). C sources and
+`pch-exclude` matches don't use it. Choice of headers is explicit: an automatic choice from direct includes misses the
+real cost (windows.h / STL arrive through project headers) and a forced include changes what a TU sees, so it's
+decided per target and verified by building (a TU that breaks with it goes into `pch-exclude`). Pitfalls met: Dear
+ImGui's own sources define `IMGUI_DEFINE_MATH_OPERATORS` before `imgui.h` (no PCH for the imgui lib); a project enum
+named like a wingdi.h macro (`SB_NONE`) breaks under a forced `<windows.h>`.
 
 ### 10.5 Execution
 
@@ -295,9 +343,26 @@ sees, so it's decided per target and verified by building (a TU that breaks with
 
 ### 10.6 Migration
 
-Manifests for sane-win-term and lw-github-gui (+ libzcomms, imported) live in `projects/` here until the projects
-adopt them. Checked by building with both build systems and running each project's test exe from the simpbuild build.
-multi-acc-ade (CEF packaging) and peregrine-decomp (fixture custom commands) come later.
+Manifests for sane-win-term and lw-github-gui (+ libzcomms, imported with `base third_party/libzcomms`; its zc_ui uses
+the importer's `imgui`) live in `projects/` here until the projects adopt them (`-S <project dir>`). Checked
+(2026-12-05): every compile / rc / link command set equals CMake's (§10.3), and builds running every edge in
+dependency order with plain clang-cl (`simpbuild-tests.exe --sb-run <manifest> <source> <build> <config>`, until the
+executor exists) link both projects warning-free, debug and release; `sane-term-tests.exe` 100 / 100 and
+`lw-gh-tests.exe` 221 / 221 pass from those builds. CMake's `zc_test_main` OBJECT library is a static lib here (lld-link
+finds `wmain` in the archive). multi-acc-ade (CEF packaging) and peregrine-decomp (fixture custom commands) come later.
+
+PCH per target (§10.4), measured as the sum of compile times of a sequential debug build, back to back on the same
+(shared) machine, plain clang-cl:
+
+| project | without PCH | with PCH | targets with a PCH |
+|---|---|---|---|
+| sane-win-term | 32.6 s | 27.7 s (−15 %) | sane_core, sane_term (+ imgui.h), sane-term-tests, zc_core, zc_os, zc_net, zc_ui (+ imgui.h) |
+| lw-github-gui | 54.4 s | 38.0 s (−30 %) | lw_core, lw_cli_cmds, lw-gh-gui (+ imgui.h, 5 TUs excluded), lw-gh-tests, zc_core, zc_os, zc_net, zc_ui |
+
+Headers: `<windows.h> <atomic> <math.h> <stdio.h> <stdlib.h> <string.h>` (libzcomms: `<windows.h>` + the C headers).
+Inside clang a TU gets ~4× faster (e.g. 216 → 48 ms); what remains of a ~200 ms debug compile is clang-cl process
+cost. No PCH where it doesn't pay: targets with 1–4 TUs (zc_fs measured: no gain), zc_text (no `<windows.h>`), imgui
+(its sources define `IMGUI_DEFINE_MATH_OPERATORS` before `imgui.h`).
 
 ## 11. Code map
 
