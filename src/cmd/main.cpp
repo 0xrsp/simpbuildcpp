@@ -3,6 +3,7 @@
 #include "cmd/cmd.h"
 #include "cmd/cmd_util.h"
 #include "os/os.h"
+#include "zc/harden.h"
 #include "zc/str.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -27,21 +28,60 @@ void cmd_command_tail(int argc, char** argv, int first, Vec<char>* out) {
     cmdline_from_argv(out, argc - first, argv + first);
 }
 
-bool cmd_env(const char* name, char* out, u32 cap) {
-    out[0] = 0;
+bool cmd_env_vec(const char* name, Vec<char>* out, bool* is_set) {
+    if (is_set) *is_set = false;
     wchar_t wname[128];
     if (!wide_from_utf8(wname, ARRAY_COUNT(wname), name)) return false;
-    wchar_t buf[4096];
     SetLastError(0);
-    DWORD n = GetEnvironmentVariableW(wname, buf, ARRAY_COUNT(buf));
-    if (n == 0) return GetLastError() != ERROR_ENVVAR_NOT_FOUND;    // set but empty
-    if (n >= ARRAY_COUNT(buf)) return false;                       // too long for us: treated as unset
-    return utf8_from_wide(out, cap, buf) > 0;
+    DWORD n = GetEnvironmentVariableW(wname, nullptr, 0);
+    if (n == 0) {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
+        if (is_set) *is_set = true;
+        return vec_append(out, "", 0);
+    }
+    if (n > 1024 * 1024) return false;
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (!wbuf) return false;
+    DWORD got = GetEnvironmentVariableW(wname, wbuf, n);
+    if (got == 0 || got >= n) {
+        free(wbuf);
+        return false;
+    }
+    char* u = utf8_dup(wbuf);
+    free(wbuf);
+    if (!u) return false;
+    bool ok = vec_append_str(out, u);
+    free(u);
+    if (ok && is_set) *is_set = true;
+    return ok;
+}
+
+bool cmd_env(const char* name, char* out, u32 cap) {
+    out[0] = 0;
+    Vec<char> v = {};
+    bool is_set = false;
+    bool ok = cmd_env_vec(name, &v, &is_set);
+    if (!ok || !is_set) {
+        vec_free(&v);
+        return false;
+    }
+    if (v.count >= cap) {
+        vec_free(&v);
+        return false;
+    }
+    if (v.count) memcpy(out, v.data, v.count);
+    out[v.count] = 0;
+    vec_free(&v);
+    return true;
 }
 
 bool cmd_env_flag(const char* name) {
-    char v[64];
-    return cmd_env(name, v, sizeof(v)) && v[0] && strcmp(v, "0") != 0;
+    Vec<char> v = {};
+    bool is_set = false;
+    bool ok = cmd_env_vec(name, &v, &is_set);
+    bool on = ok && is_set && v.count > 0 && strcmp(v.data, "0") != 0;
+    vec_free(&v);
+    return on;
 }
 
 static const char USAGE[] =
@@ -78,7 +118,7 @@ static int dispatch(int argc, char** argv) {
     if (strcmp(c, "serve") == 0) return cmd_serve(n, a);
     if (strcmp(c, "build") == 0) return cmd_build(n, a);
     if (strcmp(c, "version") == 0 || strcmp(c, "--version") == 0) {
-        static const char v[] = "simpbuild 0.1.0\n";
+        static const char v[] = "simpbuild 0.2.0\n";
         out_write(v, sizeof(v) - 1);
         return 0;
     }
@@ -95,6 +135,8 @@ static int dispatch(int argc, char** argv) {
 
 int wmain(int, wchar_t**) {
     using namespace sb;
+    harden_dll_search();
+    harden_process(HARDEN_DEFAULT);
     const wchar_t* wcl = GetCommandLineW();
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(wcl, &argc);
@@ -105,9 +147,15 @@ int wmain(int, wchar_t**) {
     char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));
     if (!argv) return 2;
     for (int i = 0; i < argc; i++) {
-        argv[i] = utf8_dup(wargv[i]);
-        if (!argv[i]) argv[i] = (char*)calloc(1, 1);     // an empty argument (utf8_dup fails on "")
-        if (!argv[i]) return 2;
+        if (wargv[i][0] == 0) {
+            argv[i] = (char*)calloc(1, 1);
+        } else {
+            argv[i] = utf8_dup(wargv[i]);
+        }
+        if (!argv[i]) {
+            err_printf("simpbuild: invalid UTF-16 argument or out of memory\n");
+            return 2;
+        }
     }
     LocalFree(wargv);
     g_cmdline = utf8_dup(wcl);

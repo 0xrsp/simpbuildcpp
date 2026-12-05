@@ -40,7 +40,11 @@ int cmd_serve(int argc, char** argv) {
     if (strcmp(mode, "--status") == 0) {
         Vec<char> text = {};
         bool ok = serve_status(s.dir, &text);
-        if (ok && text.count) out_write(text.data, text.count);
+        if (ok && text.count) {
+            Vec<char> clean = {};
+            if (vec_append_sanitized(&clean, text.data, text.count)) out_write(clean.data, clean.count);
+            vec_free(&clean);
+        }
         vec_free(&text);
         if (!ok) {
             err_printf("simpbuild serve: not running (cache %s)\n", s.dir);

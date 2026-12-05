@@ -25,6 +25,8 @@ namespace sb {
 namespace {
 
 constexpr u32 MAX_RECORDS = 20000;
+constexpr u64 MAX_REC_BYTES = 128ull * 1024 * 1024;
+constexpr u32 MAX_NODES = 500000;
 constexpr u32 MAX_ROOTS = 256;
 constexpr u32 MAX_RUNNING = 32;
 constexpr u32 MAX_ERRORS = 8;
@@ -44,6 +46,7 @@ struct Record {
     bool live;
     bool pending;           // a dependency changed; waits for the debounce
     bool running;           // a prewarm of it runs now
+    u8 queued;              // 0 = not queued, 1 = in queue, 2 = scratch mark during flush_pending
     u32 gen;                // bumped on every reuse of the slot (queue entries carry it)
     u64 key_hash;
     char* key;              // lower(cwd) "\n" lower(obj)
@@ -60,11 +63,12 @@ struct DepNode {
 };
 
 struct Root {
-    char* path;             // as recorded (null: free slot)
+    char* path;             // normalized (null: free slot)
     char* lower;
     u32 refs;               // live records with this root
     HANDLE dir;             // the watch (INVALID_HANDLE_VALUE: not watching)
     bool io_pending;        // a ReadDirectoryChangesW is outstanding: ov / buf in use
+    bool opening;           // open_watch_dir is in flight outside d->lock
     OVERLAPPED ov;
     u8* buf;
     u64 retry_ms;
@@ -76,8 +80,14 @@ struct QueueItem {
     u32 rec, gen;
 };
 
+struct PendingEntry {
+    u32 rec, gen;
+    u64 changed_ms;
+};
+
 struct Running {
     HANDLE process;
+    HANDLE job;             // per-prewarm nested job (kill-on-close + TerminateJobObject kills grandchild clang-cl)
     u32 rec, gen;
     u64 start_ms;
     char what[PATH_CAP];
@@ -95,6 +105,7 @@ struct Daemon {
     Vec<Record> recs;
     Vec<u32> free_recs;
     u32 live;
+    u64 rec_bytes;          // total stored RecordMsg::buf_bytes across live records
     HashMap rec_map;        // key_hash -> record index
     Vec<DepNode> nodes;
     HashMap node_map;       // hash64(lower path) -> node index
@@ -115,6 +126,7 @@ struct Daemon {
     u32 error_next, error_count;
 };
 
+SRWLOCK g_daemon_lock = SRWLOCK_INIT;
 Daemon* g_daemon;
 
 u64 hash_key(const char* s) { return hash64_str(s); }
@@ -139,7 +151,9 @@ PRINTF_FMT(1, 2) void say(const char* fmt, ...) {
     va_end(ap);
     if (n < 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    out_write(buf, (u32)n);
+    Vec<char> clean = {};
+    if (vec_append_sanitized(&clean, buf, (u32)n)) out_write(clean.data, clean.count);
+    vec_free(&clean);
 }
 
 PRINTF_FMT(2, 3) void add_error(Daemon* d, const char* fmt, ...) {
@@ -151,6 +165,10 @@ PRINTF_FMT(2, 3) void add_error(Daemon* d, const char* fmt, ...) {
     va_start(ap, fmt);
     if (n > 0) vsnprintf(e + n, sizeof(d->errors[0]) - (u32)n, fmt, ap);
     va_end(ap);
+    for (char* p = e; *p; p++) {
+        u8 c = (u8)*p;
+        if (c < 0x20 || c == 0x7f) *p = '?';
+    }
     d->error_next = (d->error_next + 1) % MAX_ERRORS;
     if (d->error_count < MAX_ERRORS) d->error_count++;
 }
@@ -166,11 +184,24 @@ u32 node_find(Daemon* d, const char* lower) {
     return NONE;
 }
 
+int cmp_u32(const void* a, const void* b) {
+    u32 x = *(const u32*)a, y = *(const u32*)b;
+    return (x > y) - (x < y);
+}
+
+int cmp_pending_desc(const void* a, const void* b) {
+    const PendingEntry* x = (const PendingEntry*)a;
+    const PendingEntry* y = (const PendingEntry*)b;
+    if (x->changed_ms != y->changed_ms) return x->changed_ms > y->changed_ms ? -1 : 1;
+    return (x->rec > y->rec) - (x->rec < y->rec);
+}
+
 u32 node_get(Daemon* d, const char* lower) {
     u64 h = hash64_str(lower);
     u32 i;
     if (hm_get(&d->node_map, h, &i) && i < d->nodes.count)
         return strcmp(d->nodes.data[i].path, lower) == 0 ? i : NONE;     // a hash collision: not indexed
+    if (d->nodes.count >= MAX_NODES) return NONE;
     char* p = (char*)malloc(strlen(lower) + 1);
     DepNode* n = p ? vec_push(&d->nodes) : nullptr;
     if (!n) {
@@ -202,38 +233,44 @@ void unindex(Daemon* d, u32 ri) {
 }
 
 // Lists the record under each of its dependencies inside a known root (changes are only seen there).
+// Normalizes paths so forward slashes match ReadDirectoryChangesW backslash paths; O(depc log depc) dedup.
 void index_record(Daemon* d, u32 ri) {
     Record* r = &d->recs.data[ri];
-    char lower[PATH_CAP];
+    char norm[PATH_CAP];
     u32 active[MAX_ROOTS];      // its own root first
     u32 n_active = 0;
     if (r->root != NONE) active[n_active++] = r->root;
     for (u32 k = 0; k < MAX_ROOTS; k++)
         if (k != r->root && d->roots[k].path && d->roots[k].refs) active[n_active++] = k;
+    r->nodes.count = 0;
     for (u32 i = 0; i < r->msg.depc; i++) {
         const char* dep = r->msg.deps[i];
+        if (str_copy(norm, sizeof(norm), dep) + 1 >= sizeof(norm)) continue;
+        path_normalize(norm);
         bool under = false;
-        for (u32 k = 0; k < n_active && !under; k++) under = path_under(dep, d->roots[active[k]].path, nullptr);
+        for (u32 k = 0; k < n_active && !under; k++) under = path_under(norm, d->roots[active[k]].path, nullptr);
         if (!under) continue;
-        lower_copy(lower, dep);
-        u32 ni = node_get(d, lower);
+        lower_copy(norm, norm);
+        u32 ni = node_get(d, norm);
         if (ni == NONE) continue;
-        DepNode* n = &d->nodes.data[ni];
-        bool dup = false;
-        for (u32 k = 0; k < r->nodes.count && !dup; k++) dup = r->nodes.data[k] == ni;
-        if (dup) continue;
-        if (!vec_push(&n->recs, ri)) continue;
-        if (!vec_push(&r->nodes, ni)) {
-            n->recs.count--;
-            continue;
-        }
-        d->node_entries++;
+        vec_push(&r->nodes, ni);
     }
+    if (r->nodes.count > 1) {
+        qsort(r->nodes.data, r->nodes.count, sizeof(u32), cmp_u32);
+        vec_unique(&r->nodes);
+    }
+    u32 kept = 0;
+    for (u32 k = 0; k < r->nodes.count; k++) {
+        u32 ni = r->nodes.data[k];
+        if (vec_push(&d->nodes.data[ni].recs, ri)) {
+            r->nodes.data[kept++] = ni;
+            d->node_entries++;
+        }
+    }
+    r->nodes.count = kept;
 }
 
-// Nodes are never freed one by one; when most of them are dead (files of removed worktrees), start over.
-void maybe_rebuild_index(Daemon* d) {
-    if (d->nodes.count < 50000 || d->nodes.count < 2 * d->node_entries) return;
+void rebuild_index(Daemon* d) {
     for (u32 i = 0; i < d->nodes.count; i++) {
         free(d->nodes.data[i].path);
         vec_free(&d->nodes.data[i].recs);
@@ -247,24 +284,58 @@ void maybe_rebuild_index(Daemon* d) {
     }
 }
 
+void record_free(Daemon* d, u32 ri);
+
+bool evict_oldest(Daemon* d, u32 skip_ri) {
+    u32 oldest = NONE;
+    for (u32 i = 0; i < d->recs.count; i++) {
+        if (i == skip_ri || !d->recs.data[i].live) continue;
+        if (oldest == NONE || d->recs.data[i].recorded_ms < d->recs.data[oldest].recorded_ms) oldest = i;
+    }
+    if (oldest == NONE) return false;
+    record_free(d, oldest);
+    return true;
+}
+
+// Nodes are never freed one by one; when most of them are dead (files of removed worktrees) or the node cap is hit,
+// compact (and evict oldest records if still at the cap).
+void maybe_rebuild_index(Daemon* d, u32 skip_ri) {
+    if (d->nodes.count >= MAX_NODES) {
+        rebuild_index(d);
+        if (d->nodes.count >= MAX_NODES && d->live > 1) {
+            u32 target = d->live > 4 ? d->live / 4 : 1;
+            for (u32 i = 0; i < target && d->live > 1; i++)
+                if (!evict_oldest(d, skip_ri)) break;
+            rebuild_index(d);
+        }
+        return;
+    }
+    if (d->nodes.count < 50000 || d->nodes.count < 2 * d->node_entries) return;
+    rebuild_index(d);
+}
+
 // ---- records ---------------------------------------------------------------------------------------------------
 
 u32 root_get(Daemon* d, const char* path) {
     if (!path[0]) return NONE;
+    char norm[PATH_CAP];
+    if (str_copy(norm, sizeof(norm), path) + 1 >= sizeof(norm)) return NONE;
+    path_normalize(norm);
     char lower[PATH_CAP];
-    lower_copy(lower, path);
+    lower_copy(lower, norm);
     u32 free_slot = NONE;
     for (u32 i = 0; i < MAX_ROOTS; i++) {
         Root* r = &d->roots[i];
         if (r->path && strcmp(r->lower, lower) == 0) return i;
-        // Reusable: no record, no watch, no outstanding I/O.
-        if (free_slot == NONE && (!r->path || (!r->refs && r->dir == INVALID_HANDLE_VALUE && !r->io_pending)))
+        // Reusable: no record, no watch, no outstanding I/O or concurrent open_watch_dir.
+        if (free_slot == NONE &&
+            (!r->path || (!r->refs && r->dir == INVALID_HANDLE_VALUE && !r->io_pending && !r->opening)))
             free_slot = i;
     }
     if (free_slot == NONE) return NONE;
     Root* r = &d->roots[free_slot];
-    char* p = (char*)malloc(strlen(path) + 1);
-    char* l = lower_dup(path);
+    char* p = (char*)malloc(strlen(norm) + 1);
+    char* l = lower_dup(norm);
     if (!p || !l) {
         free(p);
         free(l);
@@ -275,7 +346,7 @@ u32 root_get(Daemon* d, const char* path) {
     free(r->buf);
     *r = {};
     r->dir = INVALID_HANDLE_VALUE;
-    strcpy(p, path);
+    strcpy(p, norm);
     r->path = p;
     r->lower = l;
     d->roots_dirty = true;
@@ -289,11 +360,13 @@ void record_free(Daemon* d, u32 ri) {
     if (r->root != NONE && d->roots[r->root].refs && --d->roots[r->root].refs == 0) d->roots_dirty = true;
     u32 v;
     if (hm_get(&d->rec_map, r->key_hash, &v) && v == ri) hm_remove(&d->rec_map, r->key_hash);
+    d->rec_bytes = d->rec_bytes >= r->msg.buf_bytes ? d->rec_bytes - r->msg.buf_bytes : 0;
     free(r->key);
     record_msg_free(&r->msg);
     r->key = nullptr;
     r->live = false;
     r->pending = false;
+    r->queued = 0;
     r->gen++;
     d->live--;
     vec_push(&d->free_recs, ri);
@@ -301,10 +374,14 @@ void record_free(Daemon* d, u32 ri) {
 
 // Takes ownership of *m (emptied) when it returns true.
 bool record_add(Daemon* d, RecordMsg* m) {
-    size_t kl = strlen(m->cwd) + 1 + strlen(m->obj);
+    if (!m->argc || !serve_compiler_ok(m->argv[0])) return false;
+    char cwd_norm[PATH_CAP];
+    if (str_copy(cwd_norm, sizeof(cwd_norm), m->cwd) + 1 >= sizeof(cwd_norm)) return false;
+    path_normalize(cwd_norm);
+    size_t kl = strlen(cwd_norm) + 1 + strlen(m->obj);
     char* key = (char*)malloc(kl + 1);
     if (!key) return false;
-    lower_copy(key, m->cwd);
+    lower_copy(key, cwd_norm);
     size_t cl = strlen(key);
     key[cl] = '\n';
     lower_copy(key + cl + 1, m->obj);
@@ -318,19 +395,17 @@ bool record_add(Daemon* d, RecordMsg* m) {
         }
         // Same compile again: replace its contents, keep its pending / queued / running state.
         Record* r = &d->recs.data[ri];
+        u32 old_bytes = r->msg.buf_bytes;
+        d->rec_bytes = d->rec_bytes >= old_bytes ? d->rec_bytes - old_bytes : 0;
         unindex(d, ri);
         if (r->root != NONE && d->roots[r->root].refs && --d->roots[r->root].refs == 0) d->roots_dirty = true;
         free(r->key);
         record_msg_free(&r->msg);
+        while (d->rec_bytes + m->buf_bytes > MAX_REC_BYTES)
+            if (!evict_oldest(d, ri)) break;
     } else {
-        if (d->live >= MAX_RECORDS) {   // evict the least recently recorded one
-            u32 oldest = NONE;
-            for (u32 i = 0; i < d->recs.count; i++)
-                if (d->recs.data[i].live &&
-                    (oldest == NONE || d->recs.data[i].recorded_ms < d->recs.data[oldest].recorded_ms))
-                    oldest = i;
-            if (oldest != NONE) record_free(d, oldest);
-        }
+        while (d->live >= MAX_RECORDS || d->rec_bytes + m->buf_bytes > MAX_REC_BYTES)
+            if (!evict_oldest(d, NONE)) break;
         if (d->free_recs.count) {
             ri = d->free_recs.data[--d->free_recs.count];
         } else {
@@ -360,11 +435,12 @@ bool record_add(Daemon* d, RecordMsg* m) {
     r->key_hash = h;
     r->msg = *m;
     *m = {};
+    d->rec_bytes += r->msg.buf_bytes;
     r->recorded_ms = now_ms();
     r->root = root_get(d, r->msg.root);
     if (r->root != NONE) d->roots[r->root].refs++;
     index_record(d, ri);
-    maybe_rebuild_index(d);
+    maybe_rebuild_index(d, ri);
     d->n_records_in++;
     return true;
 }
@@ -404,6 +480,7 @@ void on_change(Daemon* d, u32 root, const char* rel) {
     size_t rn = strlen(rl);
     int n = snprintf(lower, sizeof(lower), "%s%s%s", rl, rn && is_sep(rl[rn - 1]) ? "" : "\\", rel);
     if (n < 0 || (u32)n >= sizeof(lower)) return;
+    path_normalize(lower);
     lower_copy(lower, lower);
     u32 ni = node_find(d, lower);
     if (ni == NONE || !d->nodes.data[ni].recs.count) return;
@@ -466,20 +543,74 @@ bool watch_issue(Daemon* d, u32 i) {
     return true;
 }
 
-void watch_open(Daemon* d, u32 i) {
-    Root* r = &d->roots[i];
+// Opens and validates a local directory handle for watching. Called WITHOUT d->lock held.
+// Rejects non-disk handles, non-directories, junctions resolving to UNC/network drives, and bare drive roots.
+HANDLE open_watch_dir(const char* path, char* err, u32 err_cap) {
     wchar_t w[PATH_CAP + 8];
-    r->retry_ms = now_ms() + ROOT_RETRY_MS;
-    if (!wide_from_utf8(w, ARRAY_COUNT(w), r->path)) {
-        str_copy(r->err, sizeof(r->err), "path too long");
-        return;
+    if (!wide_from_utf8(w, ARRAY_COUNT(w), path)) {
+        str_copy(err, err_cap, "path too long");
+        return INVALID_HANDLE_VALUE;
     }
     HANDLE h = CreateFileW(w, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        snprintf(r->err, sizeof(r->err), "can't open (%lu)", GetLastError());
-        return;
+        snprintf(err, err_cap, "can't open (%lu)", GetLastError());
+        return INVALID_HANDLE_VALUE;
     }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        str_copy(err, err_cap, "not a disk directory");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    FILE_BASIC_INFO bi = {};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi)) ||
+        !(bi.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        str_copy(err, err_cap, "not a directory");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t final_w[PATH_CAP + 16];
+    DWORD fn = GetFinalPathNameByHandleW(h, final_w, ARRAY_COUNT(final_w), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (fn == 0 || fn >= ARRAY_COUNT(final_w)) {
+        str_copy(err, err_cap, "can't verify path");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (_wcsnicmp(final_w, L"\\\\?\\UNC\\", 8) == 0 || _wcsnicmp(final_w, L"\\??\\UNC\\", 8) == 0) {
+        str_copy(err, err_cap, "network path");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    const wchar_t* dos = final_w;
+    if (final_w[0] == L'\\' && final_w[1] == L'\\' && final_w[2] == L'?' && final_w[3] == L'\\') {
+        dos = final_w + 4;
+    } else if (final_w[0] == L'\\' && final_w[1] == L'\\') {
+        str_copy(err, err_cap, "network path");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    bool has_drive = ((dos[0] >= L'A' && dos[0] <= L'Z') || (dos[0] >= L'a' && dos[0] <= L'z')) && dos[1] == L':';
+    if (!has_drive) {
+        str_copy(err, err_cap, "not a local drive");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    wchar_t drv[4] = {dos[0], L':', L'\\', 0};
+    if (GetDriveTypeW(drv) == DRIVE_REMOTE) {
+        str_copy(err, err_cap, "network drive");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (wcslen(dos) <= 3) {
+        str_copy(err, err_cap, "bare drive root");
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+void watch_install(Daemon* d, u32 i, HANDLE h) {
+    Root* r = &d->roots[i];
     if (!CreateIoCompletionPort(h, d->port, KEY_WATCH + i, 0)) {
         snprintf(r->err, sizeof(r->err), "completion port (%lu)", GetLastError());
         CloseHandle(h);
@@ -517,11 +648,11 @@ void watch_done(Daemon* d, u32 i, bool ok, DWORD bytes, DWORD error) {
     } else {
         u32 off = 0;
         char name[PATH_CAP];
+        const u32 name_off = (u32)offsetof(FILE_NOTIFY_INFORMATION, FileName);
         for (;;) {
-            if (off > bytes || bytes - off < sizeof(FILE_NOTIFY_INFORMATION)) break;
+            if (off > bytes || bytes - off < name_off + sizeof(wchar_t)) break;
             const FILE_NOTIFY_INFORMATION* fi = (const FILE_NOTIFY_INFORMATION*)(r->buf + off);
             u32 nb = fi->FileNameLength;
-            const u32 name_off = (u32)offsetof(FILE_NOTIFY_INFORMATION, FileName);
             if (nb % 2 || nb > bytes - off - name_off) break;
             if (fi->Action != FILE_ACTION_REMOVED && fi->Action != FILE_ACTION_RENAMED_OLD_NAME && nb) {
                 wchar_t wn[PATH_CAP];
@@ -532,7 +663,7 @@ void watch_done(Daemon* d, u32 i, bool ok, DWORD bytes, DWORD error) {
                     if (utf8_from_wide(name, sizeof(name), wn)) on_change(d, i, name);
                 }
             }
-            if (!fi->NextEntryOffset) break;
+            if (!fi->NextEntryOffset || fi->NextEntryOffset > bytes - off) break;
             off += fi->NextEntryOffset;
         }
     }
@@ -541,75 +672,129 @@ void watch_done(Daemon* d, u32 i, bool ok, DWORD bytes, DWORD error) {
 
 void watches_update(Daemon* d) {
     u64 now = now_ms();
-    for (u32 i = 0; i < MAX_ROOTS; i++) {
+    d->roots_dirty = false;
+    for (u32 i = 0; i < MAX_ROOTS && !d->stop; i++) {
         Root* r = &d->roots[i];
         if (!r->path) continue;
         if (!r->refs) {
             if (r->dir != INVALID_HANDLE_VALUE) watch_close(d, i, nullptr);
-        } else if (r->dir == INVALID_HANDLE_VALUE && !r->io_pending && (!r->err[0] || now >= r->retry_ms)) {
-            watch_open(d, i);   // new, or failed before and due for another try
+        } else if (r->dir == INVALID_HANDLE_VALUE && !r->io_pending && !r->opening &&
+                   (!r->err[0] || now >= r->retry_ms)) {
+            char path[PATH_CAP];
+            str_copy(path, sizeof(path), r->path);
+            r->opening = true;
+            r->retry_ms = now + ROOT_RETRY_MS;
+            ReleaseSRWLockExclusive(&d->lock);
+            char err[160] = "";
+            HANDLE h = open_watch_dir(path, err, sizeof(err));
+            AcquireSRWLockExclusive(&d->lock);
+            r->opening = false;
+            if (d->stop || !r->path || !r->refs || r->dir != INVALID_HANDLE_VALUE || r->io_pending) {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                continue;
+            }
+            if (h == INVALID_HANDLE_VALUE) {
+                str_copy(r->err, sizeof(r->err), err);
+            } else {
+                watch_install(d, i, h);
+            }
         }
     }
-    d->roots_dirty = false;
 }
 
 // ---- prewarms ------------------------------------------------------------------------------------------------------
 
 // After the debounce: pending records go to the front of the queue, newest change first, without duplicates.
+// O(N log N) sort + O(1) dedup via Record::queued.
 void flush_pending(Daemon* d) {
-    Vec<QueueItem> fresh = {};
+    Vec<PendingEntry> pend = {};
     for (u32 i = 0; i < d->recs.count; i++) {
         Record* r = &d->recs.data[i];
         if (!r->live || !r->pending) continue;
         r->pending = false;
-        vec_push(&fresh, QueueItem{i, r->gen});
+        if (vec_push(&pend, PendingEntry{i, r->gen, r->changed_ms})) r->queued = 2;
     }
-    // Insertion sort by changed_ms, newest first (changes come in bursts of few records).
-    for (u32 i = 1; i < fresh.count; i++) {
-        QueueItem x = fresh.data[i];
-        u64 t = d->recs.data[x.rec].changed_ms;
-        u32 j = i;
-        for (; j > 0 && d->recs.data[fresh.data[j - 1].rec].changed_ms < t; j--) fresh.data[j] = fresh.data[j - 1];
-        fresh.data[j] = x;
-    }
+    if (pend.count > 1) qsort(pend.data, pend.count, sizeof(PendingEntry), cmp_pending_desc);
+    Vec<QueueItem> fresh = {};
+    vec_reserve(&fresh, pend.count + d->queue.count);
+    for (u32 i = 0; i < pend.count; i++) vec_push(&fresh, QueueItem{pend.data[i].rec, pend.data[i].gen});
+    vec_free(&pend);
     for (u32 i = 0; i < d->queue.count; i++) {
         QueueItem q = d->queue.data[i];
-        if (q.rec >= d->recs.count || !d->recs.data[q.rec].live || d->recs.data[q.rec].gen != q.gen) continue;
-        bool dup = false;
-        for (u32 k = 0; k < fresh.count && !dup; k++) dup = fresh.data[k].rec == q.rec;
-        if (!dup) vec_push(&fresh, q);
+        if (q.rec >= d->recs.count) continue;
+        Record* r = &d->recs.data[q.rec];
+        if (!r->live || r->gen != q.gen || r->queued == 2) continue;
+        r->queued = 2;
+        vec_push(&fresh, q);
     }
+    for (u32 i = 0; i < fresh.count; i++) d->recs.data[fresh.data[i].rec].queued = 1;
     vec_free(&d->queue);
     d->queue = fresh;
     d->have_pending = false;
 }
 
-// Environment block for a prewarm: ours, with the record's SERVE_ENV entries and SIMPBUILD_DIR = our cache dir.
+// Environment block for a prewarm: ours, with the record's SERVE_ENV entries (deduplicated, last wins, PATH
+// sanitized) and SIMPBUILD_DIR = our cache dir. Returns null on any allocation / conversion failure.
 wchar_t* env_block(Daemon* d, const RecordMsg* m) {
-    Vec<wchar_t> out = {};
-    const char* over[SERVE_MAX_ENV + 1];
-    u32 n_over = 0;
-    for (u32 i = 0; i < m->envc && n_over < SERVE_MAX_ENV; i++) {
-        // Only the names we send: a record can't set anything else.
-        const char* e = m->env[i];
-        for (u32 k = 0; k < SERVE_ENV_COUNT; k++) {
-            size_t nl = strlen(SERVE_ENV[k]);
-            if (_strnicmp(e, SERVE_ENV[k], nl) == 0 && (e[nl] == '=' || e[nl] == 0)) {
-                over[n_over++] = e;
-                break;
-            }
-        }
-    }
-    char dir_entry[PATH_CAP + 32];
-    snprintf(dir_entry, sizeof(dir_entry), "SIMPBUILD_DIR=%s", d->cache_dir);
-    over[n_over++] = dir_entry;
-
     auto name_len = [](const char* e) {
         const char* eq = strchr(e, '=');
         return eq ? (size_t)(eq - e) : strlen(e);
     };
+    const char* over[SERVE_ENV_MAX + 1];
+    u32 n_over = 0;
+    for (u32 i = 0; i < m->envc; i++) {
+        // Only the names we send: a record can't set anything else. Deduplicate (last wins).
+        const char* e = m->env[i];
+        for (u32 k = 0; k < SERVE_ENV_COUNT; k++) {
+            size_t nl = strlen(SERVE_ENV[k]);
+            if (_strnicmp(e, SERVE_ENV[k], nl) == 0 && (e[nl] == '=' || e[nl] == 0)) {
+                u32 slot = n_over;
+                for (u32 j = 0; j < n_over; j++) {
+                    if (name_len(over[j]) == nl && _strnicmp(over[j], SERVE_ENV[k], nl) == 0) {
+                        slot = j;
+                        break;
+                    }
+                }
+                if (slot == n_over) {
+                    if (n_over >= SERVE_ENV_MAX) break;
+                    n_over++;
+                }
+                over[slot] = e;
+                break;
+            }
+        }
+    }
+    Vec<char> clean_path = {};
+    for (u32 j = 0; j < n_over; j++) {
+        if (_strnicmp(over[j], "PATH=", 5) == 0) {
+            Vec<char> vals = {};
+            bool pok = serve_sanitize_path_env(over[j] + 5, &vals) && vec_append_str(&clean_path, "PATH=") &&
+                       vec_append(&clean_path, vals.data ? vals.data : "", vals.count);
+            vec_free(&vals);
+            if (!pok) {
+                vec_free(&clean_path);
+                return nullptr;
+            }
+            over[j] = clean_path.data;
+            break;
+        }
+    }
+    char dir_entry[PATH_CAP + 32];
+    int dn = snprintf(dir_entry, sizeof(dir_entry), "SIMPBUILD_DIR=%s", d->cache_dir);
+    if (dn < 0 || (u32)dn >= sizeof(dir_entry)) {
+        vec_free(&clean_path);
+        return nullptr;
+    }
+    over[n_over++] = dir_entry;
+
+    Vec<wchar_t> out = {};
     wchar_t* cur = GetEnvironmentStringsW();
-    for (const wchar_t* p = cur; p && *p; p += wcslen(p) + 1) {
+    if (!cur) {
+        vec_free(&clean_path);
+        return nullptr;
+    }
+    bool ok = true;
+    for (const wchar_t* p = cur; *p && ok; p += wcslen(p) + 1) {
         bool replaced = false;
         if (*p != L'=') {
             const wchar_t* eq = wcschr(p, L'=');
@@ -619,29 +804,45 @@ wchar_t* env_block(Daemon* d, const RecordMsg* m) {
                 wchar_t wn[128];
                 memcpy(wn, p, wl * sizeof(wchar_t));
                 wn[wl] = 0;
-                if (utf8_from_wide(name, sizeof(name), wn))
+                if (utf8_from_wide(name, sizeof(name), wn)) {
+                    size_t nlen = strlen(name);
                     for (u32 k = 0; k < n_over && !replaced; k++)
-                        replaced = name_len(over[k]) == strlen(name) && _strnicmp(over[k], name, strlen(name)) == 0;
+                        replaced = name_len(over[k]) == nlen && _strnicmp(over[k], name, nlen) == 0;
+                }
             }
         }
-        if (!replaced) vec_append(&out, p, (u32)wcslen(p) + 1);
+        if (!replaced) ok = vec_append(&out, p, (u32)wcslen(p) + 1);
     }
-    if (cur) FreeEnvironmentStringsW(cur);
-    for (u32 k = 0; k < n_over; k++) {
+    FreeEnvironmentStringsW(cur);
+    for (u32 k = 0; k < n_over && ok; k++) {
         if (!strchr(over[k], '=')) continue;    // unset in the build: stays unset
         wchar_t* w = wide_dup(over[k]);
-        if (w) vec_append(&out, w, (u32)wcslen(w) + 1);
+        if (!w) {
+            ok = false;
+            break;
+        }
+        ok = vec_append(&out, w, (u32)wcslen(w) + 1);
         free(w);
     }
     wchar_t z = 0;
-    vec_append(&out, &z, 1);
-    if (out.count == 1) vec_append(&out, &z, 1);
+    if (ok) ok = vec_append(&out, &z, 1);
+    if (ok && out.count == 1) ok = vec_append(&out, &z, 1);
+    vec_free(&clean_path);
+    if (!ok) {
+        vec_free(&out);
+        return nullptr;
+    }
     return out.data;
 }
 
 bool prewarm_start(Daemon* d, u32 ri) {
     Record* r = &d->recs.data[ri];
     const RecordMsg* m = &r->msg;
+    if (!m->argc || !serve_compiler_ok(m->argv[0])) {
+        d->n_failed++;
+        add_error(d, "%s (in %s): disallowed compiler", m->obj, m->cwd);
+        return false;
+    }
     Vec<char> cmd = {};
     cmdline_arg(&cmd, d->self);
     cmdline_arg(&cmd, "cc");
@@ -651,28 +852,49 @@ bool prewarm_start(Daemon* d, u32 ri) {
         snprintf(opt, sizeof(opt), "--root=%s", m->root);
         cmdline_arg(&cmd, opt);
     }
+    cmdline_arg(&cmd, "--");
     for (u32 i = 0; i < m->argc; i++) cmdline_arg(&cmd, m->argv[i]);
     wchar_t* wcmd = cmd.data ? wide_dup(cmd.data) : nullptr;
     wchar_t* app = wide_dup(d->self);
     wchar_t* cwd = wide_dup(m->cwd);
     wchar_t* env = env_block(d, m);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    bool job_ok = false;
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job_ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li)) != 0;
+    }
     bool ok = false;
     DWORD err = 0;
     PROCESS_INFORMATION pi = {};
-    if (wcmd && app && cwd && env && wcslen(wcmd) < 32767) {
+    if (job_ok && wcmd && app && cwd && env && wcslen(wcmd) < 32767) {
         STARTUPINFOW si = {};
         si.cb = sizeof(si);
         DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT;
         ok = CreateProcessW(app, wcmd, nullptr, nullptr, FALSE, flags, env, cwd, &si, &pi) != 0;
         if (!ok) err = GetLastError();
+    } else if (!job_ok) {
+        err = GetLastError();
     }
     if (ok) {
         if (d->job) AssignProcessToJobObject(d->job, pi.hProcess);
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            err = GetLastError();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            ok = false;
+        }
+    }
+    if (ok) {
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         Running* run = &d->running[d->running_count++];
         *run = {};
         run->process = pi.hProcess;
+        run->job = job;
+        job = nullptr;
         run->rec = ri;
         run->gen = r->gen;
         run->start_ms = now_ms();
@@ -684,6 +906,7 @@ bool prewarm_start(Daemon* d, u32 ri) {
         d->n_failed++;
         add_error(d, "%s (in %s): can't start (%lu)", m->obj, m->cwd, err);
     }
+    if (job) CloseHandle(job);
     free(wcmd);
     free(app);
     free(cwd);
@@ -703,8 +926,13 @@ void prewarms_reap(Daemon* d, bool all_now) {
             continue;
         }
         DWORD code = 1;
-        if (timed_out) TerminateProcess(run->process, 1);
-        else GetExitCodeProcess(run->process, &code);
+        if (timed_out) {
+            if (run->job) TerminateJobObject(run->job, 1);
+            else TerminateProcess(run->process, 1);
+        } else {
+            GetExitCodeProcess(run->process, &code);
+        }
+        if (run->job) CloseHandle(run->job);
         CloseHandle(run->process);
         u64 ms = now - run->start_ms;
         if (timed_out) {
@@ -738,6 +966,7 @@ void prewarms_start(Daemon* d) {
         }
         memmove(d->queue.data + qi, d->queue.data + qi + 1, (d->queue.count - qi - 1) * sizeof(QueueItem));
         d->queue.count--;
+        r->queued = 0;
         prewarm_start(d, q.rec);
     }
 }
@@ -750,7 +979,7 @@ PRINTF_FMT(2, 3) void appendf(Vec<char>* out, const char* fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    if (n > 0) vec_append(out, line, n < (int)sizeof(line) ? (u32)n : (u32)sizeof(line) - 1);
+    if (n > 0) vec_append_sanitized(out, line, n < (int)sizeof(line) ? (u32)n : (u32)sizeof(line) - 1);
 }
 
 void status_text(Daemon* d, Vec<char>* out) {
@@ -841,10 +1070,14 @@ void on_line(void* user, void*, const char* line, u32 len, Vec<char>* reply) {
 }
 
 BOOL WINAPI on_ctrl(DWORD) {
-    if (!g_daemon) return FALSE;
-    InterlockedExchange(&g_daemon->stop, 1);
-    wake(g_daemon);
-    return TRUE;
+    AcquireSRWLockShared(&g_daemon_lock);
+    Daemon* d = g_daemon;
+    if (d) {
+        InterlockedExchange(&d->stop, 1);
+        wake(d);
+    }
+    ReleaseSRWLockShared(&g_daemon_lock);
+    return d != nullptr;
 }
 
 // ---- engine --------------------------------------------------------------------------------------------------------
@@ -900,12 +1133,18 @@ void daemon_free(Daemon* d) {
 }   // namespace
 
 int serve_run(const char* cache_dir, const char* self_exe) {
-    char hex[17];
-    serve_id_hex(cache_dir, hex);
-    wchar_t mname[64];
-    swprintf(mname, ARRAY_COUNT(mname), L"Local\\simpbuild-serve-%hs", hex);
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, mname);
-    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+    wchar_t mname[128];
+    serve_mutex_name(cache_dir, mname, ARRAY_COUNT(mname));
+    void* sd = nullptr;
+    if (!mname[0] || !os_owner_sd(&sd)) {
+        err_printf("simpbuild serve: security descriptor failed\n");
+        return 1;
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    HANDLE mutex = CreateMutexW(&sa, FALSE, mname);
+    DWORD mutex_err = GetLastError();
+    os_free_sd(sd);
+    if (!mutex || mutex_err == ERROR_ALREADY_EXISTS) {
         err_printf("simpbuild serve: already running for %s\n", cache_dir);
         if (mutex) CloseHandle(mutex);
         return 1;
@@ -932,7 +1171,7 @@ int serve_run(const char* cache_dir, const char* self_exe) {
         DWORD n = GetEnvironmentVariableW(L"SIMPBUILD_SERVE_WATCH_BUF", v, ARRAY_COUNT(v));
         if (n > 0 && n < ARRAY_COUNT(v)) {
             unsigned long b = wcstoul(v, nullptr, 10);
-            if (b >= 1024 && b <= WATCH_BUF) d->watch_buf = (u32)b & ~3u;
+            if (b >= 64 && b <= WATCH_BUF) d->watch_buf = (u32)b & ~3u;
         }
     }
     u32 slots = slots_count();
@@ -974,7 +1213,9 @@ int serve_run(const char* cache_dir, const char* self_exe) {
     // Hold nothing open in anyone's tree: our cwd is the cache dir.
     wchar_t wdir[PATH_CAP];
     if (wide_from_utf8(wdir, ARRAY_COUNT(wdir), cache_dir)) SetCurrentDirectoryW(wdir);
+    AcquireSRWLockExclusive(&g_daemon_lock);
     g_daemon = d;
+    ReleaseSRWLockExclusive(&g_daemon_lock);
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     say("simpbuild serve: listening on %s (cache %s, %u prewarms at a time)\n", pname, cache_dir, d->max_running);
 
@@ -996,6 +1237,9 @@ int serve_run(const char* cache_dir, const char* self_exe) {
 
     say("simpbuild serve: stopping\n");
     SetConsoleCtrlHandler(on_ctrl, FALSE);
+    AcquireSRWLockExclusive(&g_daemon_lock);
+    g_daemon = nullptr;
+    ReleaseSRWLockExclusive(&g_daemon_lock);
     pipe_server_stop(ps);
     AcquireSRWLockExclusive(&d->lock);
     // Running prewarms get a moment to finish (they only write temp files and the cache), then the job ends them.
@@ -1022,7 +1266,6 @@ int serve_run(const char* cache_dir, const char* self_exe) {
     }
     bool leak = false;
     for (u32 i = 0; i < MAX_ROOTS; i++) leak |= d->roots[i].io_pending;
-    g_daemon = nullptr;
     if (d->job) CloseHandle(d->job);
     CloseHandle(d->port);
     if (!leak) daemon_free(d);

@@ -37,6 +37,7 @@ void graph_free(Graph* g) {
         Edge* e = &g->edges.data[i];
         free(e->desc);
         free(e->cmdline);
+        free_list(&e->extra_cmds);
         free(e->cwd);
         free(e->source);
         free(e->depfile);
@@ -54,6 +55,11 @@ void graph_free(Graph* g) {
     free_list(&g->target_names);
     vec_free(&g->target_nodes);
     free_list(&g->manifest_files);
+    for (u32 i = 0; i < g->gen_files.count; i++) {
+        free(g->gen_files.data[i].path);
+        free(g->gen_files.data[i].content);
+    }
+    vec_free(&g->gen_files);
     memset(g, 0, sizeof(*g));
 }
 
@@ -75,13 +81,23 @@ u32 graph_node(Graph* g, const char* path) {
     // Linear probing on the hash: collisions keep looking at hash + k (stored as distinct keys).
     u64 h = path_hash(norm);
     for (u64 k = h;; k++) {
+        if (k == HM_EMPTY) continue;
         u32 idx;
         if (!hm_get(&g->by_path, k, &idx)) {
-            Node* n = vec_push(&g->nodes);
-            n->path = dup_str(norm);
+            char* dup = dup_str(norm);
+            Node* n = dup ? vec_push(&g->nodes) : nullptr;
+            if (!n) {
+                free(dup);
+                return ~0u;
+            }
+            n->path = dup;
             n->producer = -1;
             u32 id = g->nodes.count - 1;
-            hm_put(&g->by_path, k, id);
+            if (!hm_put(&g->by_path, k, id)) {
+                free(dup);
+                g->nodes.count--;
+                return ~0u;
+            }
             return id;
         }
         if (path_eq(g->nodes.data[idx].path, norm)) return idx;
@@ -90,6 +106,7 @@ u32 graph_node(Graph* g, const char* path) {
 
 Edge* graph_add_edge(Graph* g, u8 kind) {
     Edge* e = vec_push(&g->edges);
+    if (!e) return nullptr;
     e->kind = kind;
     return e;
 }
@@ -161,19 +178,47 @@ bool graph_check(const Graph* g, char* err, u32 cap) {
     return ok;
 }
 
+static u32 utf8_valid_seq(const u8* p) {
+    const u8 b0 = p[0];
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if ((p[1] & 0xC0) == 0x80) return 2;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+        if ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+            !(b0 == 0xE0 && p[1] < 0xA0) && !(b0 == 0xED && p[1] >= 0xA0))
+            return 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if ((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80 &&
+            !(b0 == 0xF0 && p[1] < 0x90) && !(b0 == 0xF4 && p[1] >= 0x90))
+            return 4;
+    }
+    return 0;
+}
+
 static void json_str(Vec<char>* out, const char* s) {
     vec_append(out, "\"", 1);
-    for (; *s; s++) {
-        char c = *s;
+    for (const u8* p = (const u8*)s; *p;) {
+        const u8 c = *p;
         if (c == '"' || c == '\\') {
-            char esc[2] = {'\\', c};
+            char esc[2] = {'\\', (char)c};
             vec_append(out, esc, 2);
-        } else if ((u8)c < 0x20) {
+            p++;
+        } else if (c < 0x20 || c == 0x7F) {
             char esc[8];
-            snprintf(esc, sizeof(esc), "\\u%04x", (u8)c);
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
             vec_append_str(out, esc);
+            p++;
+        } else if (c < 0x80) {
+            vec_append(out, (const char*)p, 1);
+            p++;
         } else {
-            vec_append(out, &c, 1);
+            const u32 n = utf8_valid_seq(p);
+            if (n) {
+                vec_append(out, (const char*)p, n);
+                p += n;
+            } else {
+                vec_append(out, "?", 1);
+                p++;
+            }
         }
     }
     vec_append(out, "\"", 1);

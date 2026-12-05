@@ -2,10 +2,13 @@
 // compile: must cost nothing when no daemon runs), stop / status / detach.
 #include "serve/serve.h"
 #include "serve/proto.h"
+#include "os/os.h"
+#include "zc/hashmap.h"
 #include "zc/pipe.h"
 #include "zc/proc.h"
 #include "zc/str.h"
 #include <windows.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -16,20 +19,63 @@ namespace {
 constexpr u32 RECORD_TIMEOUT_MS = 200;      // write + ack of one record (the daemon only queues it)
 constexpr u32 BUSY_WAIT_MS = 50;            // every pipe instance busy: wait this long once for a free one
 
-void user_part(char* out, u32 cap) {
-    wchar_t w[257];
-    DWORD n = ARRAY_COUNT(w);
-    char u[512] = "";
-    if (!GetUserNameW(w, &n) || !utf8_from_wide(u, sizeof(u), w)) str_copy(u, sizeof(u), "user");
-    // Keep the name readable but harmless in a pipe name.
-    u32 o = 0;
-    for (const char* p = u; *p && o + 1 < cap && o < 64; p++) {
-        char c = *p;
-        bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
-                    c == '_' || c == '-';
-        out[o++] = keep ? c : '_';
+INIT_ONCE g_user_once = INIT_ONCE_STATIC_INIT;
+char g_user_hex[17] = "";
+
+BOOL CALLBACK init_user_hex(PINIT_ONCE, PVOID, PVOID*) {
+    char u[1024] = "";
+    if (!os_user_sid(u, sizeof(u))) {
+        wchar_t w[257];
+        DWORD n = ARRAY_COUNT(w);
+        if (!GetUserNameW(w, &n) || !utf8_from_wide(u, sizeof(u), w)) str_copy(u, sizeof(u), "user");
     }
-    out[o] = 0;
+    snprintf(g_user_hex, sizeof(g_user_hex), "%016llx", (unsigned long long)hash64_str(u));
+    return TRUE;
+}
+
+void user_part(char* out, u32 cap) {
+    InitOnceExecuteOnce(&g_user_once, init_user_hex, nullptr, nullptr);
+    str_copy(out, cap, g_user_hex);
+}
+
+DWORD own_integrity_rid() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return SECURITY_MANDATORY_MEDIUM_RID;
+    alignas(8) u8 buf[128];
+    DWORD n = 0;
+    DWORD rid = SECURITY_MANDATORY_MEDIUM_RID;
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &n)) {
+        PSID sid = ((TOKEN_MANDATORY_LABEL*)buf)->Label.Sid;
+        if (sid && IsValidSid(sid) && *GetSidSubAuthorityCount(sid))
+            rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1u);
+    }
+    CloseHandle(tok);
+    return rid;
+}
+
+// Verifies the pipe's mandatory integrity label is at least our own process's integrity level
+// (prevents a lower-integrity process of the same user from intercepting an elevated client's requests).
+bool pipe_integrity_ok(HANDLE h) {
+    PACL sacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(h, SE_KERNEL_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &sd) !=
+        ERROR_SUCCESS)
+        return false;
+    DWORD pipe_rid = SECURITY_MANDATORY_MEDIUM_RID;
+    if (sacl) {
+        for (DWORD i = 0; i < sacl->AceCount; i++) {
+            ACE_HEADER* ace = nullptr;
+            if (!GetAce(sacl, i, (void**)&ace) || ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+            PSID sid = &((SYSTEM_MANDATORY_LABEL_ACE*)ace)->SidStart;
+            if (IsValidSid(sid) && *GetSidSubAuthorityCount(sid))
+                pipe_rid = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1u);
+            else
+                pipe_rid = SECURITY_MANDATORY_UNTRUSTED_RID;
+            break;
+        }
+    }
+    if (sd) LocalFree(sd);
+    return pipe_rid >= own_integrity_rid();
 }
 
 bool pipe_name_w(const char* cache_dir, wchar_t* out, u32 cap) {
@@ -49,7 +95,7 @@ HANDLE open_pipe(const char* cache_dir) {
     if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(name, BUSY_WAIT_MS))
         h = CreateFileW(name, access, 0, nullptr, OPEN_EXISTING, attrs, nullptr);
     if (h == INVALID_HANDLE_VALUE) return h;
-    if (!pipe_owned_by_us(h)) {     // someone else's pipe under our name: never talk to it
+    if (!pipe_owned_by_us(h) || !pipe_integrity_ok(h)) {     // someone else's or lower-IL pipe: never talk to it
         CloseHandle(h);
         return INVALID_HANDLE_VALUE;
     }
@@ -57,20 +103,36 @@ HANDLE open_pipe(const char* cache_dir) {
 }
 
 // Sends one request line and reads the reply: "ok\n", or "<n>\n" + n bytes (then *text = those bytes). False when
-// no daemon answers within timeout_ms per I/O.
+// no daemon answers within timeout_ms overall.
 bool request(const char* cache_dir, const char* line, u32 len, Vec<char>* text, u32 timeout_ms) {
+    const u64 deadline = now_ms() + timeout_ms;
+    auto remaining = [deadline]() -> u32 {
+        u64 now = now_ms();
+        if (now >= deadline) return 0;
+        u64 d = deadline - now;
+        return d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)d;
+    };
     HANDLE h = open_pipe(cache_dir);
     if (h == INVALID_HANDLE_VALUE) return false;
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    bool ok = ev && pipe_write_all(h, line, len, ev, timeout_ms);
+    u32 rem = remaining();
+    bool ok = ev && rem > 0 && pipe_write_all(h, line, len, ev, rem);
     Vec<char> got = {};
     bool done = false;
     while (ok && !done) {
+        rem = remaining();
+        if (rem == 0) {
+            ok = false;
+            break;
+        }
         char buf[4096];
         u32 n = 0;
-        ok = pipe_io(h, buf, sizeof(buf), false, ev, &n, timeout_ms) && n > 0;
+        ok = pipe_io(h, buf, sizeof(buf), false, ev, &n, rem) && n > 0;
         if (!ok) break;
-        vec_append(&got, buf, n);
+        if (!vec_append(&got, buf, n) || !got.data) {
+            ok = false;
+            break;
+        }
         const char* nl = (const char*)memchr(got.data, '\n', got.count);
         if (!nl) {
             ok = got.count < 32;
@@ -91,7 +153,7 @@ bool request(const char* cache_dir, const char* line, u32 len, Vec<char>* text, 
         if (ok && got.count - head - 1 >= want) {
             if (text) {
                 text->count = 0;
-                vec_append(text, got.data + head + 1, want);
+                if (!vec_append(text, got.data + head + 1, want)) ok = false;
             }
             done = true;
         }
@@ -104,10 +166,9 @@ bool request(const char* cache_dir, const char* line, u32 len, Vec<char>* text, 
 
 // True when the single-instance mutex of this cache dir exists (a daemon process is alive).
 bool daemon_alive(const char* cache_dir) {
-    char hex[17];
-    serve_id_hex(cache_dir, hex);
-    wchar_t name[64];
-    swprintf(name, ARRAY_COUNT(name), L"Local\\simpbuild-serve-%hs", hex);
+    wchar_t name[128];
+    serve_mutex_name(cache_dir, name, ARRAY_COUNT(name));
+    if (!name[0]) return false;
     HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, name);
     if (!m) return false;
     CloseHandle(m);
@@ -117,10 +178,18 @@ bool daemon_alive(const char* cache_dir) {
 }   // namespace
 
 void serve_pipe_name(const char* cache_dir, char* out, u32 cap) {
-    char user[80], hex[17];
+    char user[32], hex[17];
     user_part(user, sizeof(user));
     serve_id_hex(cache_dir, hex);
     int n = snprintf(out, cap, "\\\\.\\pipe\\simpbuild-%s-%s", user, hex);
+    if ((n < 0 || (u32)n >= cap) && cap) out[0] = 0;
+}
+
+void serve_mutex_name(const char* cache_dir, wchar_t* out, u32 cap) {
+    char user[32], hex[17];
+    user_part(user, sizeof(user));
+    serve_id_hex(cache_dir, hex);
+    int n = swprintf(out, cap, L"Local\\simpbuild-serve-%hs-%hs", user, hex);
     if ((n < 0 || (u32)n >= cap) && cap) out[0] = 0;
 }
 
@@ -141,17 +210,18 @@ void serve_record(const char* cache_dir, const CompileRecord* r) {
         DWORD n = GetEnvironmentVariableW(wn, val, VAL_CAP);
         bool set = n > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
         if (n >= VAL_CAP) continue;
-        vec_push(&envoff, envbuf.count);
-        vec_append_str(&envbuf, SERVE_ENV[i]);
-        if (set) {
-            vec_append(&envbuf, "=", 1);
-            if (n > 0) {
+        u32 off = envbuf.count;
+        bool eok = vec_append_str(&envbuf, SERVE_ENV[i]);
+        if (eok && set) {
+            eok = vec_append(&envbuf, "=", 1);
+            if (eok && n > 0) {
                 char* v = utf8_dup(val, n);
-                if (v) vec_append_str(&envbuf, v);
+                eok = v && vec_append_str(&envbuf, v);
                 free(v);
             }
         }
-        vec_append(&envbuf, "", 1);     // keep the NUL between entries
+        if (eok) eok = vec_append(&envbuf, "", 1);     // keep the NUL between entries
+        if (!eok || !vec_push(&envoff, off)) envbuf.count = off;
     }
     const char* env[SERVE_ENV_MAX];
     u32 envc = 0;

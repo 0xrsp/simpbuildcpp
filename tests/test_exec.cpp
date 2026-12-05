@@ -718,3 +718,89 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
                direct / 50.0, via / 50.0);
     }
 }
+
+TEST(test_exec_multi_run, "exec: multi-run extra_cmds execute sequentially, stop on error, and hash into dirty check") {
+    Proj p("ex-multi");
+    p.write("a.txt", "1");
+    u32 e = p.edge(EDGE_CMD, "MULTI", "cmd.exe /c type a.txt > step1.txt", "a.txt", "out.txt");
+    vec_push(&p.g.edges.data[e].extra_cmds, _strdup("cmd.exe /c (echo 2)> step2.txt"));
+    vec_push(&p.g.edges.data[e].extra_cmds, _strdup("cmd.exe /c copy /b step1.txt+step2.txt out.txt >nul"));
+    p.def("out.txt");
+    ExecResult r;
+    CHECK(p.build(&r) && r.ran == 1 && r.failed == 0);
+    CHECK(content_is(p, "out.txt", "12\r\n"));
+    CHECK(p.build(&r) && r.total == 0);
+
+    // Changing an extra_cmds entry invalidates the edge hash and reruns it.
+    free(p.g.edges.data[e].extra_cmds.data[0]);
+    p.g.edges.data[e].extra_cmds.data[0] = _strdup("cmd.exe /c (echo 3)> step2.txt");
+    CHECK(p.build(&r) && r.ran == 1 && r.failed == 0);
+    CHECK(content_is(p, "out.txt", "13\r\n"));
+
+    // Stopping on first non-zero exit: step 1 fails, step 2 never runs.
+    free(p.g.edges.data[e].extra_cmds.data[0]);
+    p.g.edges.data[e].extra_cmds.data[0] = _strdup("cmd.exe /c echo step-failed & exit 2");
+    free(p.g.edges.data[e].extra_cmds.data[1]);
+    p.g.edges.data[e].extra_cmds.data[1] = _strdup("cmd.exe /c echo nope > should_not_exist.txt");
+    CHECK(!p.build(&r) && r.failed == 1);
+    CHECK(p.said("step-failed"));
+    CHECK(!p.exists("should_not_exist.txt"));
+}
+
+TEST(test_exec_gen_files, "exec: deferred gen_files are written by exec_build (not dry_run) with stable mtime") {
+    Proj p("ex-gen");
+    char gp[BUF];
+    p.path("gen\\t\\pch.h", gp);
+    GenFile* gf = vec_push(&p.g.gen_files);
+    gf->path = _strdup(gp);
+    gf->content = _strdup("#pragma once\n");
+    p.edge(EDGE_CMD, "USEGEN", "cmd.exe /c type gen\\t\\pch.h > out.txt", "gen\\t\\pch.h", "out.txt");
+    p.def("out.txt");
+    // Dry run must NOT write gen_files to disk, and must not fail on the missing generated input.
+    ExecResult r;
+    CHECK(p.build(&r, 1, false, true));
+    CHECK(!p.exists("gen\\t\\pch.h"));
+    // Real build writes gen_files and runs the edge.
+    CHECK(p.build(&r, 1));
+    CHECKF(r.ran == 1 && r.failed == 0, "ran %u failed %u", r.ran, r.failed);
+    CHECK(p.exists("gen\\t\\pch.h"));
+    CHECK(content_is(p, "out.txt", "#pragma once\n"));
+    // Second build leaves gen_files untouched (stable mtime) and is a no-op.
+    u64 m1 = p.mtime("gen\\t\\pch.h");
+    Sleep(20);
+    CHECK(p.build(&r, 1) && r.total == 0);
+    CHECK(p.mtime("gen\\t\\pch.h") == m1);
+}
+
+TEST(test_exec_clean_containment, "exec: exec_clean refuses outputs outside build_dir") {
+    Proj p("ex-clean-sec");
+    char outside[BUF];
+    test_temp_path8("ex-clean-outside.txt", outside, sizeof(outside));
+    CHECK(file_write_atomic_ex(outside, "precious", 8, ATOMIC_CREATE_DIRS, nullptr, 0));
+    Edge* e = graph_add_edge(&p.g, EDGE_CMD);
+    u32 idx = p.g.edges.count - 1;
+    e->desc = _strdup("ESCAPE");
+    e->cmdline = _strdup("cmd.exe /c echo x");
+    e->cwd = _strdup(p.dir);
+    vec_push(&e->outs, graph_node(&p.g, outside));
+    char err[512] = "";
+    CHECK(graph_link_outputs(&p.g, idx, err, sizeof(err)));
+    CHECK(!exec_clean(&p.g, err, sizeof(err)));
+    CHECKF(strstr(err, "outside build dir") != nullptr, "got '%s'", err);
+    CHECK(path_is_file(outside));
+    file_delete(outside);
+}
+
+TEST(test_exec_compdb_utf8, "exec: graph_compdb sanitizes invalid UTF-8 bytes") {
+    Graph g;
+    graph_init(&g);
+    Edge* e = graph_add_edge(&g, EDGE_CC);
+    e->cmdline = _strdup("clang-cl \xFF\xFE ok");
+    e->cwd = _strdup("C:\\proj\\build");
+    e->source = _strdup("C:\\proj\\a.cpp");
+    Vec<char> json = {};
+    graph_compdb(&g, &json);
+    CHECKF(json.data && strstr(json.data, "clang-cl ?? ok") != nullptr, "%s", json.data ? json.data : "(null)");
+    vec_free(&json);
+    graph_free(&g);
+}

@@ -33,9 +33,18 @@ endforeach()
 # The worktree root. Cached objects name their sources relative to it (DESIGN.md §3), so links must say where it is.
 file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}" _sb_root)
 
+# Reject paths containing CMake list separators, Ninja/shell metacharacters, or (for root) '=' which breaks
+# -ffile-prefix-map and generator expressions.
+if(SIMPBUILD_EXE MATCHES "[;\"$%!&|^]" OR _sb_root MATCHES "[;\"$%!&|^=]")
+    message(WARNING "simpbuild: SIMPBUILD_EXE or CMAKE_SOURCE_DIR contains unsupported metacharacters; building without simpbuild")
+    return()
+endif()
+
 set(_sb_launcher "${SIMPBUILD_EXE};cc;--root=${_sb_root}")
 foreach(_sb_lang C CXX)
-    if(CMAKE_${_sb_lang}_COMPILER_LAUNCHER AND NOT CMAKE_${_sb_lang}_COMPILER_LAUNCHER MATCHES "simpbuild")
+    if(CMAKE_${_sb_lang}_COMPILER_LAUNCHER AND
+       NOT CMAKE_${_sb_lang}_COMPILER_LAUNCHER STREQUAL "${_sb_launcher}" AND
+       NOT CMAKE_${_sb_lang}_COMPILER_LAUNCHER STREQUAL "${SIMPBUILD_EXE}")
         message(WARNING "simpbuild: CMAKE_${_sb_lang}_COMPILER_LAUNCHER is already "
                         "'${CMAKE_${_sb_lang}_COMPILER_LAUNCHER}'; leaving it")
     else()
@@ -55,7 +64,13 @@ else()
                     "(add /PDBSOURCEPATH:<root> yourself if your linker supports it)")
 endif()
 
-# Links and archives run under one job slot too.
-set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "\"${SIMPBUILD_EXE}\" run --")
+# Links and archives run under one job slot too (preserve any existing launcher).
+get_property(_sb_cur_link_launch GLOBAL PROPERTY RULE_LAUNCH_LINK)
+set(_sb_link_launch "\"${SIMPBUILD_EXE}\" run --")
+if(_sb_cur_link_launch AND NOT _sb_cur_link_launch STREQUAL "${_sb_link_launch}")
+    message(WARNING "simpbuild: RULE_LAUNCH_LINK is already '${_sb_cur_link_launch}'; leaving it")
+else()
+    set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK "${_sb_link_launch}")
+endif()
 
 message(STATUS "simpbuild: compiles via ${SIMPBUILD_EXE} cc (root ${_sb_root}), links via simpbuild run${_sb_note}")

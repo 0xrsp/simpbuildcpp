@@ -1,5 +1,6 @@
 #include "cache/store.h"
 #include "cache/store_impl.h"
+#include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include "zc/test.h"
@@ -712,4 +713,157 @@ TEST(test_store_clear, "store: clear") {
     }
     // Still usable.
     CHECK(store_result_put(&s, dg(1), src, "", 0, err, sizeof(err)));
+}
+
+TEST(test_manifest_security, "store: manifest rejects UNC, device, ctrl, zero digest, trailing garbage") {
+    Store s;
+    if (!open_temp(&s, "mansec")) return;
+    Digest key = dg(99);
+    char path[sb::PATH_CAP];
+    manifest_file(&s, key, path);
+
+    char hex[65];
+    digest_hex(dg(77), hex);
+    const char* zero64 = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    char c_zero_res[256], c_zero_dep[256], c_unc[256], c_dev1[256], c_dev2[256], c_ctrl[256];
+    snprintf(c_zero_res, sizeof(c_zero_res), "simpbuild-manifest 1\nentry %s 0\n", zero64);
+    snprintf(c_zero_dep, sizeof(c_zero_dep), "simpbuild-manifest 1\nentry %s 1\n%s <root>\\a.h\n", hex, zero64);
+    snprintf(c_unc, sizeof(c_unc), "simpbuild-manifest 1\nentry %s 1\n%s \\\\server\\share\\a.h\n", hex, hex);
+    snprintf(c_dev1, sizeof(c_dev1), "simpbuild-manifest 1\nentry %s 1\n%s \\\\.\\PhysicalDrive0\n", hex, hex);
+    snprintf(c_dev2, sizeof(c_dev2), "simpbuild-manifest 1\nentry %s 1\n%s \\??\\C:\\a.h\n", hex, hex);
+    snprintf(c_ctrl, sizeof(c_ctrl), "simpbuild-manifest 1\nentry %s 1\n%s C:\\a\x01" "b.h\n", hex, hex);
+
+    const char* bad_cases[] = { c_zero_res, c_zero_dep, c_unc, c_dev1, c_dev2, c_ctrl };
+    for (u32 i = 0; i < ARRAY_COUNT(bad_cases); i++) {
+        CHECK(write_file(path, bad_cases[i], (u32)strlen(bad_cases[i])));
+        Manifest m = {};
+        CHECKF(!store_manifest_load(&s, key, &m) && m.entries.count == 0, "bad case %u accepted", i);
+        manifest_free(&m);
+    }
+
+    // Trailing garbage past 16 valid entries must be rejected.
+    Vec<char> over16 = {};
+    sb::vec_append_str(&over16, "simpbuild-manifest 1\n");
+    for (u32 i = 0; i < 16; i++) {
+        char ehex[65], line[128];
+        digest_hex(dg(200 + i), ehex);
+        snprintf(line, sizeof(line), "entry %s 0\n", ehex);
+        sb::vec_append_str(&over16, line);
+    }
+    sb::vec_append_str(&over16, "trailing garbage\n");
+    CHECK(write_file(path, over16.data, over16.count));
+    Manifest m = {};
+    CHECK(!store_manifest_load(&s, key, &m));
+    manifest_free(&m);
+    vec_free(&over16);
+
+    // store_manifest_add also rejects zero digests and unsafe dep paths.
+    ManifestEntry bad = make_entry(1, 1, {});
+    CHECK(!store_manifest_add(&s, key, bad));
+    free_entry(&bad);
+
+    bad = make_entry(1, 1, dg(88));
+    bad.deps.data[0].id = {};
+    CHECK(!store_manifest_add(&s, key, bad));
+    free_entry(&bad);
+
+    bad = make_entry(1, 1, dg(88));
+    free(bad.deps.data[0].path);
+    bad.deps.data[0].path = _strdup("\\\\server\\share\\a.h");
+    CHECK(!store_manifest_add(&s, key, bad));
+    free_entry(&bad);
+
+    bad = make_entry(1, 1, dg(88));
+    free(bad.deps.data[0].path);
+    bad.deps.data[0].path = _strdup("\\\\.\\NUL");
+    CHECK(!store_manifest_add(&s, key, bad));
+    free_entry(&bad);
+}
+
+TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/device, reparse-point safety") {
+    Store s = {};
+    char err[256] = "";
+
+    // Reject drive roots, network paths, and device paths.
+    CHECK(!store_open(&s, "C:\\", err, sizeof(err)) && err[0]);
+    CHECK(!store_open(&s, "C:/", err, sizeof(err)) && err[0]);
+    CHECK(!store_open(&s, "\\\\server\\share\\cache", err, sizeof(err)) && err[0]);
+    CHECK(!store_open(&s, "\\\\.\\C:\\cache", err, sizeof(err)) && err[0]);
+
+    // store_path must not emit double '\\' if dir ends with '\'.
+    Store sl = {};
+    str_copy(sl.dir, sizeof(sl.dir), "C:\\cache\\");
+    char joined[sb::PATH_CAP];
+    store_path(&sl, joined, sizeof(joined), "m\\ab");
+    CHECKF(strcmp(joined, "C:\\cache\\m\\ab") == 0, "%s", joined);
+
+    // Non-empty directory without sentinel is rejected by store_open and store_clear.
+    char foreign[sb::PATH_CAP], keep[sb::PATH_CAP], subkeep[sb::PATH_CAP];
+    test_temp_path8("foreign", foreign, sizeof(foreign));
+    snprintf(keep, sizeof(keep), "%s\\important.txt", foreign);
+    snprintf(subkeep, sizeof(subkeep), "%s\\m\\keep.txt", foreign);
+    CHECK(write_file(keep, "do not delete", 13));
+    CHECK(write_file(subkeep, "keep me", 7));
+    CHECK(!store_open(&s, foreign, err, sizeof(err)) && err[0]);
+    CHECK(exists(keep));
+
+    Store forged = {};
+    str_copy(forged.dir, sizeof(forged.dir), foreign);
+    CHECK(!store_clear(&forged, err, sizeof(err)) && err[0]);
+    CHECK(exists(keep) && exists(subkeep));
+
+    str_copy(forged.dir, sizeof(forged.dir), "C:\\");
+    CHECK(!store_clear(&forged, err, sizeof(err)) && err[0]);
+
+    // Valid open writes sentinel; stale non-64-hex file under m\ is not deleted by store_trim.
+    Store ok = {};
+    if (!open_temp(&ok, "sent")) return;
+    char sent[sb::PATH_CAP], foreign_m[sb::PATH_CAP];
+    store_path(&ok, sent, sizeof(sent), ".simpbuild-cache");
+    CHECK(exists(sent));
+    store_path(&ok, foreign_m, sizeof(foreign_m), "m\\ab\\not-a-manifest.txt");
+    CHECK(write_file(foreign_m, "x", 1));
+    u64 now_unix = (now_filetime() - FT_UNIX_EPOCH) / FT_PER_MS;
+    CHECK(file_set_mtime_ms(foreign_m, now_unix - 31ull * 86400 * 1000));
+    store_trim(&ok, 0);
+    CHECK(exists(foreign_m));
+
+    // Reparse-point safety: a junction in m\ or log\ must never be traversed or written into.
+    char victim[sb::PATH_CAP], precious[sb::PATH_CAP], mdir[sb::PATH_CAP], ldir[sb::PATH_CAP];
+    test_temp_path8("victim", victim, sizeof(victim));
+    snprintf(precious, sizeof(precious), "%s\\precious.txt", victim);
+    CHECK(write_file(precious, "precious", 8));
+    store_path(&ok, mdir, sizeof(mdir), "m");
+    store_path(&ok, ldir, sizeof(ldir), "log");
+    CHECK(file_delete(foreign_m));
+    wchar_t wm[WCAP], wl[WCAP];
+    CHECK(to_wide(mdir, wm) && to_wide(ldir, wl));
+    // Remove empty subdirs inside m\ so m\ itself can be replaced with a junction.
+    char mab[sb::PATH_CAP];
+    store_path(&ok, mab, sizeof(mab), "m\\ab");
+    wchar_t wmab[WCAP];
+    if (to_wide(mab, wmab)) RemoveDirectoryW(wmab);
+    if (RemoveDirectoryW(wm) && RemoveDirectoryW(wl)) {
+        char cmd[sb::PATH_CAP * 2];
+        RunResult r = {};
+        snprintf(cmd, sizeof(cmd), "cmd.exe /c mklink /J \"%s\" \"%s\"", mdir, victim);
+        bool j1 = run_capture(cmd, nullptr, &r, err, sizeof(err)) && r.exit_code == 0;
+        run_result_free(&r);
+        snprintf(cmd, sizeof(cmd), "cmd.exe /c mklink /J \"%s\" \"%s\"", ldir, victim);
+        bool j2 = run_capture(cmd, nullptr, &r, err, sizeof(err)) && r.exit_code == 0;
+        run_result_free(&r);
+        if (j1 && j2) {
+            Store reopen = {};
+            CHECK(!store_open(&reopen, ok.dir, err, sizeof(err)) && err[0]);
+            CHECK(!store_clear(&ok, err, sizeof(err)) && err[0]);
+            CHECK(exists(precious));
+            store_log(&ok, EV_HIT, 1, "should-not-write");
+            char v_log[sb::PATH_CAP];
+            snprintf(v_log, sizeof(v_log), "%s\\events.log", victim);
+            CHECK(!exists(v_log));
+        }
+        RemoveDirectoryW(wm);
+        RemoveDirectoryW(wl);
+    }
 }

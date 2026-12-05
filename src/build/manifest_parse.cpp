@@ -8,10 +8,7 @@
 
 namespace sb {
 
-const char* mf_strndup(Mf* m, const char* s, u32 n) {
-    char* p = arena_strdup(&m->arena, s, n);
-    return p ? p : "";
-}
+const char* mf_strndup(Mf* m, const char* s, u32 n) { return arena_strdup(&m->arena, s, n); }
 
 const char* mf_strdup(Mf* m, const char* s) { return mf_strndup(m, s, (u32)strlen(s)); }
 
@@ -109,8 +106,12 @@ static bool lex_line(Mf* m, u32 file, u32 lineno, const char* p, const char* end
                     break;
                 }
                 if (q == '"' && c == '\\' && p < end && (*p == '"' || *p == '\\')) c = *p++;
-                vec_push(&buf, c);
+                if (!vec_push(&buf, c)) {
+                    ok = fail_phys(m, file, lineno, "out of memory");
+                    break;
+                }
             }
+            if (!ok) break;
             if (!closed) {
                 ok = fail_phys(m, file, lineno, "unterminated quote");
                 break;
@@ -120,14 +121,22 @@ static bool lex_line(Mf* m, u32 file, u32 lineno, const char* p, const char* end
                 break;
             }
         } else {
-            while (p < end && !is_space(*p) && *p != '#') vec_push(&buf, *p++);
+            while (p < end && !is_space(*p) && *p != '#') {
+                if (!vec_push(&buf, *p++)) {
+                    ok = fail_phys(m, file, lineno, "out of memory");
+                    break;
+                }
+            }
+            if (!ok) break;
         }
         MTok* t = vec_push(&m->toks);
-        if (!t) {
+        const char* s = t ? mf_strndup(m, buf.data ? buf.data : "", buf.count) : nullptr;
+        if (!s) {
+            if (t) m->toks.count--;
             ok = fail_phys(m, file, lineno, "out of memory");
             break;
         }
-        t->s = mf_strndup(m, buf.data ? buf.data : "", buf.count);
+        t->s = s;
         t->quoted = quoted;
         (*count)++;
     }
@@ -151,7 +160,13 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
         const char* e = p;
         while (e < end && *e != '\n') e++;
         const char* next = e < end ? e + 1 : e;
-        if (e > p && e[-1] == '\r') e--;
+        if (e < end && e > p && e[-1] == '\r') e--;
+        for (const char* q = p; q < e; q++) {
+            const u8 c = (u8)*q;
+            if (c == '\r') return fail_phys(m, file, lineno, "bare carriage return in manifest");
+            if ((c < 0x20 && c != '\t') || c == 0x7F)
+                return fail_phys(m, file, lineno, "control character in manifest");
+        }
         u32 indent = 0;
         while (p + indent < e && is_space(p[indent])) indent++;
         const u32 first = m->toks.count;
@@ -161,6 +176,7 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
         if (!n) continue;       // blank / comment only
         if (indent == 0) {
             MLine* l = vec_push(&m->lines);
+            if (!l) return fail_phys(m, file, lineno, "out of memory");
             *l = {file, lineno, first, n, 0};
             cur = (i32)m->lines.count - 1;
             in_block = is_block_keyword(m->toks.data[first].s) && !m->toks.data[first].quoted;
@@ -171,6 +187,7 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
         if (in_block && (prop_indent == 0 || indent <= prop_indent)) {
             if (prop_indent == 0) prop_indent = indent;
             MLine* l = vec_push(&m->lines);
+            if (!l) return fail_phys(m, file, lineno, "out of memory");
             *l = {file, lineno, first, n, 1};
             cur = (i32)m->lines.count - 1;
             continue;
@@ -183,14 +200,19 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
 
 // ---- statements ----------------------------------------------------------------------------------------------------
 
-static bool valid_name(const char* s) {
-    if (!*s) return false;
-    for (; *s; s++) {
-        char c = *s;
+bool mf_valid_name(const char* s) {
+    if (!s || !*s) return false;
+    const u32 len = (u32)strlen(s);
+    if (s[0] == '.' || s[0] == '-' || s[0] == '@' || s[0] == '/') return false;
+    if (s[len - 1] == '.' || s[len - 1] == '-') return false;
+    for (u32 i = 0; i < len; i++) {
+        const char c = s[i];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
               c == '.' || c == '+'))
             return false;
+        if (c == '.' && i + 1 < len && s[i + 1] == '.') return false;
     }
+    if (path_is_reserved_name(s)) return false;
     return true;
 }
 
@@ -252,6 +274,15 @@ static bool parse_import(Mf* m, u32 li) {
         return mf_fail(m, li, "usage: import <file.sb> [base <dir>]");
     }
     const MFile* f = &m->files.data[l->file];
+    if (!v.data[0][0] || (v.count == 3 && !v.data[2][0])) {
+        vec_free(&v);
+        return mf_fail(m, li, "import: empty path");
+    }
+    if (path_is_network(v.data[0]) || path_is_device(v.data[0]) ||
+        (v.count == 3 && (path_is_network(v.data[2]) || path_is_device(v.data[2])))) {
+        vec_free(&v);
+        return mf_fail(m, li, "import: network or device paths are not allowed");
+    }
     char path[PATH_CAP], base[PATH_CAP];
     path_absolute(v.data[0], f->dir, path, sizeof(path));
     if (v.count == 3)
@@ -260,6 +291,8 @@ static bool parse_import(Mf* m, u32 li) {
         path_dir_of(base, sizeof(base), path);
     vec_free(&v);
     if (!path[0] || !base[0]) return mf_fail(m, li, "import: path too long");
+    if (path_is_network(path) || path_is_device(path) || path_is_network(base) || path_is_device(base))
+        return mf_fail(m, li, "import: network or device paths are not allowed");
     // Imported already (diamond): fine with the same base, an error with another one (names would clash).
     for (u32 i = 0; i < m->files.count; i++) {
         if (!str_ieq(m->files.data[i].path, path)) continue;
@@ -284,7 +317,7 @@ static i32 find_pkg(const Mf* m, const char* name) {
 // `require <name> <dir>`: the name (a literal) and the package's absolute dir (relative to the file's base dir).
 static bool require_args(Mf* m, u32 li, const char** name, char* dir) {
     const MLine* l = &m->lines.data[li];
-    if (l->ntok != 3 || m->toks.data[l->tok + 1].quoted || !valid_name(m->toks.data[l->tok + 1].s))
+    if (l->ntok != 3 || m->toks.data[l->tok + 1].quoted || !mf_valid_name(m->toks.data[l->tok + 1].s))
         return mf_fail(m, li, "usage: require <name> <dir>   (loads <dir>/<name>.sb)");
     *name = m->toks.data[l->tok + 1].s;
     Vec<const char*> v = {};
@@ -293,8 +326,17 @@ static bool require_args(Mf* m, u32 li, const char** name, char* dir) {
     m->in_import = false;
     if (ok && v.count != 1) ok = mf_fail(m, li, "require: one dir expected");
     if (ok) {
-        path_absolute(v.data[0], m->files.data[l->file].base, dir, PATH_CAP);
-        if (!dir[0]) ok = mf_fail(m, li, "require: path too long");
+        if (!v.data[0][0]) {
+            ok = mf_fail(m, li, "require: empty dir");
+        } else if (path_is_network(v.data[0]) || path_is_device(v.data[0])) {
+            ok = mf_fail(m, li, "require: network or device paths are not allowed");
+        } else {
+            path_absolute(v.data[0], m->files.data[l->file].base, dir, PATH_CAP);
+            if (!dir[0])
+                ok = mf_fail(m, li, "require: path too long");
+            else if (path_is_network(dir) || path_is_device(dir))
+                ok = mf_fail(m, li, "require: network or device paths are not allowed");
+        }
     }
     vec_free(&v);
     return ok;
@@ -317,11 +359,15 @@ static bool register_requires(Mf* m, u32 file, u32 from, u32 to) {
             continue;
         }
         char path[PATH_CAP];
-        if (snprintf(path, sizeof(path), "%s\\%s.sb", dir, name) >= (int)sizeof(path))
+        const u32 dlen = (u32)strlen(dir);
+        const char* sep = (dlen > 0 && is_sep(dir[dlen - 1])) ? "" : "\\";
+        if (snprintf(path, sizeof(path), "%s%s%s.sb", dir, sep, name) >= (int)sizeof(path))
             return mf_fail(m, li, "require: path too long");
-        Pkg* p = vec_push(&m->pkgs);
+        const char* ddup = mf_strdup(m, dir);
+        const char* pdup = mf_strdup(m, path);
+        Pkg* p = (ddup && pdup) ? vec_push(&m->pkgs) : nullptr;
         if (!p) return mf_fail(m, li, "out of memory");
-        *p = {name, mf_strdup(m, dir), mf_strdup(m, path), file, li, 0};
+        *p = {name, ddup, pdup, file, li, 0};
     }
     return true;
 }
@@ -378,6 +424,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
                 if (at >= l.tok + l.ntok) return mf_fail(m, li, "`public` without a property");
             }
             const char* pn = m->toks.data[at].s;
+            if (m->toks.data[at].quoted) return mf_fail(m, li, "unknown property '%s'", pn);
             i32 kind = -1;
             for (const PropName& p : PROPS)
                 if (!strcmp(p.name, pn)) kind = p.kind;
@@ -387,6 +434,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             if (pub && !prop_can_be_public((u8)kind)) return mf_fail(m, li, "'%s' can't be public", pn);
             if (blk->kind == TK_FLAGS) pub = 1;
             MProp* p = vec_push(&blk->props);
+            if (!p) return mf_fail(m, li, "out of memory");
             p->kind = (u8)kind;
             p->pub = pub;
             p->line = li;
@@ -394,6 +442,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             continue;
         }
         blk_idx = -1;
+        if (m->toks.data[l.tok].quoted) return mf_fail(m, li, "unknown statement '%s'", kw);
         const u32 nargs = l.ntok - 1;
         const MTok* a = &m->toks.data[l.tok + 1];
         if (!strcmp(kw, "project")) {
@@ -401,11 +450,12 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
         } else if (!strcmp(kw, "set") || !strcmp(kw, "default")) {
             if (nargs < 1) return mf_fail(m, li, "usage: %s <var> <value...>", kw);
             const char* name = a[0].s;
-            if (!valid_name(name) || strchr(name, ':'))
+            if (!mf_valid_name(name) || strchr(name, ':'))
                 return mf_fail(m, li, "bad variable name '%s'", name);
             if (!strcmp(name, "root") || !strcmp(name, "build") || !strcmp(name, "config") || !strcmp(name, "dir"))
                 return mf_fail(m, li, "$(%s) is built in", name);
             Var* v = vec_push(&m->vars);
+            if (!v) return mf_fail(m, li, "out of memory");
             *v = {name, li, l.tok + 2, nargs - 1, (u8)(kw[0] == 'd')};
         } else if (!strcmp(kw, "cstd") || !strcmp(kw, "cxxstd")) {
             const bool c = kw[1] == 's';
@@ -423,7 +473,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
         } else if (!strcmp(kw, "require")) {
             if (!parse_require(m, li)) return false;
         } else if (!strcmp(kw, "config")) {
-            if (nargs != 1 || !valid_name(a[0].s)) return mf_fail(m, li, "usage: config <name>");
+            if (nargs != 1 || !mf_valid_name(a[0].s)) return mf_fail(m, li, "usage: config <name>");
             i32 found = -1;
             for (u32 i = 0; i < m->configs.count; i++)
                 if (!strcmp(m->configs.data[i].name, a[0].s)) found = (i32)i;
@@ -450,8 +500,14 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             } else if (nargs != 1) {
                 return mf_fail(m, li, "usage: %s <name>", kw);
             }
-            if (!valid_name(a[0].s)) return mf_fail(m, li, "bad target name '%s'", a[0].s);
-            const i32 dup = mf_find_target(m, a[0].s);
+            if (!mf_valid_name(a[0].s)) return mf_fail(m, li, "bad target name '%s'", a[0].s);
+            i32 dup = -1;
+            for (u32 i = 0; i < m->targets.count; i++) {
+                if (str_ieq(m->targets.data[i].name, a[0].s)) {
+                    dup = (i32)i;
+                    break;
+                }
+            }
             if (dup >= 0) {
                 const MLine* d = &m->lines.data[m->targets.data[dup].decl];
                 return mf_fail(m, li, "target '%s' is already defined at %s:%u", a[0].s,
@@ -480,12 +536,20 @@ bool mf_parse_file(Mf* m, const char* path, const char* base, u32 from_line, u8 
         if (from_line != ~0u) return mf_fail(m, from_line, "can't read %s", path);
         return mf_fail_plain(m, "%s: can't read the manifest", path);
     }
-    MFile* f = vec_push(&m->files);
     char dir[PATH_CAP];
     path_dir_of(dir, sizeof(dir), path);
-    f->path = mf_strdup(m, path);
-    f->dir = mf_strdup(m, dir);
-    f->base = mf_strdup(m, base);
+    const char* pdup = mf_strdup(m, path);
+    const char* ddup = mf_strdup(m, dir);
+    const char* bdup = mf_strdup(m, base);
+    MFile* f = (pdup && ddup && bdup) ? vec_push(&m->files) : nullptr;
+    if (!f) {
+        vec_free(&text);
+        if (from_line != ~0u) return mf_fail(m, from_line, "out of memory");
+        return mf_fail_plain(m, "out of memory");
+    }
+    f->path = pdup;
+    f->dir = ddup;
+    f->base = bdup;
     f->pkg = pkg;
     const u32 file = m->files.count - 1;
     const u32 first = m->lines.count;

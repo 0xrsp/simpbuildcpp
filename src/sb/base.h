@@ -46,10 +46,16 @@ void path_normalize(char* p);
 // treats '/' and '\' as equal; an occurrence must not be followed by a path character other than a separator
 // (so root "K:\a" doesn't match inside "K:\ab"). Also matches the form with spaces escaped as "\ " (depfiles).
 // out is NUL-terminated (count excludes the NUL).
-void text_replace_path(Vec<char>* out, const char* text, u32 len, const char* from, const char* to);
-// Appends `s` (len bytes) to *out and keeps a NUL after the data (count excludes it).
-void vec_append(Vec<char>* out, const char* s, u32 len);
-void vec_append_str(Vec<char>* out, const char* s);
+bool text_replace_path(Vec<char>* out, const char* text, u32 len, const char* from, const char* to);
+// Appends `s` (len bytes) to *out and keeps a NUL after the data (count excludes it). False on overflow / OOM.
+bool vec_append(Vec<char>* out, const char* s, u32 len);
+bool vec_append_str(Vec<char>* out, const char* s);
+// Path & terminal safety helpers.
+bool path_is_device(const char* p);                 // \\.\, \\?\, \??\ (either slash)
+bool path_has_ctrl(const char* s);                  // any byte < 0x20 or 0x7F
+bool path_is_reserved_name(const char* name);       // CON, PRN, AUX, NUL, COM1..9, LPT1..9 (ignoring ext / trailing dots)
+bool path_has_reserved_component(const char* p);    // any path segment is a reserved Windows device name
+bool vec_append_sanitized(Vec<char>* out, const char* s, u32 len); // replaces control bytes (<0x20 except \n/\t, 0x7F) with '?'
 
 // ---- output --------------------------------------------------------------------------------------------------
 // Raw bytes to our stdout / stderr handle (no CRT translation). Ninja captures these.

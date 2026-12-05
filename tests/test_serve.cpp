@@ -61,21 +61,21 @@ TEST(test_serve_proto_roundtrip, "serve: record encode / decode") {
     const char* bad[] = {
         "",
         "rec",
-        "rec\t2\tK:\\w\tK:\\w\to.obj\t1\tcl\t0\t0",               // version
-        "rec\t1\trelative\tK:\\w\to.obj\t1\tcl\t0\t0",            // cwd not absolute
-        "rec\t1\tK:\\w\tx\to.obj\t1\tcl\t0\t0",                    // root not absolute
-        "rec\t1\tK:\\w\tK:\\w\t\t1\tcl\t0\t0",                     // no object
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t0\t0\t0",                    // no compiler
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t2\tcl\t0\t0",                // argc too large
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcl\t0\t1",                // depc too large
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcl\t0\t1\tdep",           // dep not absolute
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcl\t0\t0\textra",         // extra field
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tc%41l\t0\t0",             // unknown escape
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcl%2\t0\t0",              // short escape
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcl\t1\t=x\t0",            // env without a name
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t99999999999\tcl\t0\t0",      // huge count
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t-1\tcl\t0\t0",
-        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tc\rl\t0\t0",              // raw CR
+        "rec\t2\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t0",               // version
+        "rec\t1\trelative\tK:\\w\to.obj\t1\tclang-cl\t0\t0",            // cwd not absolute
+        "rec\t1\tK:\\w\tx\to.obj\t1\tclang-cl\t0\t0",                    // root not absolute
+        "rec\t1\tK:\\w\tK:\\w\t\t1\tclang-cl\t0\t0",                     // no object
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t0\t0\t0",                          // no compiler
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t2\tclang-cl\t0\t0",                // argc too large
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1",                // depc too large
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\tdep",           // dep not absolute
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t0\textra",         // extra field
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang%41cl\t0\t0",              // unknown escape
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl%2\t0\t0",              // short escape
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t1\t=x\t0",            // env without a name
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t99999999999\tclang-cl\t0\t0",      // huge count
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t-1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang\rcl\t0\t0",               // raw CR
         "status",
     };
     for (const char* b : bad) {
@@ -84,9 +84,108 @@ TEST(test_serve_proto_roundtrip, "serve: record encode / decode") {
         if (ok) sb::record_msg_free(&m);
     }
     // An embedded NUL.
-    const char nul[] = "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tc\0l\t0\t0";
+    const char nul[] = "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang\0cl\t0\t0";
     CHECK(!sb::serve_decode_record(nul, sizeof(nul) - 1, &m));
     vec_free(&line);
+}
+
+TEST(test_serve_proto_security, "serve: proto rejects UNC/device/root/ctrl paths, bad argv[0], unsafe env") {
+    // 1. UNC, device, bare drive root, and control-char paths rejected in cwd, root, obj, dep.
+    const char* bad_paths[] = {
+        // UNC / network paths
+        "rec\t1\t\\\\server\\share\\dir\tK:\\w\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\t//server/share/dir\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\t\\\\server\\share\\a.h",
+        // Device / NT namespace paths
+        "rec\t1\t\\\\.\\pipe\\foo\tK:\\w\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\t\\\\?\\C:\\w\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\t\\??\\C:\\w\\a.h",
+        // Bare drive roots (including forms that normalize to a drive root)
+        "rec\t1\tC:\\\tK:\\w\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tC:/\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tC:\\\\\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tC:\\.\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tC:\\a\\..\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\tC:\\",
+        // Control chars (ESC, BEL, DEL, escaped newline/tab/CR) in cwd, root, obj, dep
+        "rec\t1\tK:\\w\x1b[31m\tK:\\w\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w%0Aevil\to.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to%0A.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to\x1b[2J.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to\x7f.obj\t1\tclang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\tK:\\w\\a\x07.h",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tclang-cl\t0\t1\tK:\\w\\a%09.h",
+        // Non-compiler argv[0] and option injection
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcmd.exe\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tevil.bat\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tC:\\LLVM\\bin\\clang-cl\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tC:\\LLVM\\bin\\clang-cl.bat\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tC:\\LLVM\\bin\\clang-cl.cmd\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\t\\\\server\\share\\clang-cl.exe\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\t\\\\?\\C:\\LLVM\\clang-cl.exe\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\t--root=C:\\evil\t0\t0",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\t--prewarm\t0\t0",
+    };
+    sb::RecordMsg m;
+    for (const char* b : bad_paths) {
+        bool ok = sb::serve_decode_record(b, (u32)strlen(b), &m);
+        CHECKF(!ok, "should have rejected: %s", b);
+        if (ok) sb::record_msg_free(&m);
+    }
+
+    // 2. serve_compiler_ok directly.
+    CHECK(sb::serve_compiler_ok("clang-cl"));
+    CHECK(sb::serve_compiler_ok("clang-cl.exe"));
+    CHECK(sb::serve_compiler_ok("CLANG-CL.EXE"));
+    CHECK(sb::serve_compiler_ok("C:\\Program Files\\LLVM\\bin\\clang-cl.exe"));
+    CHECK(sb::serve_compiler_ok("C:/LLVM/bin/clang-cl.exe"));
+    CHECK(!sb::serve_compiler_ok(""));
+    CHECK(!sb::serve_compiler_ok("cmd.exe"));
+    CHECK(!sb::serve_compiler_ok("evil.bat"));
+    CHECK(!sb::serve_compiler_ok("cl.exe"));
+    CHECK(!sb::serve_compiler_ok("C:\\LLVM\\bin\\clang-cl"));
+    CHECK(!sb::serve_compiler_ok("C:\\LLVM\\bin\\clang-cl.bat"));
+    CHECK(!sb::serve_compiler_ok("C:\\LLVM\\bin\\clang-cl.cmd"));
+    CHECK(!sb::serve_compiler_ok("\\\\server\\share\\clang-cl.exe"));
+    CHECK(!sb::serve_compiler_ok("\\\\?\\C:\\LLVM\\clang-cl.exe"));
+    CHECK(!sb::serve_compiler_ok("clang-cl\x1b"));
+    CHECK(!sb::serve_compiler_ok("--root=C:\\evil"));
+    CHECK(!sb::serve_compiler_ok("clang-cl.exe "));
+
+    // 3. CL, _CL_, CCC_OVERRIDE_OPTIONS must not be in SERVE_ENV.
+    for (u32 i = 0; i < sb::SERVE_ENV_COUNT; i++) {
+        CHECKF(_stricmp(sb::SERVE_ENV[i], "CL") != 0, "CL still in SERVE_ENV");
+        CHECKF(_stricmp(sb::SERVE_ENV[i], "_CL_") != 0, "_CL_ still in SERVE_ENV");
+        CHECKF(_stricmp(sb::SERVE_ENV[i], "CCC_OVERRIDE_OPTIONS") != 0, "CCC_OVERRIDE_OPTIONS still in SERVE_ENV");
+    }
+
+    // 4. PATH sanitization strips empty, relative, UNC, device, and control-char entries.
+    Vec<char> pclean = {};
+    const char* raw_path =
+        "C:\\LLVM\\bin;.;..\\evil;rel\\dir;\\rooted;C:rel;\\\\server\\share;\\\\.\\pipe\\x;"
+        "\\\\?\\C:\\dev;\\??\\C:\\nt;\"C:\\Program Files\\LLVM\\bin\";;C:\\bad\x1b\\dir;C:\\ok";
+    CHECK(sb::serve_sanitize_path_env(raw_path, &pclean));
+    CHECKF(pclean.data && strcmp(pclean.data, "C:\\LLVM\\bin;C:\\Program Files\\LLVM\\bin;C:\\ok") == 0,
+           "sanitized PATH: '%s'", pclean.data ? pclean.data : "(null)");
+    vec_free(&pclean);
+
+    // 5. Control char sanitization replaces ESC/BEL/CR/DEL while preserving newline/tab.
+    Vec<char> san = {};
+    const char dirty[] = "ok\tline\n\x1b[31mred\x07\r\x7f";
+    CHECK(sb::vec_append_sanitized(&san, dirty, (u32)strlen(dirty)));
+    CHECKF(san.data && strcmp(san.data, "ok\tline\n?[31mred???") == 0, "sanitized: '%s'",
+           san.data ? san.data : "(null)");
+    vec_free(&san);
+
+    // 6. Pipe and mutex names are deterministic and non-empty.
+    char p1[256], p2[256];
+    sb::serve_pipe_name("C:\\cache\\dir", p1, sizeof(p1));
+    sb::serve_pipe_name("c:/cache/dir\\", p2, sizeof(p2));
+    CHECK(p1[0] && strcmp(p1, p2) == 0);
+    wchar_t m1[128], m2[128];
+    sb::serve_mutex_name("C:\\cache\\dir", m1, ARRAY_COUNT(m1));
+    sb::serve_mutex_name("c:/cache/dir\\", m2, ARRAY_COUNT(m2));
+    CHECK(m1[0] && wcscmp(m1, m2) == 0);
 }
 
 TEST(test_serve_record_no_daemon, "serve: serve_record without a daemon is cheap and silent") {
@@ -464,23 +563,6 @@ TEST(test_serve_e2e_prewarm, "serve e2e: record, header edit prewarmed, next bui
     daemon_end(&c, &d);
 }
 
-// Suspends / resumes every thread of a process (the daemon: so its watch buffer overflows).
-void process_suspend(u32 pid, bool suspend) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te = {};
-    te.dwSize = sizeof(te);
-    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID != pid) continue;
-        HANDLE t = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (!t) continue;
-        if (suspend) SuspendThread(t);
-        else ResumeThread(t);
-        CloseHandle(t);
-    }
-    CloseHandle(snap);
-}
-
 TEST(test_serve_e2e_overflow, "serve e2e: a watch buffer overflow prewarms the root's records") {
     Ctx c;
     CHECK(ctx_init(&c, "serve-overflow"));
@@ -489,16 +571,15 @@ TEST(test_serve_e2e_overflow, "serve e2e: a watch buffer overflow prewarms the r
     Compile k;
     compile_init(&k, wt);
     Daemon d;
-    if (!daemon_start(&c, &d, "SIMPBUILD_SERVE_WATCH_BUF=1024")) return;
+    // 64-byte watch buffer: a single change notification with a long relative path (>26 UTF-16 chars) overflows it
+    // deterministically without needing SuspendThread (which HARDEN_THREAD_DACL blocks).
+    if (!daemon_start(&c, &d, "SIMPBUILD_SERVE_WATCH_BUF=64")) return;
     if (run_ok(&c, &k) && wait_status(&c, "watched roots    1 of 1", 5000)) {
-        // Many changes while the daemon can't read them: the 1 KB buffer overflows.
-        process_suspend(d.p.pid, true);
         char p[BUF];
-        for (u32 i = 0; i < 300; i++) {
+        for (u32 i = 0; i < 8; i++) {
             snprintf(p, BUF, "%s\\src\\flood\\a_file_with_a_long_name_to_fill_the_buffer_%u.h", wt, i);
             put(p, "x\n", false);
         }
-        process_suspend(d.p.pid, false);
         wait_status(&c, ", overflows ", 5000);
         // Its record is prewarmed: nothing changed for it, so the prewarm finds the key cached and stores nothing.
         wait_status(&c, "done 1, failed 0, running 0", 15000);
@@ -675,6 +756,138 @@ TEST(test_serve_e2e_detach, "serve e2e: --detach starts one daemon, a second --d
     CHECK(sb::serve_stop(c.cache));
     CHECK(!status_text(&c, &t1));
     vec_free(&t1);
+}
+
+TEST(test_serve_e2e_security, "serve e2e: fast dep dedup, forward-slash deps, -- delimiter, sanitized status") {
+    Ctx c;
+    CHECK(ctx_init(&c, "serve-sec"));
+    char wt[BUF];
+    if (!make_tree(&c, "wt1", wt)) return;
+    Compile k;
+    compile_init(&k, wt);
+
+    // 1. Verify `--` ends simpbuild cc options (rejects argv[0] `--root=` injection).
+    {
+        char root_opt[BUF + 16];
+        snprintf(root_opt, sizeof(root_opt), "--root=%s", wt);
+        const char* p_args[20];
+        u32 pn = 0;
+        p_args[pn++] = "cc";
+        p_args[pn++] = "--prewarm";
+        p_args[pn++] = root_opt;
+        p_args[pn++] = "--";
+        for (u32 i = 1; i < k.n; i++) p_args[pn++] = k.args[i];
+        ProcResult r;
+        if (sb_run(&c, k.cwd, p_args, pn, &r)) {
+            CHECKF(r.exit_code == 0, "cc --prewarm -- failed: exit %u: %s", r.exit_code,
+                   r.out.data ? r.out.data : "");
+            proc_result_free(&r);
+        }
+        CHECK(count_events(c.cache, "prewarm") == 1);
+
+        // After `--`, `--root=C:\evil` is treated as the compiler name (fails to launch, exit 1), NOT consumed as an
+        // option (which would exit 2 with usage).
+        const char* inj_args[] = {"cc", "--", "--root=C:\\evil"};
+        if (sb_run(&c, k.cwd, inj_args, ARRAY_COUNT(inj_args), &r)) {
+            CHECKF(r.exit_code == 1 && (!r.out.data || !strstr(r.out.data, "usage:")),
+                   "option injection after --: exit %u, out: %s", r.exit_code, r.out.data ? r.out.data : "");
+            proc_result_free(&r);
+        }
+    }
+
+    // 2. Daemon: send record with 12,000 forward-slash deps (6,000 distinct + 6,000 dupes of h.h).
+    Daemon d;
+    if (!daemon_start(&c, &d)) return;
+    char pipe[256];
+    sb::serve_pipe_name(c.cache, pipe, sizeof(pipe));
+
+    char wt_fwd[BUF];
+    str_copy(wt_fwd, sizeof(wt_fwd), wt);
+    for (char* p = wt_fwd; *p; p++)
+        if (*p == '\\') *p = '/';
+
+    constexpr u32 N_DISTINCT = 6000;
+    constexpr u32 N_DUPES = 6000;
+    constexpr u32 N_DEPS = 1 + N_DUPES + N_DISTINCT;
+    Vec<char> dep_buf = {};
+    Vec<u32> dep_off = {};
+    auto add_dep = [&](const char* s) {
+        vec_push(&dep_off, dep_buf.count);
+        sb::vec_append_str(&dep_buf, s);
+        sb::vec_append(&dep_buf, "", 1);
+    };
+    char tmp[BUF];
+    snprintf(tmp, sizeof(tmp), "%s/src/a.cpp", wt_fwd);
+    add_dep(tmp);
+    snprintf(tmp, sizeof(tmp), "%s/src/inc/h.h", wt_fwd);
+    for (u32 i = 0; i < N_DUPES; i++) add_dep(tmp);
+    for (u32 i = 0; i < N_DISTINCT; i++) {
+        snprintf(tmp, sizeof(tmp), "%s/src/d%u.h", wt_fwd, i);
+        add_dep(tmp);
+    }
+    Vec<const char*> deps = {};
+    for (u32 i = 0; i < dep_off.count; i++) vec_push(&deps, (const char*)(dep_buf.data + dep_off.data[i]));
+
+    sb::CompileRecord rec = {};
+    rec.cwd = k.cwd;
+    rec.root = wt_fwd;
+    rec.obj = "obj\\a.cpp.obj";
+    rec.argc = (int)(k.n - 1);
+    rec.argv = k.args + 1;
+    rec.dep_count = deps.count;
+    rec.deps = deps.data;
+    Vec<char> line = {};
+    sb::serve_encode_record(&line, &rec, 0, nullptr);
+    CHECK(deps.count == N_DEPS && line.count > 0 && line.count <= sb::SERVE_MAX_LINE);
+
+    u64 t0 = sb::now_ms();
+    CHECK(send_raw(pipe, line.data, line.count, true));
+    u64 dt = sb::now_ms() - t0;
+    if (g_verbose) printf("    index_record %u deps (6000 distinct + 6000 dupes): %llu ms\n", N_DEPS,
+                          (unsigned long long)dt);
+    CHECKF(dt < 5000, "index_record took too long (%llu ms)", (unsigned long long)dt);
+    vec_free(&line);
+    vec_free(&deps);
+    vec_free(&dep_off);
+    vec_free(&dep_buf);
+
+    wait_status(&c, "records          1 ", 5000);
+    wait_status(&c, "watched roots    1 of 1", 5000);
+
+    // 3. Edit h.h: forward-slash dep must match ReadDirectoryChangesW backslash event and trigger a prewarm.
+    u32 before = count_events(c.cache, "prewarm");
+    char hp[BUF];
+    snprintf(hp, sizeof(hp), "%s\\src\\inc\\h.h", wt);
+    CHECK(put(hp, "#define H_VALUE 99\n", false));
+    bool prewarmed = false;
+    for (u32 i = 0; i < 600 && !prewarmed; i++) {
+        prewarmed = count_events(c.cache, "prewarm") > before;
+        if (!prewarmed) Sleep(50);
+    }
+    CHECKF(prewarmed, "forward-slash dep edit did not trigger prewarm");
+
+    // 4. Malicious records (non-compiler argv[0], UNC, device, drive root, ESC control chars) are rejected.
+    const char* attacks[] = {
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tcmd.exe\t0\t0\n",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\tevil.bat\t0\t0\n",
+        "rec\t1\tK:\\w\tK:\\w\to.obj\t1\t--root=C:\\evil\t0\t0\n",
+        "rec\t1\t\\\\evil\\share\\d\tK:\\w\to.obj\t1\tclang-cl\t0\t0\n",
+        "rec\t1\tK:\\w\tC:\\\to.obj\t1\tclang-cl\t0\t0\n",
+        "rec\t1\tK:\\w\tK:\\w\to\x1b[31m.obj\t1\tclang-cl\t0\t0\n",
+    };
+    for (const char* a : attacks) CHECK(send_raw(pipe, a, (u32)strlen(a), false));
+
+    Vec<char> text = {};
+    CHECK(status_text(&c, &text));
+    CHECKF(text.data && strstr(text.data, "records          1 ") && strstr(text.data, "bad messages"),
+           "unexpected status after attacks:\n%s", text.data ? text.data : "");
+    // Verify status output contains no terminal control characters.
+    for (u32 i = 0; i < text.count; i++) {
+        u8 ch = (u8)text.data[i];
+        CHECKF(ch == '\n' || ch == '\t' || (ch >= 0x20 && ch != 0x7f), "control byte 0x%02x in status output", ch);
+    }
+    vec_free(&text);
+    daemon_end(&c, &d);
 }
 
 }   // namespace

@@ -12,16 +12,42 @@ namespace sb {
 
 u32 g_tc_runs;      // number of "-###" runs in this process (tests check the cache with it)
 
+static bool has_runnable_ext(const char* p) {
+    const char* base = p;
+    for (const char* q = p; *q; q++)
+        if (is_sep(*q)) base = q + 1;
+    size_t n = strlen(base);
+    while (n > 0 && (base[n - 1] == '.' || base[n - 1] == ' ')) n--;
+    if (n < 5) return false;
+    return _strnicmp(base + n - 4, ".exe", 4) == 0 || _strnicmp(base + n - 4, ".com", 4) == 0;
+}
+
 bool find_program(const char* name, char* out, u32 cap) {
     if (cap) out[0] = 0;
     if (!name || !name[0]) return false;
     if (strpbrk(name, "\\/:")) {
+        if (path_is_network(name) || path_is_device(name)) return false;
+        const char* after_drive = (name[0] && name[1] == ':' && is_sep(name[2])) ? name + 2 : name;
+        if (strchr(after_drive, ':')) return false;
+        if (!has_runnable_ext(name)) return false;
         bool dir = false;
-        return path_long(name, out, cap) && os_stat(out, nullptr, nullptr, &dir) && !dir;
+        if (!path_long(name, out, cap) || path_is_network(out) || path_is_device(out) || !has_runnable_ext(out) ||
+            !os_stat(out, nullptr, nullptr, &dir) || dir) {
+            if (cap) out[0] = 0;
+            return false;
+        }
+        return true;
     }
+    if (strchr(name, '.') && !has_runnable_ext(name)) return false;
     // Absolute PATH entries only (never the current directory), ".exe" / ".com" added when there is no extension.
     char found[PATH_CAP];
-    return proc_find_exe_ex(name, PROC_SEARCH_SAFE, nullptr, found, sizeof(found)) && path_long(found, out, cap);
+    if (!proc_find_exe_ex(name, PROC_SEARCH_SAFE, nullptr, found, sizeof(found)) || path_is_network(found) ||
+        path_is_device(found) || !has_runnable_ext(found) || !path_long(found, out, cap) || path_is_network(out) ||
+        path_is_device(out) || !has_runnable_ext(out)) {
+        if (cap) out[0] = 0;
+        return false;
+    }
+    return true;
 }
 
 // Environment that changes what the compiler does without showing on the command line.
@@ -69,17 +95,17 @@ static bool parse_u64(const char* s, const char* end, u64* v) {
 // The cached fingerprint, when the file is well-formed and every listed directory still has its recorded mtime.
 static bool tc_load(const char* file, Digest* out) {
     Vec<char> t = {};
-    bool ok = file_read(file, &t) && t.count < 256 * 1024;
+    bool ok = file_read_capped(file, 256 * 1024, &t) && t.count > 65 && !memchr(t.data, 0, t.count);
     const char* p = t.data;
     const char* end = p + t.count;
-    if (ok) ok = t.count > 65 && digest_parse(p, out) && p[64] == '\n';
+    if (ok) ok = digest_parse(p, out) && !digest_is_zero(*out) && p[64] == '\n';
     u32 lines = 0;
     if (ok) p += 65;
     while (ok && p < end) {
         const char* nl = (const char*)memchr(p, '\n', (size_t)(end - p));
         const char* sp = nl ? (const char*)memchr(p, ' ', (size_t)(nl - p)) : nullptr;
-        u64 m;
-        if (!nl || !sp || nl - sp - 1 <= 0 || nl - sp - 1 >= (ptrdiff_t)PATH_CAP || !parse_u64(p, sp, &m) ||
+        u64 m = 0;
+        if (!nl || !sp || nl - sp - 1 <= 0 || nl - sp - 1 >= (ptrdiff_t)PATH_CAP || !parse_u64(p, sp, &m) || m == 0 ||
             ++lines > 1024) {
             ok = false;
             break;
@@ -87,11 +113,18 @@ static bool tc_load(const char* file, Digest* out) {
         char dir[PATH_CAP];
         memcpy(dir, sp + 1, (size_t)(nl - sp - 1));
         dir[nl - sp - 1] = 0;
-        if (dir_mtime(dir) != m) ok = false;
+        if (path_is_network(dir) || path_is_device(dir) || dir_mtime(dir) != m) {
+            ok = false;
+            break;
+        }
         p = nl + 1;
     }
     vec_free(&t);
-    return ok && lines > 0;
+    if (!ok || lines == 0) {
+        *out = {};
+        return false;
+    }
+    return true;
 }
 
 // Next quoted token of clang's "-###" output ("..." with \\ and \" escapes). False at the end.
@@ -114,17 +147,25 @@ static bool next_token(const char** pp, const char* end, char* tok, u32 cap, boo
 }
 
 // Adds dir to the '\n'-separated list unless it's there already (case-insensitive) or a drive root.
-static void add_watch_dir(Vec<char>* list, const char* dir) {
+static bool add_watch_dir(Vec<char>* list, const char* dir) {
     const u32 n = (u32)strlen(dir);
-    if (n <= 3) return;
+    if (n <= 3) return true;
     for (const char* p = list->data; p && *p;) {
         const char* nl = strchr(p, '\n');
+        if (!nl) return false;
         const u32 len = (u32)(nl - p);
-        if (len == n && _strnicmp(p, dir, n) == 0) return;
+        if (len == n && _strnicmp(p, dir, n) == 0) return true;
         p = nl + 1;
     }
-    vec_append(list, dir, n);
-    vec_append(list, "\n", 1);
+    const u32 mark = list->count;
+    if (!vec_append(list, dir, n) || !vec_append(list, "\n", 1)) {
+        if (list->data) {
+            list->count = mark;
+            list->data[mark] = 0;
+        }
+        return false;
+    }
+    return true;
 }
 
 namespace {
@@ -177,7 +218,11 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     if (have_file) {
         wchar_t name[64];
         swprintf(name, ARRAY_COUNT(name), L"Local\\simpbuild-tc-%.16hs", hex);
-        lock.h = CreateMutexW(nullptr, FALSE, name);
+        void* sd = nullptr;
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
+        if (os_owner_sd(&sd)) sa.lpSecurityDescriptor = sd;
+        lock.h = CreateMutexW(sd ? &sa : nullptr, FALSE, name);
+        os_free_sd(sd);
         if (lock.h) {
             const DWORD w = WaitForSingleObject(lock.h, 30000);
             if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
@@ -191,9 +236,14 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     // Ask the driver which system include dirs it uses (NUL: an input that exists, -### doesn't read it).
     Vec<char> cmd = {};
     cmdline_arg(&cmd, compiler);
-    vec_append_str(&cmd, " -### /c /TP NUL");
+    const bool cmd_ok = cmd.count > 0 && vec_append_str(&cmd, " -### /c /TP NUL");
+    if (!cmd_ok) {
+        vec_free(&cmd);
+        snprintf(err, cap, "out of memory");
+        return false;
+    }
     RunResult r = {};
-    const bool ran = cmd.data && run_capture(cmd.data, nullptr, &r, err, cap);
+    const bool ran = run_capture(cmd.data, nullptr, &r, err, cap);
     vec_free(&cmd);
     if (!ran) return false;
     g_tc_runs++;
@@ -208,9 +258,8 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     hasher_str(&fh, "simpbuild-tc");
     hasher_digest(&fh, key);
     Vec<char> watch = {};
-    vec_append(&watch, "", 0);
+    bool bad = !vec_append(&watch, "", 0);
     u32 ndirs = 0;
-    bool bad = false;
     char prev[64] = "", tok[PATH_CAP];
     const char* p = r.output.data;
     const char* end = p + r.output.count;
@@ -231,8 +280,8 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
             path_normalize(tok);
             path_dir_of(d1, sizeof(d1), tok);
             path_dir_of(d2, sizeof(d2), d1);
-            if (d1[0]) add_watch_dir(&watch, d1);
-            if (d2[0]) add_watch_dir(&watch, d2);
+            if (d1[0] && !add_watch_dir(&watch, d1)) bad = true;
+            if (d2[0] && !add_watch_dir(&watch, d2)) bad = true;
         }
         str_copy(prev, sizeof(prev), fits ? tok : "");
     }
@@ -249,20 +298,36 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
         Vec<char> text = {};
         char line[PATH_CAP + 32];
         digest_hex(*out, hex);
-        vec_append(&text, hex, 64);
-        vec_append(&text, "\n", 1);
-        for (const char* d = watch.data; *d;) {
+        bool text_ok = vec_append(&text, hex, 64) && vec_append(&text, "\n", 1);
+        u32 written_dirs = 0;
+        for (const char* d = watch.data; text_ok && d && *d;) {
             const char* nl = strchr(d, '\n');
-            const int len = (int)(nl - d);
+            if (!nl) {
+                text_ok = false;
+                break;
+            }
+            const size_t len = (size_t)(nl - d);
+            if (len == 0 || len >= PATH_CAP) {
+                text_ok = false;
+                break;
+            }
             char dir[PATH_CAP];
-            memcpy(dir, d, (size_t)len);
+            memcpy(dir, d, len);
             dir[len] = 0;
-            const int ln = snprintf(line, sizeof(line), "%llu %s\n", (unsigned long long)dir_mtime(dir), dir);
-            if (ln > 0 && (u32)ln < sizeof(line)) vec_append(&text, line, (u32)ln);
+            const u64 dm = dir_mtime(dir);
+            if (dm != 0 && !path_is_network(dir) && !path_is_device(dir)) {
+                const int ln = snprintf(line, sizeof(line), "%llu %s\n", (unsigned long long)dm, dir);
+                if (ln <= 0 || (u32)ln >= sizeof(line) || !vec_append(&text, line, (u32)ln)) {
+                    text_ok = false;
+                    break;
+                }
+                written_dirs++;
+            }
             d = nl + 1;
         }
         // Not being able to cache it isn't an error: the next call runs -### again.
-        if (text.data) file_write_atomic_ex(file, text.data, text.count, ATOMIC_CREATE_DIRS, nullptr, 0);
+        if (text_ok && written_dirs > 0 && text.data)
+            file_write_atomic_ex(file, text.data, text.count, ATOMIC_CREATE_DIRS, nullptr, 0);
         vec_free(&text);
     }
     vec_free(&watch);

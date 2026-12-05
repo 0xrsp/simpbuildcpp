@@ -3,11 +3,18 @@
 #include "zc/fileio.h"
 #include "zc/rand.h"
 #include "zc/str.h"
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
 
 namespace sb {
+
+namespace {
+constexpr char CACHE_SENTINEL_NAME[] = ".simpbuild-cache";
+constexpr char CACHE_SENTINEL_MAGIC[] = "simpbuild-cache 1\n";
+constexpr u32 DELETE_MAX_DEPTH = 16;
+}   // namespace
 
 // ---- helpers -------------------------------------------------------------------------------------------------
 
@@ -97,18 +104,25 @@ bool move_replace(const wchar_t* from, const wchar_t* to, u32* code) {
 }
 
 HANDLE create_temp(const char* target8, wchar_t* wtmp, u32* code) {
+    static std::atomic<u32> counter;
     char tmp8[PATH_CAP];
     bool made_dir = false;
     for (u32 attempt = 0; attempt < 6; attempt++) {
         char hex[17];
-        if (!rand_hex(hex, sizeof(hex), 8))
-            snprintf(hex, sizeof(hex), "%08lx%08lx", GetCurrentProcessId(), (unsigned long)(GetTickCount() + attempt));
+        if (!rand_hex(hex, sizeof(hex), 8)) {
+            LARGE_INTEGER qpc = {};
+            QueryPerformanceCounter(&qpc);
+            u64 mix = GetTickCount64() ^ (u64)qpc.QuadPart ^ ((u64)GetCurrentProcessId() << 16) ^
+                      ((u64)(++counter) << 32) ^ attempt;
+            snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)mix);
+        }
         int n = snprintf(tmp8, sizeof(tmp8), "%s.%s.tmp", target8, hex);
         if (n < 0 || n >= (int)sizeof(tmp8) || !to_wide(tmp8, wtmp)) {
             *code = ERROR_FILENAME_EXCED_RANGE;
             return INVALID_HANDLE_VALUE;
         }
-        HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         DWORD e = GetLastError();
         if (e == ERROR_PATH_NOT_FOUND && !made_dir) {
@@ -167,9 +181,19 @@ bool write_file_atomic(const char* target8, const void* data, u32 len, char* err
 
 HANDLE open_shared(const wchar_t* w, DWORD access, u32* code) {
     for (u32 i = 0;; i++) {
-        HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h != INVALID_HANDLE_VALUE) return h;
+        HANDLE h = CreateFileW(w, access | FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            FILE_ATTRIBUTE_TAG_INFO info = {};
+            if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) ||
+                (info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+                CloseHandle(h);
+                if (code) *code = ERROR_ACCESS_DENIED;
+                return INVALID_HANDLE_VALUE;
+            }
+            return h;
+        }
         DWORD e = GetLastError();
         // ERROR_ACCESS_DENIED is also a real permission problem: only a few quick retries.
         if (!transient(e) || i >= 8) {
@@ -218,6 +242,67 @@ bool name_ends_with(const wchar_t* name, const wchar_t* suffix) {
 
 static bool is_dots(const wchar_t* n) { return n[0] == L'.' && (n[1] == 0 || (n[1] == L'.' && n[2] == 0)); }
 
+static bool dir_has_cache_sentinel(const char* dir8) {
+    if (!dir8 || !dir8[0]) return false;
+    u32 dl = (u32)strlen(dir8);
+    bool sep = dl && is_sep(dir8[dl - 1]);
+    char p[PATH_CAP];
+    int n = snprintf(p, sizeof(p), "%s%s%s", dir8, sep ? "" : "\\", CACHE_SENTINEL_NAME);
+    if (n <= 0 || n >= (int)sizeof(p)) return false;
+    u32 len = 0;
+    char* data = read_file_shared(p, 64, &len);
+    const u32 want = (u32)(sizeof(CACHE_SENTINEL_MAGIC) - 1);
+    bool ok = data && len == want && memcmp(data, CACHE_SENTINEL_MAGIC, want) == 0;
+    free(data);
+    return ok;
+}
+
+static bool dir_is_empty_or_cache_only(const char* dir8) {
+    wchar_t buf[WCAP];
+    if (!to_wide(dir8, buf)) return false;
+    DWORD a = GetFileAttributesW(buf);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    u32 len = (u32)wcslen(buf);
+    if (len + 3 >= WCAP) return false;
+    wcscpy_s(buf + len, WCAP - len, L"\\*");
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileExW(buf, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND;
+    }
+    bool ok = true;
+    do {
+        if (is_dots(fd.cFileName)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            ok = false;
+            break;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (_wcsicmp(fd.cFileName, L"m") != 0 && _wcsicmp(fd.cFileName, L"r") != 0 &&
+                _wcsicmp(fd.cFileName, L"tc") != 0 && _wcsicmp(fd.cFileName, L"log") != 0) {
+                ok = false;
+                break;
+            }
+        } else {
+            // Allow a valid sentinel written concurrently or its in-flight atomic temp file.
+            bool is_sentinel = _wcsicmp(fd.cFileName, L".simpbuild-cache") == 0 && dir_has_cache_sentinel(dir8);
+            bool is_sentinel_tmp = _wcsnicmp(fd.cFileName, L".simpbuild-cache.", 17) == 0 &&
+                                   name_ends_with(fd.cFileName, L".tmp");
+            if (!is_sentinel && !is_sentinel_tmp) {
+                ok = false;
+                break;
+            }
+        }
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return ok;
+}
+
 // Lists `dir` (len chars in buf) calling fn for files; recurses one level when `sub` is null.
 static void walk_dir(wchar_t* buf, u32 len, const wchar_t* sub, WalkFn fn, void* user) {
     if (len + 3 >= WCAP) return;
@@ -238,7 +323,7 @@ static void walk_dir(wchar_t* buf, u32 len, const wchar_t* sub, WalkFn fn, void*
                 wcscpy_s(name, fd.cFileName);
                 walk_dir(buf, len + 1 + n, name, fn, user);
             }
-        } else {
+        } else if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
             fn(user, sub ? sub : L"", buf, &fd);
         }
         buf[len] = 0;
@@ -247,8 +332,18 @@ static void walk_dir(wchar_t* buf, u32 len, const wchar_t* sub, WalkFn fn, void*
 }
 
 void walk_two_levels(const char* base8, WalkFn fn, void* user) {
-    wchar_t buf[WCAP];
-    if (!to_wide(base8, buf)) return;
+    char parent[PATH_CAP];
+    path_dir_of(parent, sizeof(parent), base8);
+    if (!parent[0]) return;
+    wchar_t wp[WCAP], buf[WCAP];
+    if (!to_wide(parent, wp) || !to_wide(base8, buf)) return;
+    DWORD pa = GetFileAttributesW(wp);
+    if (pa == INVALID_FILE_ATTRIBUTES || !(pa & FILE_ATTRIBUTE_DIRECTORY) || (pa & FILE_ATTRIBUTE_REPARSE_POINT))
+        return;
+    if (!dir_has_cache_sentinel(parent)) return;
+    DWORD a = GetFileAttributesW(buf);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT))
+        return;
     walk_dir(buf, (u32)wcslen(buf), nullptr, fn, user);
 }
 
@@ -274,12 +369,21 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
         char base[PATH_CAP];
         bool have = env8(L"LOCALAPPDATA", base, sizeof(base));
         if (!have) {
-            have = env8(L"USERPROFILE", base, sizeof(base)) && str_append(base, sizeof(base), "\\AppData\\Local") > 0;
+            char home[PATH_CAP];
+            if (env8(L"USERPROFILE", home, sizeof(home))) {
+                int k = snprintf(base, sizeof(base), "%s\\AppData\\Local", home);
+                have = k > 0 && k < (int)sizeof(base);
+            }
         }
-        if (!have || snprintf(raw, sizeof(raw), "%s\\simpbuild", base) >= (int)sizeof(raw)) {
+        int rk = have ? snprintf(raw, sizeof(raw), "%s\\simpbuild", base) : -1;
+        if (!have || rk <= 0 || rk >= (int)sizeof(raw)) {
             snprintf(err, cap, "no cache dir: set SIMPBUILD_DIR");
             return false;
         }
+    }
+    if (path_is_network(raw) || path_is_device(raw)) {
+        snprintf(err, cap, "cache dir must be a local path");
+        return false;
     }
     // Absolute (GetFullPathNameW does string work only), then normalized.
     wchar_t w[WCAP], full[WCAP];
@@ -295,16 +399,72 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
     path_normalize(s->dir);
     u32 len = (u32)strlen(s->dir);
     while (len > 3 && is_sep(s->dir[len - 1])) s->dir[--len] = 0;
+    if (len <= 3) {
+        snprintf(err, cap, "cache dir cannot be a drive root");
+        s->dir[0] = 0;
+        return false;
+    }
+    if (path_is_network(s->dir) || path_is_device(s->dir)) {
+        snprintf(err, cap, "cache dir must be a local path");
+        s->dir[0] = 0;
+        return false;
+    }
     if (len > STORE_DIR_MAX) {
         snprintf(err, cap, "cache dir path too long");
+        s->dir[0] = 0;
+        return false;
+    }
+    wchar_t wroot[WCAP];
+    if (!to_wide(s->dir, wroot)) {
+        snprintf(err, cap, "invalid cache dir path");
+        s->dir[0] = 0;
+        return false;
+    }
+    DWORD ra = GetFileAttributesW(wroot);
+    if (ra != INVALID_FILE_ATTRIBUTES && (!(ra & FILE_ATTRIBUTE_DIRECTORY) || (ra & FILE_ATTRIBUTE_REPARSE_POINT))) {
+        snprintf(err, cap, "%s: invalid cache directory", s->dir);
+        s->dir[0] = 0;
+        return false;
+    }
+    bool has_sentinel = (ra != INVALID_FILE_ATTRIBUTES) && dir_has_cache_sentinel(s->dir);
+    if (!has_sentinel && !dir_is_empty_or_cache_only(s->dir)) {
+        snprintf(err, cap, "%s: not a simpbuild cache directory", s->dir);
+        s->dir[0] = 0;
         return false;
     }
     static const char* subs[] = { "", "m", "r", "tc", "log" };
     for (const char* sub : subs) {
         char p[PATH_CAP];
+        wchar_t wp[WCAP];
         store_path(s, p, sizeof(p), sub);
+        if (!p[0] || !to_wide(p, wp)) {
+            snprintf(err, cap, "cache dir path too long");
+            s->dir[0] = 0;
+            return false;
+        }
+        DWORD a = GetFileAttributesW(wp);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            snprintf(err, cap, "%s: reparse point refused", p);
+            s->dir[0] = 0;
+            return false;
+        }
         if (!dir_create_all(p)) {
             snprintf(err, cap, "%s: can't create the folder", p);
+            s->dir[0] = 0;
+            return false;
+        }
+        a = GetFileAttributesW(wp);
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            snprintf(err, cap, "%s: invalid cache folder", p);
+            s->dir[0] = 0;
+            return false;
+        }
+    }
+    if (!has_sentinel) {
+        char sp[PATH_CAP];
+        store_path(s, sp, sizeof(sp), CACHE_SENTINEL_NAME);
+        if (!sp[0] || !write_file_atomic(sp, CACHE_SENTINEL_MAGIC, (u32)(sizeof(CACHE_SENTINEL_MAGIC) - 1), err, cap)) {
+            s->dir[0] = 0;
             return false;
         }
     }
@@ -317,14 +477,23 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
 
 void store_path(const Store* s, char* out, u32 cap, const char* sub) {
     if (!cap) return;
-    int n = (sub && *sub) ? snprintf(out, cap, "%s\\%s", s->dir, sub) : snprintf(out, cap, "%s", s->dir);
+    u32 dl = (u32)strlen(s->dir);
+    bool sep = dl && is_sep(s->dir[dl - 1]);
+    int n = (sub && *sub) ? snprintf(out, cap, "%s%s%s", s->dir, sep ? "" : "\\", sub) : snprintf(out, cap, "%s", s->dir);
     if (n < 0 || n >= (int)cap) out[0] = 0;
 }
 
 // ---- clear -----------------------------------------------------------------------------------------------------
 
 // Deletes everything inside buf (a folder path of len chars); removes the folder itself when remove_self.
-static bool delete_tree(wchar_t* buf, u32 len, bool remove_self) {
+static bool delete_tree(wchar_t* buf, u32 len, bool remove_self, u32 depth) {
+    if (depth > DELETE_MAX_DEPTH) return false;
+    DWORD a = GetFileAttributesW(buf);
+    if (a == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    }
+    if ((a & FILE_ATTRIBUTE_REPARSE_POINT) || !(a & FILE_ATTRIBUTE_DIRECTORY)) return false;
     bool ok = true;
     if (len + 3 >= WCAP) return false;
     wcscpy_s(buf + len, WCAP - len, L"\\*");
@@ -344,7 +513,7 @@ static bool delete_tree(wchar_t* buf, u32 len, bool remove_self) {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                     if (!RemoveDirectoryW(buf)) ok = false;     // the link only, never its target
-                } else if (!delete_tree(buf, len + 1 + n, true)) {
+                } else if (!delete_tree(buf, len + 1 + n, true, depth + 1)) {
                     ok = false;
                 }
             } else if (!delete_file_w(buf)) {
@@ -363,6 +532,21 @@ static bool delete_tree(wchar_t* buf, u32 len, bool remove_self) {
 
 bool store_clear(Store* s, char* err, u32 cap) {
     if (err && cap) err[0] = 0;
+    if (!s || strlen(s->dir) <= 3 || path_is_network(s->dir) || path_is_device(s->dir)) {
+        snprintf(err, cap, "invalid cache directory");
+        return false;
+    }
+    wchar_t wroot[WCAP];
+    if (!to_wide(s->dir, wroot)) {
+        snprintf(err, cap, "invalid cache directory");
+        return false;
+    }
+    DWORD ra = GetFileAttributesW(wroot);
+    if (ra == INVALID_FILE_ATTRIBUTES || !(ra & FILE_ATTRIBUTE_DIRECTORY) || (ra & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !dir_has_cache_sentinel(s->dir)) {
+        snprintf(err, cap, "%s: not a simpbuild cache directory", s->dir);
+        return false;
+    }
     bool ok = true;
     static const char* subs[] = { "m", "r", "tc" };
     for (const char* sub : subs) {
@@ -373,7 +557,13 @@ bool store_clear(Store* s, char* err, u32 cap) {
             ok = false;
             continue;
         }
-        if (!delete_tree(w, (u32)wcslen(w), false)) {
+        DWORD a = GetFileAttributesW(w);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            ok = false;
+            if (err && cap && !err[0]) snprintf(err, cap, "%s: reparse point refused", p);
+            continue;
+        }
+        if (!delete_tree(w, (u32)wcslen(w), false, 0)) {
             ok = false;
             if (err && cap && !err[0]) snprintf(err, cap, "%s: some files couldn't be deleted (in use?)", p);
         }

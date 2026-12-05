@@ -66,4 +66,73 @@ TEST(test_text_replace_path, "base: text_replace_path") {
     CHECK(replaced("x: C:\\Program\\ Files\\a.h \\\n", "C:\\Program Files", "<root>", "x: <root>\\a.h \\\n"));
     CHECK(replaced("<root>\\a.h <root>", "<root>", "K:\\w", "K:\\w\\a.h K:\\w"));
     CHECK(replaced("", "K:\\w", "<root>", ""));
+    // Drive root "K:\" must keep its trailing separator so it never matches words like "check:".
+    CHECK(replaced("check: ok", "K:\\", "<root>", "check: ok"));
+    CHECK(replaced("check: K:\\ ok", "K:\\", "<root>", "check: <root> ok"));
+}
+
+TEST(test_path_normalize_security, "base: path_normalize UNC escape and deep paths") {
+    // UNC: ".." must never escape \\server\share.
+    CHECKF(strcmp(norm("\\\\srv\\share\\a\\..\\..\\..\\x"), "\\\\srv\\share\\x") == 0, "%s",
+           norm("\\\\srv\\share\\a\\..\\..\\..\\x"));
+    CHECKF(strcmp(norm("\\\\srv\\share\\..\\.."), "\\\\srv\\share\\") == 0, "%s", norm("\\\\srv\\share\\..\\.."));
+    CHECKF(strcmp(norm("//srv/share/../../secret"), "\\\\srv\\share\\secret") == 0, "%s",
+           norm("//srv/share/../../secret"));
+
+    // Deep >512-segment path: resolves all segments without truncation or overflow.
+    char deep[4096];
+    strcpy_s(deep, "C:\\");
+    for (u32 i = 0; i < 600; i++) strcat_s(deep, "a\\");
+    for (u32 i = 0; i < 599; i++) strcat_s(deep, "..\\");
+    strcat_s(deep, "end");
+    path_normalize(deep);
+    CHECKF(strcmp(deep, "C:\\a\\end") == 0, "%s", deep);
+
+    strcpy_s(deep, "C:\\");
+    for (u32 i = 0; i < 600; i++) strcat_s(deep, "a\\");
+    path_normalize(deep);
+    CHECKF(strlen(deep) == 3 + 600 * 2 - 1, "len=%zu", strlen(deep));
+}
+
+TEST(test_path_safety_helpers, "base: path_is_device, path_is_reserved_name, path_has_ctrl") {
+    CHECK(path_is_device("\\\\.\\PhysicalDrive0"));
+    CHECK(path_is_device("\\\\?\\C:\\a"));
+    CHECK(path_is_device("\\??\\C:\\a"));
+    CHECK(path_is_device("//./NUL"));
+    CHECK(path_is_device("//?/C:/a"));
+    CHECK(!path_is_device("C:\\a"));
+    CHECK(!path_is_device("\\\\srv\\share\\a"));
+    CHECK(!path_is_device(""));
+    CHECK(!path_is_device(nullptr));
+
+    CHECK(path_is_reserved_name("CON"));
+    CHECK(path_is_reserved_name("con"));
+    CHECK(path_is_reserved_name("NUL"));
+    CHECK(path_is_reserved_name("nul.obj"));
+    CHECK(path_is_reserved_name("PRN.txt"));
+    CHECK(path_is_reserved_name("AUX .h"));
+    CHECK(path_is_reserved_name("COM1"));
+    CHECK(path_is_reserved_name("com9.cpp"));
+    CHECK(path_is_reserved_name("LPT1"));
+    CHECK(path_is_reserved_name("lpt9.exe"));
+    CHECK(!path_is_reserved_name("COM0"));
+    CHECK(!path_is_reserved_name("LPT0"));
+    CHECK(!path_is_reserved_name("CONSOLE"));
+    CHECK(!path_is_reserved_name("null.obj"));
+    CHECK(!path_is_reserved_name(""));
+    CHECK(!path_is_reserved_name(nullptr));
+
+    CHECK(path_has_reserved_component("C:\\dir\\NUL.obj"));
+    CHECK(path_has_reserved_component("src/con/a.cpp"));
+    CHECK(path_has_reserved_component("K:\\a\\COM3 .txt\\b"));
+    CHECK(!path_has_reserved_component("C:\\dir\\null.obj"));
+    CHECK(!path_has_reserved_component("K:\\src\\a.cpp"));
+
+    CHECK(path_has_ctrl("a\nb"));
+    CHECK(path_has_ctrl("a\rb"));
+    CHECK(path_has_ctrl("a\x01" "b"));
+    CHECK(path_has_ctrl("a\x7f" "b"));
+    CHECK(!path_has_ctrl("C:\\dir\\a b.cpp"));
+    CHECK(!path_has_ctrl(""));
+    CHECK(!path_has_ctrl(nullptr));
 }

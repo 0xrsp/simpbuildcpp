@@ -39,6 +39,9 @@ const char* const SPLIT_CASES[] = {
     "x \"\"\"a\"\"\" b",
     "x a\"\"\"\"b c",
     "x \"a\\\"b\" \"c\\\\\" d",
+    "x \"a\\\\\"\"b\" c",
+    "x \"\"\"\" c",
+    "x \"a\"\"\"\"b\" c",
     "x -clang:-MFobj\\a.d \"-IC:\\Program Files\\x\" -- \"K:\\my src\\a.cpp\"",
 };
 
@@ -567,6 +570,51 @@ TEST(test_cc_e2e_passthrough_nostore_disable, "cc e2e: /E passthrough, __DATE__ 
     }
 }
 
+TEST(test_cc_e2e_security_regressions, "cc e2e: SIMPBUILD_REMAP=0 __DATE__, CL/_CL_/CCC_OVERRIDE_OPTIONS, --") {
+    Ctx c;
+    CHECK(ctx_init(&c, "cc-sec"));
+    char wt[BUF];
+    if (!make_tree(&c, "wt1", false, "#define H_VALUE 1\n", wt)) return;
+    ProcResult r;
+
+    // 1. SIMPBUILD_REMAP=0 still catches __DATE__ in the primary source (never cached!).
+    Compile kd;
+    compile_init(&kd, wt, "date.cpp");
+    for (int round = 0; round < 2; round++) {
+        if (!run_ok(&c, &kd, &r, "SIMPBUILD_REMAP=0")) return;
+        proc_result_free(&r);
+        CHECK(event_is(&c, "nostore"));
+    }
+
+    // 2. CL, _CL_, and CCC_OVERRIDE_OPTIONS non-empty force passthrough (never cached!).
+    // Omit `--` before k.src so clang-cl parses `_CL_=/nologo` (appended after argv) as an option, not a filename.
+    Compile k;
+    compile_init(&k, wt, "a.cpp");
+    const char* env_args[] = {"cc", "clang-cl", "/nologo", "-TP", k.inc, "/Z7", "-clang:-MD", k.mt, k.mf, k.fo,
+                              "-c", k.src};
+    const char* const env_cases[] = {"CL=/nologo", "_CL_=/nologo", "CCC_OVERRIDE_OPTIONS=+-w"};
+    for (const char* ev : env_cases) {
+        if (!sb_run(&c, k.cwd, env_args, ARRAY_COUNT(env_args), &r, ev)) return;
+        CHECKF(r.exit_code == 0, "env %s exit %u: %s", ev, r.exit_code, r.out.data ? r.out.data : "");
+        proc_result_free(&r);
+        CHECK(event_is(&c, "passthrough"));
+    }
+
+    // 3. "--" end-of-options separator works in simpbuild cc.
+    const char* dd_args[] = {"cc", "--", "clang-cl", "/nologo", "-TP", k.inc, "/Z7", "-clang:-MD", k.mt, k.mf, k.fo,
+                             "-c", "--", k.src};
+    if (sb_run(&c, k.cwd, dd_args, ARRAY_COUNT(dd_args), &r)) {
+        CHECKF(r.exit_code == 0, "exit %u: %s", r.exit_code, r.out.data ? r.out.data : "");
+        proc_result_free(&r);
+        CHECK(event_is(&c, "miss"));
+    }
+    if (sb_run(&c, k.cwd, dd_args, ARRAY_COUNT(dd_args), &r)) {
+        CHECKF(r.exit_code == 0, "exit %u: %s", r.exit_code, r.out.data ? r.out.data : "");
+        proc_result_free(&r);
+        CHECK(event_is(&c, "hit"));
+    }
+}
+
 TEST(test_run_raw_tail, "run e2e: the command runs verbatim under a slot") {
     Ctx c;
     CHECK(ctx_init(&c, "run"));
@@ -582,7 +630,7 @@ TEST(test_run_raw_tail, "run e2e: the command runs verbatim under a slot") {
 
     const char* version[] = {"version"};
     if (sb_run(&c, c.base, version, 1, &r)) {
-        CHECKF(r.exit_code == 0 && r.out.data && strstr(r.out.data, "simpbuild 0.1.0"), "%s", r.out.data);
+        CHECKF(r.exit_code == 0 && r.out.data && strstr(r.out.data, "simpbuild 0.2.0"), "%s", r.out.data);
         proc_result_free(&r);
     }
 }

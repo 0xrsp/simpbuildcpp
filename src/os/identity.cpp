@@ -88,7 +88,7 @@ static bool identify_stat(const char* path, const char* lower_path, Digest* out,
 
 static u64 next_probe(u64 h) { return hash64(&h, sizeof(h)); }
 
-bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
+static bool file_identity_impl(IdCtx* c, const char* path, bool force_content, Digest* out, u32* flags) {
     *out = {};
     if (flags) *flags = 0;
     const u32 n = path ? (u32)strlen(path) : 0;
@@ -96,14 +96,27 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
     char norm[PATH_CAP], key[PATH_CAP];
     memcpy(norm, path, n + 1);
     path_normalize(norm);
-    for (u32 i = 0;; i++) {
-        char ch = norm[i];
-        key[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    u32 klen = 0;
+    for (;; klen++) {
+        char ch = norm[klen];
+        key[klen] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
         if (!ch) break;
     }
 
-    // Memo: hash64(key) -> entry; on a collision with another path, probe the next derived key.
-    u64 h = hash64_str(key);
+    const bool under_root = c->root && path_under(norm, c->root, nullptr);
+    const bool use_content = force_content || under_root;
+    // Memo key: lower-cased path, prefixed with '\x01' when content-hashing a path outside root
+    // so it never collides with a stat-only entry for the same path.
+    char mkey[PATH_CAP + 2];
+    if (use_content && !under_root) {
+        mkey[0] = '\x01';
+        memcpy(mkey + 1, key, klen + 1);
+    } else {
+        memcpy(mkey, key, klen + 1);
+    }
+
+    // Memo: hash64(mkey) -> entry; on a collision with another path, probe the next derived key.
+    u64 h = hash64_str(mkey);
     bool memo_ok = false;
     for (u32 probe = 0; probe < 16; probe++) {
         u32 idx;
@@ -111,7 +124,7 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
             memo_ok = true;
             break;
         }
-        if (idx < c->path_off.count && strcmp(strpool_get(&c->paths, c->path_off.data[idx]), key) == 0) {
+        if (idx < c->path_off.count && strcmp(strpool_get(&c->paths, c->path_off.data[idx]), mkey) == 0) {
             *out = c->ids.data[idx];
             if (flags) *flags = c->flags.data[idx];
             return c->ok.data[idx] != 0;
@@ -121,8 +134,7 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
 
     u32 fl = 0;
     u64 mtime = 0;
-    bool ok = c->root && path_under(norm, c->root, nullptr) ? identify_content(norm, out, &fl, &mtime)
-                                                             : identify_stat(norm, key, out, &mtime);
+    bool ok = use_content ? identify_content(norm, out, &fl, &mtime) : identify_stat(norm, key, out, &mtime);
     if (ok && c->not_after && mtime >= c->not_after) fl |= ID_TOO_NEW;
     if (!ok) {
         *out = {};
@@ -135,7 +147,7 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
         const u32 need = idx + 1;
         if (vec_reserve(&c->ids, need) && vec_reserve(&c->flags, need) && vec_reserve(&c->ok, need) &&
             vec_reserve(&c->path_off, need)) {
-            const u32 off = strpool_add(&c->paths, key);
+            const u32 off = strpool_add(&c->paths, mkey);
             if (off && hm_put(&c->memo, h, idx)) {
                 vec_push(&c->ids, *out);
                 vec_push(&c->flags, fl);
@@ -145,6 +157,14 @@ bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
         }
     }
     return ok;
+}
+
+bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags) {
+    return file_identity_impl(c, path, false, out, flags);
+}
+
+bool file_identity_content(IdCtx* c, const char* path, Digest* out, u32* flags) {
+    return file_identity_impl(c, path, true, out, flags);
 }
 
 }   // namespace sb

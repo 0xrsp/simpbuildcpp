@@ -127,12 +127,15 @@ struct Mf {
     Vec<Pkg> pkgs;
     u32 cstd, cxxstd;
     u32 import_depth;
+    u32 expand_tokens;          // cumulative variable expansion budget (tokens)
+    u32 expand_bytes;           // cumulative variable expansion budget (bytes)
     bool in_import;             // expanding an import line: $(out:...) not allowed
     char* err;
     u32 cap;
 };
 
 // ---- helpers (manifest_parse.cpp) --------------------------------------------------------------------------------
+bool mf_valid_name(const char* s);
 const char* mf_strdup(Mf* m, const char* s);
 const char* mf_strndup(Mf* m, const char* s, u32 n);
 // "<file>:<line>: <message>" into m->err; returns false.
@@ -168,7 +171,7 @@ bool mf_resolve(Mf* m);
 struct CompileReqs {
     Vec<const char*> defines, include, sysinclude, cflags;
 };
-void mf_compile_reqs(Mf* m, u32 t, CompileReqs* r);
+bool mf_compile_reqs(Mf* m, u32 t, CompileReqs* r);
 void compile_reqs_free(CompileReqs* r);
 // Link closure of an exe / dll: the libraries to link (static libs + import libs of dlls, users before their
 // dependencies), the public ldflags and syslibs of everything in the closure (the target's own first).
@@ -176,10 +179,10 @@ struct LinkReqs {
     Vec<u32> libs;              // target indices
     Vec<const char*> ldflags, syslibs;
 };
-void mf_link_reqs(Mf* m, u32 t, LinkReqs* r);
+bool mf_link_reqs(Mf* m, u32 t, LinkReqs* r);
 void link_reqs_free(LinkReqs* r);
-// Appends `s` to *v unless an equal string is already there.
-void push_unique(Vec<const char*>* v, const char* s);
+// Appends `s` to *v unless an equal string is already there. False on OOM.
+bool push_unique(Vec<const char*>* v, const char* s);
 
 // ---- lowering (manifest_lower.cpp) -------------------------------------------------------------------------------
 bool mf_lower(Mf* m, Graph* g);

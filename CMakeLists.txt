@@ -15,7 +15,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 
 add_library(sb_flags INTERFACE)
-target_compile_options(sb_flags INTERFACE /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus)
+target_compile_options(sb_flags INTERFACE /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus
+    /guard:cf /Brepro)
 target_compile_definitions(sb_flags INTERFACE
     _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_include_directories(sb_flags INTERFACE ${CMAKE_SOURCE_DIR}/src)
@@ -60,11 +61,14 @@ target_link_libraries(sb_core PUBLIC sb_flags zc_core zc_text zc_fs zc_os zc_net
 file(GLOB SB_CMD_SRC CONFIGURE_DEPENDS src/cmd/*.cpp)
 add_executable(simpbuild ${SB_CMD_SRC})
 target_link_libraries(simpbuild PRIVATE sb_core sb_flags sb_warnings)
-target_link_options(simpbuild PRIVATE /MANIFEST:NO)
+target_link_options(simpbuild PRIVATE /MANIFEST:NO /GUARD:CF /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT
+    /DEPENDENTLOADFLAG:0x800 /Brepro)
 
 file(GLOB SB_TEST_SRC CONFIGURE_DEPENDS tests/*.cpp)
 add_executable(simpbuild-tests ${SB_TEST_SRC} ${SB_ZCOMMS_DIR}/src/test/test_main.cpp)
 target_include_directories(simpbuild-tests PRIVATE tests)
 target_link_libraries(simpbuild-tests PRIVATE sb_core zc_test sb_flags sb_warnings)
+target_link_options(simpbuild-tests PRIVATE /GUARD:CF /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT
+    /DEPENDENTLOADFLAG:0x800 /Brepro)
 add_dependencies(simpbuild-tests simpbuild)
 target_compile_definitions(simpbuild-tests PRIVATE SB_EXE="$<TARGET_FILE:simpbuild>")

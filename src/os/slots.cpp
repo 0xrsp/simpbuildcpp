@@ -19,21 +19,39 @@ u32 slots_count() {
     return n > MAXIMUM_WAIT_OBJECTS ? (u32)MAXIMUM_WAIT_OBJECTS : (u32)n;
 }
 
+static bool valid_slot_name(const char* s) {
+    if (!s || !s[0]) return false;
+    u32 n = 0;
+    for (; s[n]; n++) {
+        if (n >= 64) return false;
+        const char c = s[n];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return n >= 1 && n <= 64;
+}
+
 bool slot_acquire(Slot* s, u32 timeout_ms) {
     s->h = nullptr;
     const u32 n = slots_count();
     char prefix[128];
-    if (!env_get("SIMPBUILD_SLOT_NAME", prefix, sizeof(prefix)) || !prefix[0]) strcpy(prefix, "simpbuild-slot");
+    if (!env_get("SIMPBUILD_SLOT_NAME", prefix, sizeof(prefix)) || !valid_slot_name(prefix))
+        strcpy(prefix, "simpbuild-slot");
     wchar_t wp[128];
     if (!wide_from_utf8(wp, 128, prefix)) return false;
+    void* sd = nullptr;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
+    if (os_owner_sd(&sd)) sa.lpSecurityDescriptor = sd;
     HANDLE hs[MAXIMUM_WAIT_OBJECTS];
     u32 made = 0;
     for (; made < n; made++) {
         wchar_t name[200];
         swprintf(name, 200, L"Local\\%s-%u", wp, made);
-        hs[made] = CreateMutexW(nullptr, FALSE, name);
+        hs[made] = CreateMutexW(sd ? &sa : nullptr, FALSE, name);
         if (!hs[made]) break;
     }
+    os_free_sd(sd);
     i32 got = -1;
     if (made == n) {
         const DWORD w = WaitForMultipleObjects(n, hs, FALSE, timeout_ms);

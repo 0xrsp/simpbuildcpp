@@ -99,22 +99,28 @@ void path_normalize(char* p) {
     if (!len) return;
     for (u32 i = 0; i < len; i++)
         if (p[i] == '/') p[i] = '\\';
-    // Prefix that is never touched by segment processing: "C:\", "\\" (UNC) or "\".
+    // Prefix that is never touched by segment processing: "C:\", "\\server\share\" (UNC) or "\".
     u32 pre = 0;
     if (len >= 2 && p[1] == ':') {
         if (p[0] >= 'a' && p[0] <= 'z') p[0] = (char)(p[0] - 32);
         pre = (len >= 3 && p[2] == '\\') ? 3 : 2;
     } else if (len >= 2 && p[0] == '\\' && p[1] == '\\') {
-        pre = 2;
+        // UNC: preserve "\\server\share" (and following '\' if present) so ".." can never escape the share.
+        u32 q = 2;
+        while (q < len && p[q] != '\\') q++;       // server
+        if (q < len && p[q] == '\\') {
+            q++;
+            while (q < len && p[q] != '\\') q++;   // share
+            if (q < len && p[q] == '\\') q++;
+        }
+        pre = q;
     } else if (p[0] == '\\') {
         pre = 1;
     }
     bool absolute = pre > 0 && (pre != 2 || p[1] != ':');
-    // Split the rest into segments and rebuild.
+    // Split the rest into segments and rebuild (backward scan for ".." handles any depth without a fixed array).
     char* out = p + pre;
     u32 w = 0;                        // write offset in out
-    u32 seg_starts[512];
-    u32 nseg = 0;
     u32 r = pre;
     while (r < len) {
         while (r < len && p[r] == '\\') r++;
@@ -124,17 +130,18 @@ void path_normalize(char* p) {
         u32 sl = r - s;
         if (sl == 1 && p[s] == '.') continue;
         if (sl == 2 && p[s] == '.' && p[s + 1] == '.') {
-            bool prev_is_dotdot = nseg > 0 && w - seg_starts[nseg - 1] == 2 && out[seg_starts[nseg - 1]] == '.' &&
-                                  out[seg_starts[nseg - 1] + 1] == '.';
-            if (nseg > 0 && !prev_is_dotdot) {
-                w = seg_starts[--nseg];
-                if (w > 0) w--;       // drop the separator before it
-                continue;
+            if (w > 0) {
+                u32 last = w;
+                while (last > 0 && out[last - 1] != '\\') last--;
+                bool prev_is_dotdot = (w - last == 2 && out[last] == '.' && out[last + 1] == '.');
+                if (!prev_is_dotdot) {
+                    w = last > 0 ? last - 1 : 0;   // drop the separator before it
+                    continue;
+                }
             }
             if (absolute) continue;   // "C:\.." == "C:\"
         }
         if (w > 0) out[w++] = '\\';
-        if (nseg < 512) seg_starts[nseg++] = w;
         memmove(out + w, p + s, sl);
         w += sl;
     }
@@ -145,14 +152,81 @@ void path_normalize(char* p) {
     }
 }
 
-void vec_append(Vec<char>* out, const char* s, u32 len) {
-    if (!vec_reserve(out, out->count + len + 1)) return;
-    memcpy(out->data + out->count, s, len);
+bool vec_append(Vec<char>* out, const char* s, u32 len) {
+    if (len >= 0xFFFFFFFFu - out->count) return false;
+    if (!vec_reserve(out, out->count + len + 1)) return false;
+    if (len) memcpy(out->data + out->count, s, len);
     out->count += len;
     out->data[out->count] = 0;
+    return true;
 }
 
-void vec_append_str(Vec<char>* out, const char* s) { vec_append(out, s, (u32)strlen(s)); }
+bool vec_append_str(Vec<char>* out, const char* s) { return vec_append(out, s, (u32)strlen(s)); }
+
+bool path_is_device(const char* p) {
+    if (!p) return false;
+    if (is_sep(p[0]) && is_sep(p[1]) && (p[2] == '.' || p[2] == '?') && is_sep(p[3])) return true;
+    if (is_sep(p[0]) && p[1] == '?' && p[2] == '?' && is_sep(p[3])) return true;
+    return false;
+}
+
+bool path_has_ctrl(const char* s) {
+    if (!s) return false;
+    for (const u8* p = (const u8*)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return true;
+    return false;
+}
+
+bool path_is_reserved_name(const char* name) {
+    if (!name || !name[0]) return false;
+    // Base name before the first '.' (Windows treats "NUL.obj", "CON.txt", "NUL .txt" as device names).
+    u32 n = 0;
+    while (name[n] && name[n] != '.') n++;
+    while (n > 0 && name[n - 1] == ' ') n--;
+    if (n == 3) {
+        char a = lower(name[0]), b = lower(name[1]), c = lower(name[2]);
+        if ((a == 'c' && b == 'o' && c == 'n') || (a == 'p' && b == 'r' && c == 'n') ||
+            (a == 'a' && b == 'u' && c == 'x') || (a == 'n' && b == 'u' && c == 'l'))
+            return true;
+    } else if (n == 4) {
+        char a = lower(name[0]), b = lower(name[1]), c = lower(name[2]), d = name[3];
+        if (((a == 'c' && b == 'o' && c == 'm') || (a == 'l' && b == 'p' && c == 't')) && d >= '1' && d <= '9')
+            return true;
+    }
+    return false;
+}
+
+bool path_has_reserved_component(const char* p) {
+    if (!p) return false;
+    const char* s = p;
+    if (s[0] && s[1] == ':') s += 2;
+    while (*s) {
+        while (is_sep(*s)) s++;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && !is_sep(*e)) e++;
+        char seg[64];
+        u32 n = (u32)(e - s);
+        if (n < sizeof(seg)) {
+            memcpy(seg, s, n);
+            seg[n] = 0;
+            if (path_is_reserved_name(seg)) return true;
+        }
+        s = e;
+    }
+    return false;
+}
+
+bool vec_append_sanitized(Vec<char>* out, const char* s, u32 len) {
+    if (len >= 0xFFFFFFFFu - out->count) return false;
+    if (!vec_reserve(out, out->count + len + 1)) return false;
+    for (u32 i = 0; i < len; i++) {
+        u8 c = (u8)s[i];
+        out->data[out->count++] = (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f ? '?' : (char)c;
+    }
+    out->data[out->count] = 0;
+    return true;
+}
 
 static bool is_path_char(char c) {
     return c && !is_sep(c) && c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '"' && c != '\'' &&
@@ -175,12 +249,13 @@ static u32 match_path_at(const char* text, u32 len, u32 i, const char* from, u32
     return t - i;
 }
 
-void text_replace_path(Vec<char>* out, const char* text, u32 len, const char* from, const char* to) {
+bool text_replace_path(Vec<char>* out, const char* text, u32 len, const char* from, const char* to) {
     u32 flen = (u32)strlen(from);
-    while (flen > 0 && is_sep(from[flen - 1])) flen--;
+    // Keep the trailing separator on a bare drive root ("K:\") so it never matches words like "check:".
+    while (flen > 0 && is_sep(from[flen - 1]) && !(flen == 3 && from[1] == ':')) flen--;
     bool has_space = memchr(from, ' ', flen) != nullptr;
     u32 tlen = (u32)strlen(to);
-    vec_reserve(out, out->count + len + 1);
+    if (len < 0xFFFFFFFFu - out->count) (void)vec_reserve(out, out->count + len + 1);
     u32 start = 0;
     for (u32 i = 0; i < len;) {
         u32 m = 0;
@@ -189,15 +264,14 @@ void text_replace_path(Vec<char>* out, const char* text, u32 len, const char* fr
             if (!m && has_space) m = match_path_at(text, len, i, from, flen, true);
         }
         if (m) {
-            vec_append(out, text + start, i - start);
-            vec_append(out, to, tlen);
+            if (!vec_append(out, text + start, i - start) || !vec_append(out, to, tlen)) return false;
             i += m;
             start = i;
         } else {
             i++;
         }
     }
-    vec_append(out, text + start, len - start);
+    return vec_append(out, text + start, len - start);
 }
 
 // ---- output ------------------------------------------------------------------------------------------------------

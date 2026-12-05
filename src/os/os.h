@@ -39,6 +39,8 @@ void id_free(IdCtx* c);
 // elsewhere SHA-256 of "s" + lower-cased path + size + last-write time. Memoized per process (the same path is asked
 // for many times per compile). False when the file doesn't exist / can't be read.
 bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags);
+// Always uses content hashing + time-macro scanning (used for the primary source file even when SIMPBUILD_REMAP=0).
+bool file_identity_content(IdCtx* c, const char* path, Digest* out, u32* flags);
 
 // ---- toolchain -----------------------------------------------------------------------------------------------
 // A bare name ("clang-cl") is searched on PATH (".exe" added when there is no extension); a path is made absolute
@@ -87,11 +89,17 @@ void run_spawned_close(Spawned* s);     // closes both handles (safe on a zeroed
 // Windows-quoted command line from an argv (round-trips through CommandLineToArgvW).
 void cmdline_from_argv(Vec<char>* out, int argc, const char* const* argv);
 
-// A path for a temp file in dir: dir\<prefix>.<pid>.<tick>.<counter>.tmp (not created).
+// A path for a temp file in dir: dir\<prefix>.<pid>.<rand16>.tmp (not created).
 void temp_path(char* out, u32 cap, const char* dir, const char* prefix);
-// Reads a whole file (NUL-terminated, count excludes it). False when missing / unreadable.
+// Reads a whole file (NUL-terminated, count excludes it). False when missing / unreadable / > max_bytes.
 bool file_read(const char* path, Vec<char>* out);
+bool file_read_capped(const char* path, u32 max_bytes, Vec<char>* out);
 // Last-write time (FILETIME) and size. False when missing.
 bool file_stat(const char* path, u64* mtime, u64* size);
+// Owner-only SECURITY_DESCRIPTOR (D:P(A;;GA;;;<user SID>)) for named kernel objects (mutexes). Free with os_free_sd.
+bool os_owner_sd(void** out_sd);
+void os_free_sd(void* sd);
+// Current user's SID string (e.g. "S-1-5-21-..."), UTF-8. False on failure.
+bool os_user_sid(char* out, u32 cap);
 
 }   // namespace sb

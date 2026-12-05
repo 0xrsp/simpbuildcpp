@@ -33,7 +33,10 @@ int dep_cmp(const void* x, const void* y) {
 bool append_unique(Vec<char*>* found, Vec<char*>* deps) {
     const u32 n = found->count;
     DepRef* refs = n ? (DepRef*)malloc((size_t)n * sizeof(DepRef)) : nullptr;
-    if (n && !refs) return false;
+    if (n && !refs) {
+        str_list_free(found);
+        return false;
+    }
     for (u32 i = 0; i < n; i++) refs[i] = {found->data[i], i};
     qsort(refs, n, sizeof(DepRef), dep_cmp);
     for (u32 i = 1; i < n; i++)     // sorted by (text, position): the first of each run is the one kept
@@ -41,7 +44,7 @@ bool append_unique(Vec<char*>* found, Vec<char*>* deps) {
     for (u32 i = 0; i < n; i++)
         if (!found->data[refs[i].idx]) free((void*)refs[i].s);
     free(refs);
-    bool ok = vec_reserve(deps, deps->count + n);
+    bool ok = (n <= 0xFFFFFFFFu - deps->count) && vec_reserve(deps, deps->count + n);
     for (u32 i = 0; i < n; i++) {
         char* d = found->data[i];
         if (!d) continue;
@@ -82,11 +85,13 @@ bool depfile_parse(const char* text, u32 len, Vec<char*>* deps) {
         // One name.
         const u32 start = i;
         u32 tl = 0;
-        auto put = [&](char ch, u32 times) {
+        bool trailing_colon = false;
+        auto put = [&](char ch, u32 times, bool unescaped_colon = false) {
             for (u32 k = 0; k < times && ok; k++) {
                 if (tl + 1 >= PATH_CAP) ok = false;     // longer than any path we handle: not a usable depfile
                 else tok[tl++] = ch;
             }
+            if (times > 0) trailing_colon = unescaped_colon;
         };
         while (i < len && ok) {
             const char c = text[i];
@@ -138,7 +143,7 @@ bool depfile_parse(const char* text, u32 len, Vec<char*>* deps) {
                 i += 2;
                 continue;
             }
-            put(c, 1);
+            put(c, 1, c == ':');
             i++;
         }
         if (!ok) break;
@@ -149,7 +154,7 @@ bool depfile_parse(const char* text, u32 len, Vec<char*>* deps) {
         if (!tl) continue;
         tok[tl] = 0;
         if (!in_deps) {
-            if (tok[tl - 1] == ':') {
+            if (trailing_colon) {
                 in_deps = any_rule = true;
                 rule_targets = false;
             } else {

@@ -29,6 +29,14 @@ constexpr u32 SERVE_ENV_MAX = 16;          // >= SERVE_ENV_COUNT
 
 // "<16 hex of H(lower-cased cache dir)>": the pipe and the single-instance mutex share it.
 void serve_id_hex(const char* cache_dir, char out[17]);
+// Hardened single-instance mutex name: "Local\simpbuild-serve-<user sid hex>-<cache dir hex>".
+void serve_mutex_name(const char* cache_dir, wchar_t* out, u32 cap);
+// True when prog is an allowed compiler for prewarm (clang-cl / clang-cl.exe, no control/UNC/device paths,
+// and must end with .exe when it contains a path separator).
+bool serve_compiler_ok(const char* prog);
+// Filters semicolon-separated PATH entries: drops empty, relative, UNC/network, device, or control-char entries.
+// False only on OOM.
+bool serve_sanitize_path_env(const char* val, Vec<char>* out);
 
 // Appends '\t' + the escaped field.
 void serve_field(Vec<char>* out, const char* s);
@@ -38,6 +46,7 @@ void serve_encode_record(Vec<char>* out, const CompileRecord* r, u32 envc, const
 // A decoded "rec" line. Every string points into buf (owned, malloc'd).
 struct RecordMsg {
     char* buf;
+    u32 buf_bytes;              // allocated size of buf (for daemon memory budget)
     const char* cwd;            // absolute
     const char* root;           // "" or absolute
     const char* obj;            // non-empty

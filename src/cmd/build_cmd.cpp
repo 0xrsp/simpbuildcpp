@@ -3,6 +3,7 @@
 #include "build/exec.h"
 #include "build/manifest.h"
 #include "os/os.h"
+#include "zc/fileio.h"
 #include "zc/str.h"
 #include <windows.h>
 #include <stdio.h>
@@ -114,6 +115,19 @@ int cmd_build(int argc, char** argv) {
         vec_free(&names);
         return 1;
     }
+    if (bdir) {
+        char eff_src[PATH_CAP];
+        if (src)
+            str_copy(eff_src, sizeof(eff_src), src_abs);
+        else
+            path_dir_of(eff_src, sizeof(eff_src), file_abs);
+        if (eff_src[0] && path_under(eff_src, bdir_abs, nullptr)) {
+            err_printf("simpbuild: build dir (%s) must not be equal to or an ancestor of the source root (%s)\n",
+                       bdir_abs, eff_src);
+            vec_free(&names);
+            return 1;
+        }
+    }
     if (!find_program("clang-cl", clang, sizeof(clang))) {
         err_printf("simpbuild: clang-cl not found on PATH\n");
         vec_free(&names);
@@ -146,7 +160,7 @@ int cmd_build(int argc, char** argv) {
                 const u32 before = g.nodes.count;
                 if (p[0]) {
                     u32 id = graph_node(&g, p);
-                    if (g.nodes.count == before && g.nodes.data[id].producer >= 0) n = (i32)id;
+                    if (id != ~0u && g.nodes.count == before && g.nodes.data[id].producer >= 0) n = (i32)id;
                 }
             }
             if (n < 0) {

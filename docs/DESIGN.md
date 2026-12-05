@@ -316,7 +316,7 @@ dll <name>                                 # DLL (+ import library)
 command <name>                             # custom command
     in <files / globs...>                  # inputs (globs + !exclude supported; rebuild when they change)
     out <files...>                         # outputs (relative to the build dir)
-    run <command line tokens...>           # several `run` lines run in order (cmd.exe /S /C "a && b")
+    run <command line tokens...>           # several `run` lines run in order directly (no cmd.exe shell)
     cwd <dir>                              # default: the build dir
     after <targets...>
     manual                                 # optional (any lib/exe/dll/command): omitted from default build
@@ -377,8 +377,8 @@ are equal, debug and release):
   itself: it runs the `clang.exe` next to it (no PATH needed) with `-DRC_INVOKED`, and resolves resource files
   relative to the .rc. Verified: byte-identical .res to CMake's `cmake -E cmake_llvm_rc` route (clang-cl -E, then
   llvm-rc on the .pp with `-I <source dir>`).
-- command: one `run` line → its program (a name: searched on PATH when the manifest is loaded; a path: relative to
-  the base dir) with its arguments; several → `cmd.exe /S /C "a && b"` (arguments with `"` `%` `!` are refused).
+- command: each `run` line resolves its program (a bare name: searched safely on PATH without CWD; a path: relative
+  to the base dir; `.exe`/`.com` only) and runs sequentially under the edge's job slot (no `cmd.exe /S /C`).
   `Edge.cwd` = `cwd` or the build dir. Description `CMD <name>`.
 - Descriptions: `CC src/app/main.cpp`, `PCH <target>`, `RC src/app/gui.rc`, `LIB imgui.lib`, `LINK sane-term.exe`
   (paths relative to the root, forward slashes). `g->defaults` = every exe / dll / lib output and every command
@@ -390,8 +390,9 @@ are equal, debug and release):
 ### 10.4 PCH
 
 `pch <headers...>` on a target: `gen\<target>\pch.h` (`#pragma once` + `#include` lines in order) and
-`gen\<target>\pch.cpp` (`#include "pch.h"`), written during manifest loading only when their content changes (a fresh
-mtime would invalidate the .pch); no absolute paths inside (they're content-hashed dependencies, shared across
+`gen\<target>\pch.cpp` (`#include "pch.h"`), queued on the graph during manifest loading and written at the start of
+`exec_build` only when their content changes (never on `-n`, `--clean`, or `--compdb`, and a fresh mtime would
+invalidate the .pch); no absolute paths inside (they're content-hashed dependencies, shared across
 worktrees). `pch.cpp` compiles (`EDGE_PCH`) with `/Yc<gen>\pch.h /Fpobj\<target>\<target>.pch /FI<gen>\pch.h` into
 `obj\<target>\pch.cpp.obj` (archived / linked with the target's objects), outputs the object and the .pch; every other
 C++ source of the target compiles with `/Yu<gen>\pch.h /Fp... /FI<gen>\pch.h`, the .pch as an implicit input (it is
@@ -492,3 +493,11 @@ cost. No PCH where it doesn't pay: targets with 1–4 TUs (zc_fs measured: no ga
 - SHA-256 via BCrypt (libzcomms `crypto.h`): no vendored hash; ~1–2 GB/s is far below compile cost.
 - Remap on by default (§3): identical objects across worktrees. `SIMPBUILD_REMAP=0` turns it off (then the key
   includes the absolute root and nothing is shared across worktrees).
+- Security hardening (v0.2.0): `/guard:cf`, `/GUARD:CF`, `/CETCOMPAT`, `/DEPENDENTLOADFLAG:0x800`, `/Brepro`, and
+  `harden_dll_search()` + `harden_process(HARDEN_DEFAULT)` in `wmain`; safe `lpApplicationName` resolution (no CWD
+  exe hijacking or implicit `.bat`/`.cmd` execution) in `run_inherit`/`run_spawn`; `FILE_FLAG_OPEN_REPARSE_POINT` +
+  `FileAttributeTagInfo` checks across cache reads, `events.log`, `.sb_log`, and `--clean`; `.simpbuild-cache`
+  sentinel + drive-root/UNC rejection on cache dirs; owner-only DACLs on named mutexes; strict manifest `out`
+  build-dir containment, `pch` header validation, variable-expansion & glob budgets, and sequential multi-`run`
+  without `cmd.exe`; strict `serve` IPC compiler allowlist (`clang-cl`), `--` option delimiter, per-prewarm nested
+  Job Object, SID-scoped pipe/mutex names, and server integrity-level verification.

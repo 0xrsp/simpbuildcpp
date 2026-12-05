@@ -20,6 +20,7 @@ struct Edge {
     u8 kind;
     char* desc;             // progress text, e.g. "CC src/app/main.cpp", "LINK sane-term.exe"
     char* cmdline;          // full Windows command line, argv[0] absolute; null for EDGE_PHONY
+    Vec<char*> extra_cmds;  // additional sequential command lines (multi-run EDGE_CMD), run in cwd, stop on error
     char* cwd;              // absolute; every edge of a manifest uses the build dir
     char* source;           // EDGE_CC / EDGE_PCH: the source file (compile_commands.json "file"); else null
     char* depfile;          // absolute path the command writes (Make format) or null
@@ -29,6 +30,11 @@ struct Edge {
     Vec<u32> implicit;      // implicit inputs (rcdeps, the .pch, ...)
     Vec<u32> order_only;    // built first, but changes don't make this edge dirty
     Vec<u32> outs;          // outputs (node ids); at least one
+};
+
+struct GenFile {
+    char* path;             // absolute, normalized, strictly under build_dir
+    char* content;          // NUL-terminated UTF-8 content
 };
 
 struct Node {
@@ -47,6 +53,7 @@ struct Graph {
     Vec<char*> target_names;    // named targets (manifest target names) ...
     Vec<u32> target_nodes;      // ... and the node each one builds (its output, or a phony node)
     Vec<char*> manifest_files;  // every manifest file read (for messages)
+    Vec<GenFile> gen_files;     // generated files (e.g. PCH headers) written by exec_build
 };
 
 void graph_init(Graph* g);

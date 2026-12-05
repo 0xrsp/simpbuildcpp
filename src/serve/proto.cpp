@@ -9,7 +9,7 @@ namespace sb {
 
 const char* const SERVE_ENV[] = {
     "PATH", "INCLUDE", "EXTERNAL_INCLUDE", "VCToolsInstallDir", "VCINSTALLDIR", "WindowsSdkDir", "WindowsSDKVersion",
-    "CL", "_CL_", "CCC_OVERRIDE_OPTIONS", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SIMPBUILD_REMAP",
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "SIMPBUILD_REMAP",
 };
 const u32 SERVE_ENV_COUNT = ARRAY_COUNT(SERVE_ENV);
 static_assert(ARRAY_COUNT(SERVE_ENV) <= SERVE_ENV_MAX);
@@ -109,7 +109,58 @@ static bool parse_count(const char* s, u32 max, u32* out) {
     return true;
 }
 
-static bool abs_path_ok(const char* p) { return p[0] && strlen(p) < PATH_CAP && path_is_absolute(p); }
+static bool abs_path_ok(const char* p) {
+    if (!p || !p[0]) return false;
+    size_t len = strlen(p);
+    if (len <= 3 || len >= PATH_CAP) return false;
+    if (path_has_ctrl(p) || path_is_device(p) || path_is_network(p) || !path_is_absolute(p)) return false;
+    char norm[PATH_CAP];
+    memcpy(norm, p, len + 1);
+    path_normalize(norm);
+    return strlen(norm) > 3 && !path_is_device(norm) && !path_is_network(norm);
+}
+
+bool serve_compiler_ok(const char* prog) {
+    if (!prog || !prog[0] || strlen(prog) >= PATH_CAP) return false;
+    if (path_has_ctrl(prog) || path_is_device(prog) || path_is_network(prog)) return false;
+    const char* last_sep = nullptr;
+    for (const char* p = prog; *p; p++)
+        if (is_sep(*p)) last_sep = p;
+    if (last_sep) {
+        const char* base = last_sep + 1;
+        return _stricmp(base, "clang-cl.exe") == 0;
+    }
+    return _stricmp(prog, "clang-cl") == 0 || _stricmp(prog, "clang-cl.exe") == 0;
+}
+
+bool serve_sanitize_path_env(const char* val, Vec<char>* out) {
+    out->count = 0;
+    if (!vec_append(out, "", 0)) return false;
+    if (!val || !val[0]) return true;
+    const char* p = val;
+    while (*p) {
+        const char* semi = strchr(p, ';');
+        size_t n = semi ? (size_t)(semi - p) : strlen(p);
+        const char* s = p;
+        if (n >= 2 && s[0] == '"' && s[n - 1] == '"') {
+            s++;
+            n -= 2;
+        }
+        if (n > 0 && n < PATH_CAP) {
+            char entry[PATH_CAP];
+            memcpy(entry, s, n);
+            entry[n] = 0;
+            if (!path_has_ctrl(entry) && path_is_absolute(entry) && !path_is_network(entry) &&
+                !path_is_device(entry)) {
+                if (out->count > 0 && !vec_append(out, ";", 1)) return false;
+                if (!vec_append(out, entry, (u32)n)) return false;
+            }
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return true;
+}
 
 bool serve_decode_record(const char* line, u32 len, RecordMsg* m) {
     *m = {};
@@ -149,13 +200,16 @@ bool serve_decode_record(const char* line, u32 len, RecordMsg* m) {
     ok = ok && at + envc < nf && parse_count(f[at + envc], SERVE_MAX_DEPS, &depc);
     if (ok) at += envc + 1;
     ok = ok && at + depc == nf;
-    ok = ok && abs_path_ok(f[2]) && (!f[3][0] || abs_path_ok(f[3])) && f[4][0] && strlen(f[4]) < PATH_CAP;
-    ok = ok && f[6][0];
+    ok = ok && abs_path_ok(f[2]) && (!f[3][0] || abs_path_ok(f[3])) && f[4][0] && strlen(f[4]) < PATH_CAP &&
+         !path_has_ctrl(f[4]);
+    ok = ok && serve_compiler_ok(f[6]);
     for (u32 i = 0; ok && i < envc; i++) {
         const char* e = f[6 + argc + 1 + i];
         const char* eq = strchr(e, '=');
         u32 nl = eq ? (u32)(eq - e) : (u32)strlen(e);
         ok = nl > 0 && nl < 128;
+        for (u32 j = 0; ok && j < nl; j++)
+            if ((u8)e[j] < 0x20 || (u8)e[j] == 0x7f) ok = false;
     }
     for (u32 i = 0; ok && i < depc; i++) ok = abs_path_ok(f[at + i]);
     if (!ok) {
@@ -163,6 +217,7 @@ bool serve_decode_record(const char* line, u32 len, RecordMsg* m) {
         return false;
     }
     m->buf = buf;
+    m->buf_bytes = (u32)(ptr_bytes + len + 1);
     m->cwd = f[2];
     m->root = f[3];
     m->obj = f[4];

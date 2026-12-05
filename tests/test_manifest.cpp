@@ -268,9 +268,9 @@ TEST(test_mf_usage, "manifest: public / private usage requirements and the link 
     if (link) {
         CHECK(has(link, " /subsystem:windows "));
         CHECK(has(link, " /lF") && has(link, " /lA ") && !has(link, "/lAprivate"));
-        const char* a = strstr(link->cmdline, " A.lib");
-        const char* b = strstr(link->cmdline, " B.lib");
-        const char* c = strstr(link->cmdline, " C.lib");      // private use of a static lib: still linked
+        const char* a = strstr(link->cmdline, " .\\A.lib");
+        const char* b = strstr(link->cmdline, " .\\B.lib");
+        const char* c = strstr(link->cmdline, " .\\C.lib");      // private use of a static lib: still linked
         CHECKF(a && b && c && a < b && a < c, "%s", link->cmdline);
         CHECK(has(link, " fsys.lib") && has(link, " bsys.lib") && has(link, " csys.lib "));
         CHECK(has(link, " kernel32.lib user32.lib gdi32.lib"));
@@ -364,7 +364,7 @@ TEST(test_mf_lower_link, "manifest: rc, lib, link, dll edges") {
         char want[CAP * 2];
         snprintf(want, sizeof(want), "C:\\llvm\\bin\\lld-link.exe /nologo @%s\\build\\rsp\\app.exe.rsp /out:app.exe "
                  "/pdb:app.pdb /subsystem:console /PDBSOURCEPATH:%s /machine:x64 /debug /INCREMENTAL /MANIFEST:NO "
-                 "plug.lib kernel32.lib", d, d);
+                 ".\\plug.lib kernel32.lib", d, d);
         CHECKF(!strncmp(link->cmdline, want, strlen(want)), "%s", link->cmdline);
         snprintf(want, sizeof(want), "%s\\build\\rsp\\app.exe.rsp", d);
         CHECK(link->rspfile && !strcmp(link->rspfile, want));
@@ -423,7 +423,7 @@ TEST(test_mf_lower_cmd, "manifest: custom commands, generated sources, after") {
         "command two\n"
         "    out two.txt\n"
         "    run cmd.exe /c echo a\n"
-        "    run cmd.exe /c echo b\n"
+        "    run cmd.exe /c echo 'b \"q&|%!\"'\n"
         "exe app\n"
         "    src $(build)/gen/g.cpp\n"
         "    after two\n");
@@ -437,7 +437,17 @@ TEST(test_mf_lower_cmd, "manifest: custom commands, generated sources, after") {
         CHECK(lists(&l, &g->ins, "\\gen.txt"));
         CHECK(lists(&l, &g->outs, "\\build\\gen\\g.cpp") && lists(&l, &g->outs, "\\build\\gen\\g.h"));
     }
-    CHECK(has(edge(&l, "CMD two"), " /S /C \"cmd.exe /c echo a && cmd.exe /c echo b\""));
+    const Edge* two = edge(&l, "CMD two");
+    CHECK(two && two->kind == EDGE_CMD);
+    if (two) {
+        CHECKF(!has(two, "/S /C"), "must not wrap multi-run in cmd.exe /S /C: %s", two->cmdline);
+        CHECKF(!strncmp(two->cmdline, cmd, strlen(cmd)) && has(two, " /c echo a"), "%s", two->cmdline);
+        CHECKF(two->extra_cmds.count == 1, "extra_cmds %u", two->extra_cmds.count);
+        if (two->extra_cmds.count == 1) {
+            const char* c2 = two->extra_cmds.data[0];
+            CHECKF(!strncmp(c2, cmd, strlen(cmd)) && strstr(c2, " /c echo \"b \\\"q&|%!\\\"\"") != nullptr, "%s", c2);
+        }
+    }
     const Edge* cc = edge(&l, "CC build/gen/g.cpp");
     CHECK(cc && lists(&l, &cc->order_only, "\\build\\two.txt"));
     const Edge* link = edge(&l, "LINK app.exe");
@@ -478,13 +488,21 @@ TEST(test_mf_pch, "manifest: precompiled headers") {
     Loaded l;
     load(&l, d);
     LOAD_OK(l);
-    char h[CAP], want[CAP * 2];
+    char h[CAP], cpp[CAP], want[CAP * 2];
     snprintf(h, sizeof(h), "%s\\build\\gen\\t\\pch.h", d);
-    u32 len = 0;
-    char* text = test_read_file(h, &len);
-    CHECKF(text && strstr(text, "#include <windows.h>\n#include \"imgui.h\"\n"), "%s", text ? text : "(none)");
-    CHECK(text && !strstr(text, d));                // no absolute paths (content-hashed, shared across worktrees)
-    free(text);
+    snprintf(cpp, sizeof(cpp), "%s\\build\\gen\\t\\pch.cpp", d);
+    // manifest_load must NOT write generated PCH files to disk; they are deferred into g.gen_files for exec_build.
+    CHECK(!path_is_file(h) && !path_is_file(cpp));
+    CHECKF(l.g.gen_files.count == 2, "gen_files %u", l.g.gen_files.count);
+    const char* h_text = nullptr;
+    const char* cpp_text = nullptr;
+    for (u32 i = 0; i < l.g.gen_files.count; i++) {
+        if (str_ieq(l.g.gen_files.data[i].path, h)) h_text = l.g.gen_files.data[i].content;
+        if (str_ieq(l.g.gen_files.data[i].path, cpp)) cpp_text = l.g.gen_files.data[i].content;
+    }
+    CHECKF(h_text && strstr(h_text, "#include <windows.h>\n#include \"imgui.h\"\n"), "%s", h_text ? h_text : "(none)");
+    CHECK(h_text && !strstr(h_text, d));                // no absolute paths (content-hashed, shared across worktrees)
+    CHECK(cpp_text && strstr(cpp_text, "#include \"pch.h\"\n"));
     const Edge* p = edge(&l, "PCH t");
     CHECK(p && p->kind == EDGE_PCH);
     if (p) {
@@ -500,15 +518,6 @@ TEST(test_mf_pch, "manifest: precompiled headers") {
     CHECK(!has(edge(&l, "CC odd.cpp"), "/Yu") && !has(edge(&l, "CC c.c"), "/Yu"));
     const Edge* lib = edge(&l, "LIB t.lib");
     CHECK(lib && strstr(lib->rsp, "obj\\t\\pch.cpp.obj"));
-    graph_free(&l.g);
-    // Loading again leaves the generated files alone (stable mtimes).
-    u64 m1 = 0, m2 = 0, sz;
-    file_stat(h, &m1, &sz);
-    Sleep(20);
-    load(&l, d);
-    LOAD_OK(l);
-    file_stat(h, &m2, &sz);
-    CHECK(m1 && m1 == m2);
     graph_free(&l.g);
 }
 
@@ -775,4 +784,148 @@ TEST(test_mf_manual_and_cmd_globs, "manifest: manual targets and command input g
     graph_free(&l.g);
     expect_error("mf-e-man1", "exe x\n    src a.cpp\n    manual yes\n", "3", "`manual` takes no arguments");
     expect_error("mf-e-man2", "flags f\n    manual\n", "2", "not allowed in a flag set");
+}
+
+// ---- security regressions ----------------------------------------------------------------------------------------
+
+TEST(test_mf_sec_out_containment, "manifest security: P_OUT path traversal, absolute, UNC, device, reserved rejected") {
+    expect_error("mf-sec-out1", "command c\n    out ../escape.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out2", "command c\n    out C:\\escape.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out3", "command c\n    out //server/share/x.txt\n    run cmd.exe /c echo ok\n", "2", "network or device");
+    expect_error("mf-sec-out4", "command c\n    out \\\\.\\NUL\n    run cmd.exe /c echo ok\n", "2", "network or device");
+    expect_error("mf-sec-out5", "command c\n    out sub/CON.txt\n    run cmd.exe /c echo ok\n", "2", "invalid `out` path");
+    expect_error("mf-sec-out6", "command c\n    out .\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+    // Second output on the same line also checked in P_OUT resolution.
+    expect_error("mf-sec-out7", "command c\n    out ok.txt ../escape2.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+}
+
+TEST(test_mf_sec_names, "manifest security: target names, case duplicates, P_NAME, config names") {
+    expect_error("mf-sec-nm1", "lib ..\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm2", "lib .\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm3", "lib CON\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm4", "lib NUL\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm5", "lib -bad\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm6", "lib a..b\n    src a.cpp\n", "1", "bad target name");
+    expect_error("mf-sec-nm7", "lib App\n    src a.cpp\nlib app\n    src a.cpp\n", "3", "already defined");
+    expect_error("mf-sec-pn1", "lib x\n    src a.cpp\n    name @evil\n", "3", "bad output name");
+    expect_error("mf-sec-pn2", "lib x\n    src a.cpp\n    name -foo\n", "3", "bad output name");
+    expect_error("mf-sec-pn3", "lib x\n    src a.cpp\n    name .dot\n", "3", "bad output name");
+    expect_error("mf-sec-pn4", "lib x\n    src a.cpp\n    name trail.\n", "3", "bad output name");
+    expect_error("mf-sec-pn5", "lib x\n    src a.cpp\n    name CON\n", "3", "bad output name");
+    // Normal target names with hyphens, underscores and dots still work.
+    char d[CAP];
+    proj("mf-sec-nm-ok", d);
+    put(d, "a.cpp", "");
+    put(d, "simpbuild.sb",
+        "lib sane-term\n    src a.cpp\n"
+        "lib zc_core\n    src a.cpp\n"
+        "lib lw-gh-gui\n    src a.cpp\n"
+        "lib foo.bar\n    src a.cpp\n");
+    Loaded l;
+    load(&l, d);
+    LOAD_OK(l);
+    graph_free(&l.g);
+    // Invalid config name rejected before formatting build dir.
+    load(&l, d, "../../x");
+    CHECKF(!l.ok && strstr(l.err, "bad config name"), "got '%s'", l.err);
+    graph_free(&l.g);
+    load(&l, d, "CON");
+    CHECKF(!l.ok && strstr(l.err, "bad config name"), "got '%s'", l.err);
+    graph_free(&l.g);
+}
+
+TEST(test_mf_sec_pch_and_lex, "manifest security: pch injection, bare CR, control chars, quoted keywords") {
+    expect_error("mf-sec-pch1", "lib x\n    src a.cpp\n    pch 'foo\"bar'\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch2", "lib x\n    src a.cpp\n    pch a/*b\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch3", "lib x\n    src a.cpp\n    pch a//b\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch4", "lib x\n    src a.cpp\n    pch '<a\\b.h>'\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch5", "lib x\n    src a.cpp\n    pch '<>'\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch6", "lib x\n    src a.cpp\n    pch '<windows.h> extra'\n", "1", "invalid `pch` header");
+    expect_error("mf-sec-pch7", "lib x\n    src a.cpp\n    pch 'trail\\'\n", "1", "invalid `pch` header");
+    // Bare CR and control characters rejected by lexer.
+    expect_error("mf-sec-cr1", "lib x\n    pch <windows.h>\r#pragma\n", "2", "bare carriage return");
+    expect_error("mf-sec-cr2", "lib x\r", "1", "bare carriage return");
+    expect_error("mf-sec-ctrl", "lib x\n    defines A\x1b[31m\n", "2", "control character");
+    // Quoted keyword rejected cleanly (never reaches "isn't registered").
+    expect_error("mf-sec-qreq", "\"require\" foo bar\n", "1", "unknown statement");
+    // Standard CRLF manifests still parse cleanly.
+    char d[CAP];
+    proj("mf-sec-crlf", d);
+    put(d, "a.cpp", "");
+    put(d, "simpbuild.sb", "lib x\r\n    src a.cpp\r\n");
+    Loaded l;
+    load(&l, d);
+    LOAD_OK(l);
+    graph_free(&l.g);
+}
+
+TEST(test_mf_sec_var_bomb_and_glob, "manifest security: variable expansion bomb, glob backtracking, .bat/.cmd, UNC") {
+    char d[CAP];
+    Loaded l;
+    // Token-count billion-laughs bomb (depth 9 <= 16, 4^9 = 262144 tokens > 65536 cap).
+    proj("mf-sec-bomb1", d);
+    put(d, "a.cpp", "");
+    put(d, "simpbuild.sb",
+        "set v0 a a\nset v1 $(v0) $(v0) $(v0) $(v0)\nset v2 $(v1) $(v1) $(v1) $(v1)\n"
+        "set v3 $(v2) $(v2) $(v2) $(v2)\nset v4 $(v3) $(v3) $(v3) $(v3)\n"
+        "set v5 $(v4) $(v4) $(v4) $(v4)\nset v6 $(v5) $(v5) $(v5) $(v5)\n"
+        "set v7 $(v6) $(v6) $(v6) $(v6)\nset v8 $(v7) $(v7) $(v7) $(v7)\n"
+        "set v9 $(v8) $(v8) $(v8) $(v8)\n"
+        "lib x\n    src a.cpp\n    defines $(v9)\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "limit exceeded"), "bomb1: got '%s'", l.err);
+    graph_free(&l.g);
+
+    // Byte-size string-concatenation bomb.
+    proj("mf-sec-bomb2", d);
+    put(d, "a.cpp", "");
+    put(d, "simpbuild.sb",
+        "set s0 0123456789abcdef0123456789abcdef\n"
+        "set s1 $(s0)$(s0)$(s0)$(s0)\nset s2 $(s1)$(s1)$(s1)$(s1)\nset s3 $(s2)$(s2)$(s2)$(s2)\n"
+        "set s4 $(s3)$(s3)$(s3)$(s3)\nset s5 $(s4)$(s4)$(s4)$(s4)\nset s6 $(s5)$(s5)$(s5)$(s5)\n"
+        "set s7 $(s6)$(s6)$(s6)$(s6)\nset s8 $(s7)$(s7)$(s7)$(s7)\nset s9 $(s8)$(s8)$(s8)$(s8)\n"
+        "set s10 $(s9)$(s9)$(s9)$(s9)\n"
+        "lib x\n    src a.cpp\n    defines $(s10)\n");
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "limit exceeded"), "bomb2: got '%s'", l.err);
+    graph_free(&l.g);
+
+    // Glob catastrophic backtracking test: must finish instantaneously.
+    const u64 t0 = now_ms();
+    CHECK(!glob_match("C:\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\a",
+                      "C:\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\b"));
+    CHECK(!glob_match("C:\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\z",
+                      "C:\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\b"));
+    CHECK(glob_match("C:\\**\\**\\**\\*.cpp", "C:\\x\\y\\z.cpp"));
+    CHECKF(now_ms() - t0 < 500, "glob backtracking took %llu ms", (unsigned long long)(now_ms() - t0));
+
+    // .bat / .cmd rejected in command `run` (including trailing dots/spaces).
+    expect_error("mf-sec-bat1", "command c\n    out o.txt\n    run ./evil.bat\n", "1", "batch scripts");
+    expect_error("mf-sec-bat2", "command c\n    out o.txt\n    run ./evil.CMD\n", "1", "batch scripts");
+    expect_error("mf-sec-bat3", "command c\n    out o.txt\n    run \"./evil.bat. \"\n", "1", "batch scripts");
+
+    // UNC and device paths rejected in src, import, require.
+    expect_error("mf-sec-unc1", "import //server/share/evil.sb\n", "1", "network or device");
+    expect_error("mf-sec-unc2", "require pkg //server/share/dir\n", "1", "network or device");
+    expect_error("mf-sec-unc3", "lib x\n    src //server/share/a.cpp\n", "2", "network or device");
+    expect_error("mf-sec-dev1", "lib x\n    src \\\\.\\COM1\n", "2", "network or device");
+
+    // Deep `use` chain (> 256) rejected cleanly without stack overflow.
+    proj("mf-sec-depth", d);
+    put(d, "a.cpp", "");
+    Vec<char> mf = {};
+    for (u32 i = 0; i < 260; i++) {
+        char line[128];
+        if (i + 1 < 260)
+            snprintf(line, sizeof(line), "flags f%u\n    use f%u\n", i, i + 1);
+        else
+            snprintf(line, sizeof(line), "flags f%u\n    defines DEEP\n", i);
+        vec_append_str(&mf, line);
+    }
+    vec_append_str(&mf, "exe app\n    src a.cpp\n    use f0\n");
+    put(d, "simpbuild.sb", mf.data);
+    vec_free(&mf);
+    load(&l, d);
+    CHECKF(!l.ok && strstr(l.err, "too deep"), "got '%s'", l.err);
+    graph_free(&l.g);
 }

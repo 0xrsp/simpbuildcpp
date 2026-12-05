@@ -12,6 +12,7 @@ namespace sb {
 
 namespace {
 constexpr u32 OUT_MAX_BYTES = 64 * 1024 * 1024;
+constexpr u64 OBJ_MAX_BYTES = 1024ull * 1024 * 1024;
 constexpr u32 COPY_BUF = 1024 * 1024;
 constexpr char OUT_MAGIC[] = "simpbuild-result 1 ";
 }   // namespace
@@ -45,6 +46,11 @@ static bool copy_to_temp(HANDLE src, const char* target8, wchar_t* wtmp, Digest*
             break;
         }
         if (!got) break;
+        if (got > OBJ_MAX_BYTES - total) {
+            *code = ERROR_FILE_TOO_LARGE;
+            ok = false;
+            break;
+        }
         hasher_bytes(&h, buf, got);
         if (!file_write_all(t, buf, got)) {
             *code = GetLastError();
@@ -104,7 +110,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
     char head[128], hex[65];
     digest_hex(d, hex);
     int hn = snprintf(head, sizeof(head), "%s%llu %s\n", OUT_MAGIC, (unsigned long long)size, hex);
-    u64 total = (u64)hn + text_len;
+    u64 total = (hn > 0 && (u32)hn < sizeof(head)) ? (u64)hn + text_len : (u64)OUT_MAX_BYTES + 1;
     char* body = total <= OUT_MAX_BYTES ? (char*)malloc((size_t)total) : nullptr;
     if (!body) {
         DeleteFileW(wtmp);
@@ -144,7 +150,7 @@ static bool parse_out_header(const char* data, u32 len, u64* size, Digest* d, u3
     char hex[65];
     memcpy(hex, data + i + 1, 64);
     hex[64] = 0;
-    if (!digest_parse(hex, d)) return false;
+    if (!digest_parse(hex, d) || digest_is_zero(*d)) return false;
     *size = v;
     *text_off = i + 66;
     return true;
@@ -180,6 +186,7 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     u32 text_off = 0;
     LARGE_INTEGER sz = {};
     if (!out || !parse_out_header(out, len, &want_size, &want, &text_off) || !GetFileSizeEx(src, &sz) ||
+        sz.QuadPart < 0 || (u64)sz.QuadPart > OBJ_MAX_BYTES || want_size > OBJ_MAX_BYTES ||
         (u64)sz.QuadPart != want_size) {
         free(out);
         CloseHandle(src);
@@ -199,6 +206,16 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
         CloseHandle(src);
         return false;
     }
+    // Prepare the output text before renaming wtmp over dest_obj so OOM never leaves a half-applied hit.
+    text->count = 0;
+    if (!vec_append(text, out + text_off, len - text_off)) {
+        DeleteFileW(wtmp);
+        free(out);
+        CloseHandle(src);
+        set_err(err, cap, dest_obj, ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    free(out);
     if (can_touch) {
         u64 now = now_filetime();
         FILETIME ft = { (DWORD)now, (DWORD)(now >> 32) };
@@ -207,13 +224,11 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     CloseHandle(src);
     if (!move_replace(wtmp, wdest, &code)) {
         DeleteFileW(wtmp);
-        free(out);
+        text->count = 0;
+        if (text->data) text->data[0] = 0;
         set_err(err, cap, dest_obj, code);
         return false;
     }
-    text->count = 0;
-    vec_append(text, out + text_off, len - text_off);
-    free(out);
     return true;
 }
 

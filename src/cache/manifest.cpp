@@ -1,5 +1,6 @@
 // Manifests: m\<hh>\<key1 hex>, text (format in store.h). Bounded parsing; anything off is a miss.
 #include "cache/store_impl.h"
+#include "zc/str.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -72,13 +73,15 @@ static bool parse_manifest(const char* data, u32 size, Manifest* m) {
             return false;
         Digest result;
         u32 ndeps = 0;
-        if (!digest_parse(line + 6, &result) || !parse_u32(line + 71, len - 71, &ndeps) ||
+        if (!digest_parse(line + 6, &result) || digest_is_zero(result) || !parse_u32(line + 71, len - 71, &ndeps) ||
             ndeps > MANIFEST_MAX_DEPS)
             return false;
         ManifestEntry* e = vec_push(&m->entries);
         if (!e) return false;
         e->result = result;
-        if (ndeps && !vec_reserve(&e->deps, ndeps)) return false;
+        const u32 max_possible = (u32)((size_t)(c.end - c.p) / 67);
+        const u32 reserve_n = ndeps < max_possible ? ndeps : max_possible;
+        if (reserve_n && !vec_reserve(&e->deps, reserve_n)) return false;
         for (u32 i = 0; i < ndeps; i++) {
             // "<64 hex> <path>"
             if (!next_line(&c, &line, &len) || len < 66 || len - 65 >= PATH_CAP || line[64] != ' ') return false;
@@ -86,18 +89,22 @@ static bool parse_manifest(const char* data, u32 size, Manifest* m) {
             u32 plen = len - 65;
             if (memchr(path, 0, plen)) return false;
             DepRec d;
-            if (!digest_parse(line, &d.id)) return false;
+            if (!digest_parse(line, &d.id) || digest_is_zero(d.id)) return false;
             d.path = (char*)malloc(plen + 1);
             if (!d.path) return false;
             memcpy(d.path, path, plen);
             d.path[plen] = 0;
+            if (path_is_network(d.path) || path_is_device(d.path) || path_has_ctrl(d.path)) {
+                free(d.path);
+                return false;
+            }
             if (!vec_push(&e->deps, d)) {
                 free(d.path);
                 return false;
             }
         }
     }
-    return m->entries.count > 0;
+    return m->entries.count > 0 && c.p == c.end;
 }
 
 bool store_manifest_load(Store* s, const Digest& key1, Manifest* m) {
@@ -115,17 +122,13 @@ bool store_manifest_load(Store* s, const Digest& key1, Manifest* m) {
 
 // ---- writing -------------------------------------------------------------------------------------------------
 
-static bool append(Vec<char>* v, const char* s, u32 n) {
-    if (!vec_reserve(v, v->count + n + 1)) return false;
-    vec_append(v, s, n);
-    return true;
-}
+static bool append(Vec<char>* v, const char* s, u32 n) { return vec_append(v, s, n); }
 
 static bool append_entry(Vec<char>* v, const ManifestEntry& e) {
     char line[96], hex[65];
     digest_hex(e.result, hex);
     int n = snprintf(line, sizeof(line), "entry %s %u\n", hex, e.deps.count);
-    if (!append(v, line, (u32)n)) return false;
+    if (n <= 0 || (u32)n >= sizeof(line) || !append(v, line, (u32)n)) return false;
     for (u32 i = 0; i < e.deps.count; i++) {
         const DepRec& d = e.deps.data[i];
         digest_hex(d.id, hex);
@@ -136,12 +139,13 @@ static bool append_entry(Vec<char>* v, const ManifestEntry& e) {
 }
 
 static bool entry_valid(const ManifestEntry& e) {
-    if (e.deps.count > MANIFEST_MAX_DEPS) return false;
+    if (digest_is_zero(e.result) || e.deps.count > MANIFEST_MAX_DEPS) return false;
     for (u32 i = 0; i < e.deps.count; i++) {
+        if (digest_is_zero(e.deps.data[i].id)) return false;
         const char* p = e.deps.data[i].path;
         if (!p || !*p) return false;
         size_t n = strlen(p);
-        if (n >= PATH_CAP || memchr(p, '\n', n) || memchr(p, '\r', n)) return false;
+        if (n >= PATH_CAP || path_is_network(p) || path_is_device(p) || path_has_ctrl(p)) return false;
     }
     return true;
 }

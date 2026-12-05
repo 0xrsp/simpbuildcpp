@@ -116,7 +116,7 @@ TEST(test_pch_args_key_and_run, "pch args: /Fp /Yc /Yu are path options; kept in
     sb::RunSpec rs = {"o\\pch.obj", "o\\pch.d", "o\\pch.obj", "K:\\w"};
     sb::cc_run_cmdline(&p.a, &rs, &cmd);
     const char* want = "cl /nologo /Ycpch.h /Fpt.pch /FIpch.h -c /Foo\\pch.obj -clang:-MD -clang:-MFo\\pch.d "
-                       "-clang:-MTo\\pch.obj /Brepro -clang:-ffile-prefix-map=K:\\w\\= "
+                       "-clang:-MTo\\pch.obj /Brepro -clang:-ffile-prefix-map=K:\\w\\= -clang:-ffile-prefix-map=K:/w/= "
                        "-clang:-gno-codeview-command-line -clang:-fdebug-compilation-dir=. -- K:\\w\\g\\pch.cpp";
     CHECKF(cmd.data && !strcmp(cmd.data, want), "\n got %s\nwant %s", cmd.data, want);
     vec_free(&cmd);
@@ -295,12 +295,15 @@ bool run_ok(const Ctx* c, const Compile* k, const char* extra_env = nullptr) {
     return ok;
 }
 
-// The sidecar: 64 hex + "\n". "" when missing / not that shape.
+// The sidecar: "<64hex> <size> <mtime>\n". "" when missing / not that shape.
 void read_key(const Compile* k, char* out) {
     out[0] = 0;
     u32 len = 0;
     char* t = read_all(k->key, &len);
-    if (t && len == 65 && t[64] == '\n') str_copy_n(out, 65, t, 64);
+    if (t && len >= 69 && t[64] == ' ' && t[len - 1] == '\n') {
+        const char* sp = strchr(t + 65, ' ');
+        if (sp && sp > t + 65 && sp + 1 < t + len - 1) str_copy_n(out, 65, t, 64);
+    }
     free(t);
 }
 
@@ -417,14 +420,49 @@ TEST(test_pch_e2e_no_key, "pch e2e: /Yu without a usable key passes through; fai
     if (!run_ok(&c, &yu)) return;
     CHECK(event_is(&c, "passthrough", "pch without simpbuild key"));
 
-    // Malformed keys: passthrough.
+    // Malformed keys (including old 65-byte format and embedded NUL): passthrough.
     const char* const bad[] = {"", "abc\n", "zz34567890123456789012345678901234567890123456789012345678901234\n",
-                               "1234567890123456789012345678901234567890123456789012345678901234 x\n"};
+                               "1234567890123456789012345678901234567890123456789012345678901234\n",
+                               "1234567890123456789012345678901234567890123456789012345678901234 x\n",
+                               "1234567890123456789012345678901234567890123456789012345678901234 1 2 extra\n"};
     for (const char* b : bad) {
         CHECK(file_write_atomic(yc.key, b, (u32)strlen(b)));
         if (!run_ok(&c, &yu)) return;
         CHECK(event_is(&c, "passthrough", "pch without simpbuild key"));
     }
+    // Embedded NUL in .sbkey: passthrough.
+    {
+        char nul_key[80];
+        memcpy(nul_key, "1234567890123456789012345678901234567890123456789012345678901234 1 2\n\0x", 71);
+        CHECK(file_write_atomic(yc.key, nul_key, 71));
+        if (!run_ok(&c, &yu)) return;
+        CHECK(event_is(&c, "passthrough", "pch without simpbuild key"));
+    }
+
+    // Stale PCH: changing the .pch's mtime (even backwards) invalidates the exact-match .sbkey!
+    if (!run_ok(&c, &yc)) return;
+    CHECK(path_is_file(yc.key));
+    CHECK(file_mtime_ms(yc.pch, &pch_ms));
+    CHECK(file_set_mtime_ms(yc.pch, pch_ms - 5000));
+    if (!run_ok(&c, &yu)) return;
+    CHECK(event_is(&c, "passthrough", "pch without simpbuild key"));
+
+    // --prewarm on /Yc must NOT delete an existing .sbkey!
+    if (!run_ok(&c, &yc)) return;
+    CHECK(path_is_file(yc.key));
+    const char* prewarm_args[25];
+    prewarm_args[0] = "cc";
+    prewarm_args[1] = "--prewarm";
+    for (u32 i = 1; i < yc.n; i++) prewarm_args[i + 1] = yc.args[i];
+    ProcResult pr;
+    if (sb_run(&c, yc.cwd, prewarm_args, yc.n + 1, &pr)) {
+        CHECK(pr.exit_code == 0);
+        proc_result_free(&pr);
+    }
+    CHECK(path_is_file(yc.key));
+    // And /Yu still hits using that intact .sbkey!
+    if (!run_ok(&c, &yu)) return;
+    CHECK(event_is(&c, "hit"));
 
     // A failing /Yc removes the old key: later /Yu compiles can't use it with whatever .pch is left.
     if (!run_ok(&c, &yc)) return;

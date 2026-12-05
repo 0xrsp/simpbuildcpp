@@ -89,16 +89,30 @@ static void fwd(char* p) {
 
 struct Cmd {
     Vec<char> v;
+    bool overflow;
+    bool oom;
 };
-static void arg(Cmd* c, const char* a) { cmdline_arg(&c->v, a); }
+
+static void arg(Cmd* c, const char* a) {
+    if (c->overflow || c->oom) return;
+    const u32 before = c->v.count;
+    cmdline_arg(&c->v, a);
+    if (!c->v.data || (a[0] && c->v.count == before)) c->oom = true;
+}
+
 static void argf(Cmd* c, const char* fmt, ...) PRINTF_FMT(2, 3);
 static void argf(Cmd* c, const char* fmt, ...) {
+    if (c->overflow || c->oom) return;
     char buf[PATH_CAP * 2 + 64];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    cmdline_arg(&c->v, buf);
+    if (n < 0 || (u32)n >= sizeof(buf)) {
+        c->overflow = true;
+        return;
+    }
+    arg(c, buf);
 }
 
 struct Lower {
@@ -106,6 +120,12 @@ struct Lower {
     Graph* g;
     char clang_cl[PATH_CAP], lld_link[PATH_CAP], llvm_lib[PATH_CAP], llvm_rc[PATH_CAP];
 };
+
+static bool cmd_check(Lower* L, const Cmd* c) {
+    if (c->overflow) return mf_fail_plain(L->m, "command argument too long");
+    if (c->oom) return mf_fail_plain(L->m, "out of memory");
+    return true;
+}
 
 // Adds the edge (outputs linked); false + err on a duplicate output.
 static bool finish_edge(Lower* L, u32 e) { return graph_link_outputs(L->g, e, L->m->err, L->m->cap); }
@@ -116,18 +136,74 @@ static bool abs_in_build(Lower* L, const char* rel, char* out) {
     return true;
 }
 
-static void write_if_changed(const char* path, const char* text) {
-    Vec<char> old = {};
-    const bool same = file_read(path, &old) && old.count == strlen(text) && memcmp(old.data, text, old.count) == 0;
-    vec_free(&old);
-    if (same) return;
-    // Written a second in the past: the PCH compile starts right after this, and `simpbuild cc` stores nothing built
-    // from a file modified just before it started (racing an editor — impossible for a file we generate). Dirty checks
-    // compare mtimes for inequality, so a backdated but changed file still rebuilds.
-    if (file_write_atomic_ex(path, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0)) {
-        u64 ms = 0;
-        if (file_mtime_ms(path, &ms) && ms > 1000) file_set_mtime_ms(path, ms - 1000);
+static bool add_gen_file(Lower* L, const char* path, const char* content) {
+    char* p = heap_dup(path);
+    char* c = heap_dup(content);
+    GenFile* gf = (p && c) ? vec_push(&L->g->gen_files) : nullptr;
+    if (!gf) {
+        free(p);
+        free(c);
+        return mf_fail_plain(L->m, "out of memory");
     }
+    gf->path = p;
+    gf->content = c;
+    return true;
+}
+
+static bool is_batch_ext(const char* path) {
+    if (!path) return false;
+    u32 len = (u32)strlen(path);
+    while (len > 0 && (path[len - 1] == '.' || path[len - 1] == ' ')) len--;
+    u32 dot = len;
+    while (dot > 0 && path[dot - 1] != '.' && !is_sep(path[dot - 1])) dot--;
+    if (dot == 0 || path[dot - 1] != '.') return false;
+    const u32 elen = len - dot;
+    if (elen != 3) return false;
+    char e[4] = {path[dot], path[dot + 1], path[dot + 2], 0};
+    return str_ieq(e, "bat") || str_ieq(e, "cmd");
+}
+
+static bool valid_pch_header(const char* hdr) {
+    if (!hdr || !*hdr || path_has_ctrl(hdr)) return false;
+    const u32 len = (u32)strlen(hdr);
+    const bool angled = hdr[0] == '<';
+    const char* inner = hdr;
+    u32 ilen = len;
+    if (angled) {
+        if (len < 3 || hdr[len - 1] != '>') return false;
+        inner = hdr + 1;
+        ilen = len - 2;
+    }
+    if (ilen == 0) return false;
+    for (u32 i = 0; i < ilen; i++) {
+        const char c = inner[i];
+        if (c == '<' || c == '>' || c == '"') return false;
+        if (angled && c == '\\') return false;
+        if (c == '/' && i + 1 < ilen && (inner[i + 1] == '*' || inner[i + 1] == '/')) return false;
+    }
+    if (!angled && inner[ilen - 1] == '\\') return false;
+    return true;
+}
+
+static bool lower_run_cmd(Lower* L, u32 line, const char* target_name, const Target* t, const RunCmd& r, Cmd* out) {
+    Mf* m = L->m;
+    const char* prog = t->run_args.data[r.first];
+    if (!prog || !*prog) return mf_fail(m, line, "command '%s': empty program", target_name);
+    if (is_batch_ext(prog))
+        return mf_fail(m, line, "command '%s': batch scripts (.bat/.cmd) are not allowed in `run`: %s", target_name,
+                       prog);
+    char exe[PATH_CAP];
+    if (strpbrk(prog, "\\/:")) {
+        if (!mf_path(m, line, prog, exe, sizeof(exe))) return false;
+    } else if (!find_program(prog, exe, sizeof(exe))) {
+        return mf_fail(m, line, "command '%s': program '%s' not found on PATH", target_name, prog);
+    }
+    if (is_batch_ext(exe))
+        return mf_fail(m, line, "command '%s': batch scripts (.bat/.cmd) are not allowed in `run`: %s", target_name,
+                       prog);
+    arg(out, exe);
+    for (u32 i = 1; i < r.count; i++) arg(out, t->run_args.data[r.first + i]);
+    return cmd_check(L, out);
 }
 
 // Compile flags shared by every TU of a target (everything before the per-source / PCH flags).
@@ -197,6 +273,10 @@ static bool compile_edge(Lower* L, u32 ti, const char* source, const char* obj, 
     arg(&c, "-c");
     arg(&c, "--");
     arg(&c, source);
+    if (!cmd_check(L, &c)) {
+        vec_free(&c.v);
+        return false;
+    }
 
     char desc[PATH_CAP + 32], rel[PATH_CAP];
     if (kind == EDGE_PCH) {
@@ -218,22 +298,31 @@ static bool compile_edge(Lower* L, u32 ti, const char* source, const char* obj, 
         }
         pch_node = graph_node(g, pch_abs);
     }
+    if (in == ~0u || out == ~0u || (pch_header && pch_node == ~0u)) {
+        vec_free(&c.v);
+        return mf_fail_plain(m, "out of memory");
+    }
     Edge* e = graph_add_edge(g, kind);
+    if (!e) {
+        vec_free(&c.v);
+        return mf_fail_plain(m, "out of memory");
+    }
     const u32 ei = g->edges.count - 1;
     e->desc = heap_dup(desc);
     e->cmdline = heap_dup(c.v.data);
     e->cwd = heap_dup(m->build);
     e->source = heap_dup(source);
     e->depfile = heap_dup(dep_abs);
-    vec_push(&e->ins, in);
-    vec_push(&e->outs, out);
-    if (pch_header && kind == EDGE_PCH) vec_push(&e->outs, pch_node);
-    if (pch_header && kind != EDGE_PCH) {
-        vec_push(&e->implicit, pch_node);
-        if (pch_edge_node >= 0) vec_push(&e->order_only, (u32)pch_edge_node);
+    bool ok = e->desc && e->cmdline && e->cwd && e->source && e->depfile && vec_push(&e->ins, in) &&
+              vec_push(&e->outs, out);
+    if (ok && pch_header && kind == EDGE_PCH) ok = vec_push(&e->outs, pch_node);
+    if (ok && pch_header && kind != EDGE_PCH) {
+        ok = vec_push(&e->implicit, pch_node);
+        if (ok && pch_edge_node >= 0) ok = vec_push(&e->order_only, (u32)pch_edge_node);
     }
-    for (u32 i = 0; i < order->count; i++) vec_push(&e->order_only, order->data[i]);
+    for (u32 i = 0; ok && i < order->count; i++) ok = vec_push(&e->order_only, order->data[i]);
     vec_free(&c.v);
+    if (!ok) return mf_fail_plain(m, "out of memory");
     return finish_edge(L, ei);
 }
 
@@ -261,6 +350,10 @@ static bool rc_edge(Lower* L, u32 ti, const char* source, const char* res, const
     arg(&c, "/FO");
     arg(&c, res);
     arg(&c, source);
+    if (!cmd_check(L, &c)) {
+        vec_free(&c.v);
+        return false;
+    }
 
     char desc[PATH_CAP + 8], rel[PATH_CAP];
     if (!rel_path(source, m->root, rel, sizeof(rel))) str_copy(rel, sizeof(rel), source);
@@ -271,28 +364,37 @@ static bool rc_edge(Lower* L, u32 ti, const char* source, const char* res, const
     const u32 out = graph_node(g, res_abs);
     Vec<u32> deps = {};
     const Target* t = &m->targets.data[ti];
-    for (u32 i = 0; i < t->rcdeps.count; i++) vec_push(&deps, graph_node(g, t->rcdeps.data[i]));
-    Edge* e = graph_add_edge(g, EDGE_RC);
+    bool ok = in != ~0u && out != ~0u;
+    for (u32 i = 0; ok && i < t->rcdeps.count; i++) {
+        const u32 dn = graph_node(g, t->rcdeps.data[i]);
+        ok = dn != ~0u && vec_push(&deps, dn);
+    }
+    Edge* e = ok ? graph_add_edge(g, EDGE_RC) : nullptr;
+    if (!e) {
+        vec_free(&deps);
+        vec_free(&c.v);
+        return mf_fail_plain(m, "out of memory");
+    }
     const u32 ei = g->edges.count - 1;
     e->desc = heap_dup(desc);
     e->cmdline = heap_dup(c.v.data);
     e->cwd = heap_dup(m->build);
-    vec_push(&e->ins, in);
-    vec_push(&e->outs, out);
-    for (u32 i = 0; i < deps.count; i++) vec_push(&e->implicit, deps.data[i]);
-    for (u32 i = 0; i < order->count; i++) vec_push(&e->order_only, order->data[i]);
+    ok = e->desc && e->cmdline && e->cwd && vec_push(&e->ins, in) && vec_push(&e->outs, out);
+    for (u32 i = 0; ok && i < deps.count; i++) ok = vec_push(&e->implicit, deps.data[i]);
+    for (u32 i = 0; ok && i < order->count; i++) ok = vec_push(&e->order_only, order->data[i]);
     vec_free(&deps);
     vec_free(&c.v);
+    if (!ok) return mf_fail_plain(m, "out of memory");
     return finish_edge(L, ei);
 }
 
 // Response file line: one path, quoted when needed (Windows rules, like the command line).
-static void rsp_line(Vec<char>* rsp, const char* path) {
+static bool rsp_line(Vec<char>* rsp, const char* path) {
     Vec<char> q = {};
     cmdline_arg(&q, path);
-    vec_append(rsp, q.data, q.count);
-    vec_append(rsp, "\n", 1);
+    bool ok = q.data && vec_append(rsp, q.data, q.count) && vec_append(rsp, "\n", 1);
     vec_free(&q);
+    return ok;
 }
 
 static bool has_manifest_flag(const Vec<const char*>* ldflags) {
@@ -314,71 +416,92 @@ static bool lower_target(Lower* L, u32 ti) {
 
     // Order-only inputs: the outputs of `after` targets.
     Vec<u32> order = {};
-    for (u32 i = 0; i < t->afters.count; i++) vec_push(&order, graph_node(g, m->targets.data[t->afters.data[i].target].out_path));
+    for (u32 i = 0; i < t->afters.count; i++) {
+        const u32 an = graph_node(g, m->targets.data[t->afters.data[i].target].out_path);
+        if (an == ~0u || !vec_push(&order, an)) {
+            vec_free(&order);
+            return mf_fail_plain(m, "out of memory");
+        }
+    }
 
     bool ok = true;
     if (t->kind == TK_CMD) {
         Cmd c = {};
-        if (t->runs.count == 1) {
-            const RunCmd r = t->runs.data[0];
-            const char* prog = t->run_args.data[r.first];
-            char exe[PATH_CAP];
-            if (strpbrk(prog, "\\/")) {
-                if (!mf_path(m, t->decl, prog, exe, sizeof(exe))) ok = false;
-            } else if (!find_program(prog, exe, sizeof(exe))) {
-                ok = mf_fail(m, t->decl, "command '%s': program '%s' not found on PATH", name, prog);
-            }
+        Vec<char*> extra = {};
+        ok = lower_run_cmd(L, t->decl, name, t, t->runs.data[0], &c);
+        for (u32 k = 1; ok && k < t->runs.count; k++) {
+            Cmd ck = {};
+            ok = lower_run_cmd(L, t->decl, name, t, t->runs.data[k], &ck);
             if (ok) {
-                arg(&c, exe);
-                for (u32 i = 1; i < r.count; i++) arg(&c, t->run_args.data[r.first + i]);
-            }
-        } else {
-            // Several run lines: cmd.exe /S /C "a && b" (/S: the outer quotes are stripped, the rest is verbatim).
-            char sys[PATH_CAP];
-            if (!find_program("cmd.exe", sys, sizeof(sys))) str_copy(sys, sizeof(sys), "C:\\Windows\\System32\\cmd.exe");
-            Vec<char> inner = {};
-            for (u32 k = 0; k < t->runs.count && ok; k++) {
-                const RunCmd r = t->runs.data[k];
-                if (k) vec_append(&inner, " &&", 3);
-                for (u32 i = 0; i < r.count && ok; i++) {
-                    if (!cmdline_arg_cmd(&inner, t->run_args.data[r.first + i]))
-                        ok = mf_fail(m, t->decl, "command '%s': '%s' can't be passed through cmd.exe", name,
-                                     t->run_args.data[r.first + i]);
+                char* dup = heap_dup(ck.v.data);
+                if (!dup || !vec_push(&extra, dup)) {
+                    free(dup);
+                    ok = mf_fail_plain(m, "out of memory");
                 }
             }
-            if (ok) {
-                arg(&c, sys);
-                vec_append(&c.v, " /S /C \"", 8);
-                vec_append(&c.v, inner.data, inner.count);
-                vec_append(&c.v, "\"", 1);
-            }
-            vec_free(&inner);
+            vec_free(&ck.v);
         }
         if (ok) {
             Vec<u32> ins = {}, outs = {};
-            for (u32 i = 0; i < t->ins.count; i++) vec_push(&ins, graph_node(g, t->ins.data[i]));
-            for (u32 i = 0; i < t->outs.count; i++) vec_push(&outs, graph_node(g, t->outs.data[i]));
-            char desc[300];
-            snprintf(desc, sizeof(desc), "CMD %s", name);
-            Edge* e = graph_add_edge(g, EDGE_CMD);
-            const u32 ei = g->edges.count - 1;
-            e->desc = heap_dup(desc);
-            e->cmdline = heap_dup(c.v.data);
-            e->cwd = heap_dup(t->cwd ? t->cwd : m->build);
-            e->ins = ins;
-            e->outs = outs;
-            for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
-            ok = finish_edge(L, ei);
-            if (ok && !t->manual)
-                for (u32 i = 0; i < e->outs.count; i++) vec_push(&g->defaults, g->edges.data[ei].outs.data[i]);
+            for (u32 i = 0; ok && i < t->ins.count; i++) {
+                const u32 id = graph_node(g, t->ins.data[i]);
+                if (id == ~0u || !vec_push(&ins, id)) ok = mf_fail_plain(m, "out of memory");
+            }
+            for (u32 i = 0; ok && i < t->outs.count; i++) {
+                const u32 id = graph_node(g, t->outs.data[i]);
+                if (id == ~0u || !vec_push(&outs, id)) ok = mf_fail_plain(m, "out of memory");
+            }
+            Edge* e = ok ? graph_add_edge(g, EDGE_CMD) : nullptr;
+            if (!e) {
+                if (ok) ok = mf_fail_plain(m, "out of memory");
+                vec_free(&ins);
+                vec_free(&outs);
+                for (u32 i = 0; i < extra.count; i++) free(extra.data[i]);
+                vec_free(&extra);
+            } else {
+                const u32 ei = g->edges.count - 1;
+                char desc[300];
+                snprintf(desc, sizeof(desc), "CMD %s", name);
+                e->desc = heap_dup(desc);
+                e->cmdline = heap_dup(c.v.data);
+                e->extra_cmds = extra;
+                e->cwd = heap_dup(t->cwd ? t->cwd : m->build);
+                e->ins = ins;
+                e->outs = outs;
+                ok = e->desc && e->cmdline && e->cwd;
+                for (u32 i = 0; ok && i < order.count; i++) ok = vec_push(&e->order_only, order.data[i]);
+                if (!ok) {
+                    mf_fail_plain(m, "out of memory");
+                } else {
+                    ok = finish_edge(L, ei);
+                    if (ok && !t->manual) {
+                        for (u32 i = 0; ok && i < g->edges.data[ei].outs.count; i++)
+                            if (!vec_push(&g->defaults, g->edges.data[ei].outs.data[i]))
+                                ok = mf_fail_plain(m, "out of memory");
+                    }
+                }
+            }
+        } else {
+            for (u32 i = 0; i < extra.count; i++) free(extra.data[i]);
+            vec_free(&extra);
         }
         vec_free(&c.v);
         vec_free(&order);
         return ok;
     }
 
+    for (u32 i = 0; i < t->pch.count; i++) {
+        if (!valid_pch_header(t->pch.data[i])) {
+            vec_free(&order);
+            return mf_fail(m, t->decl, "invalid `pch` header '%s'", t->pch.data[i]);
+        }
+    }
+
     CompileReqs reqs;
-    mf_compile_reqs(m, ti, &reqs);
+    if (!mf_compile_reqs(m, ti, &reqs)) {
+        vec_free(&order);
+        return false;
+    }
     t = &m->targets.data[ti];
 
     // Objects: obj\<target>\<source relative to root>.obj ("..": "__").
@@ -395,42 +518,53 @@ static bool lower_target(Lower* L, u32 ti) {
     char pch_h[PATH_CAP] = {}, pch_rel[PATH_CAP] = {};
     i32 pch_out_node = -1;
     if (any_cxx_pch) {
-        // gen\<target>\pch.h + pch.cpp (rewritten only when their content changes: stable mtimes). No absolute
-        // paths inside (they're content-hashed dependencies, shared across worktrees).
+        // gen\<target>\pch.h + pch.cpp (deferred to exec_build so manifest_load / -n / --clean never write to disk).
+        // No absolute paths inside (they're content-hashed dependencies, shared across worktrees).
         char dir[PATH_CAP], pch_cpp[PATH_CAP];
         Vec<char> h = {};
-        vec_append_str(&h, "// Generated by simpbuild: the precompiled header of this target (manifest `pch`).\n"
-                           "#pragma once\n");
-        for (u32 i = 0; i < t->pch.count; i++) {
+        bool hok = vec_append_str(&h, "// Generated by simpbuild: the precompiled header of this target (manifest `pch`).\n"
+                                      "#pragma once\n");
+        for (u32 i = 0; hok && i < t->pch.count; i++) {
             const char* hdr = t->pch.data[i];
-            vec_append_str(&h, "#include ");
-            if (hdr[0] == '<') {
-                vec_append_str(&h, hdr);
-            } else {
-                vec_append_str(&h, "\"");
-                vec_append_str(&h, hdr);
-                vec_append_str(&h, "\"");
+            hok = vec_append_str(&h, "#include ");
+            if (hok) {
+                if (hdr[0] == '<') {
+                    hok = vec_append_str(&h, hdr);
+                } else {
+                    hok = vec_append_str(&h, "\"") && vec_append_str(&h, hdr) && vec_append_str(&h, "\"");
+                }
             }
-            vec_append_str(&h, "\n");
+            if (hok) hok = vec_append_str(&h, "\n");
         }
-        if (snprintf(dir, sizeof(dir), "%s\\gen\\%s", m->build, name) >= (int)sizeof(dir) ||
-            snprintf(pch_h, sizeof(pch_h), "%s\\pch.h", dir) >= (int)sizeof(pch_h) ||
-            snprintf(pch_cpp, sizeof(pch_cpp), "%s\\pch.cpp", dir) >= (int)sizeof(pch_cpp) ||
-            snprintf(pch_rel, sizeof(pch_rel), "obj\\%s\\%s.pch", name, name) >= (int)sizeof(pch_rel)) {
+        if (!hok) {
+            vec_free(&h);
+            ok = mf_fail_plain(m, "out of memory");
+        } else if (snprintf(dir, sizeof(dir), "%s\\gen\\%s", m->build, name) >= (int)sizeof(dir) ||
+                   snprintf(pch_h, sizeof(pch_h), "%s\\pch.h", dir) >= (int)sizeof(pch_h) ||
+                   snprintf(pch_cpp, sizeof(pch_cpp), "%s\\pch.cpp", dir) >= (int)sizeof(pch_cpp) ||
+                   snprintf(pch_rel, sizeof(pch_rel), "obj\\%s\\%s.pch", name, name) >= (int)sizeof(pch_rel)) {
             vec_free(&h);
             ok = mf_fail_plain(m, "path too long: %s", dir);
         } else {
-            write_if_changed(pch_h, h.data);
-            write_if_changed(pch_cpp, "// Generated by simpbuild.\n#include \"pch.h\"\n");
+            ok = add_gen_file(L, pch_h, h.data ? h.data : "") &&
+                 add_gen_file(L, pch_cpp, "// Generated by simpbuild.\n#include \"pch.h\"\n");
             vec_free(&h);
             char obj[PATH_CAP];
-            snprintf(obj, sizeof(obj), "obj\\%s\\pch.cpp.obj", name);
-            ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h, &order);
+            if (ok && snprintf(obj, sizeof(obj), "obj\\%s\\pch.cpp.obj", name) >= (int)sizeof(obj))
+                ok = mf_fail_plain(m, "path too long: %s", name);
+            if (ok) ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h, &order);
             if (ok) {
-                vec_push(&objs, mf_strdup(m, obj));
+                const char* obj_dup = mf_strdup(m, obj);
                 char pch_abs[PATH_CAP];
-                abs_in_build(L, pch_rel, pch_abs);
-                pch_out_node = (i32)graph_node(g, pch_abs);
+                if (!obj_dup || !vec_push(&objs, obj_dup)) {
+                    ok = mf_fail_plain(m, "out of memory");
+                } else if (!abs_in_build(L, pch_rel, pch_abs)) {
+                    ok = false;
+                } else {
+                    const u32 pn = graph_node(g, pch_abs);
+                    if (pn == ~0u) ok = mf_fail_plain(m, "out of memory");
+                    else pch_out_node = (i32)pn;
+                }
             }
         }
         t = &m->targets.data[ti];
@@ -458,7 +592,10 @@ static bool lower_target(Lower* L, u32 ti) {
                               use_pch ? pch_h : nullptr, &order);
         }
         t = &m->targets.data[ti];
-        vec_push(&objs, mf_strdup(m, obj));
+        if (ok) {
+            const char* obj_dup = mf_strdup(m, obj);
+            if (!obj_dup || !vec_push(&objs, obj_dup)) ok = mf_fail_plain(m, "out of memory");
+        }
     }
     compile_reqs_free(&reqs);
     if (!ok) {
@@ -469,7 +606,7 @@ static bool lower_target(Lower* L, u32 ti) {
 
     // lib / link.
     const char* out_path = t->out_path;
-    char out_file[PATH_CAP], rsp_path[PATH_CAP], desc[300];
+    char out_file[PATH_CAP], rsp_path[PATH_CAP], desc[300] = "";
     const char* slash = strrchr(out_path, '\\');
     str_copy(out_file, sizeof(out_file), slash ? slash + 1 : out_path);
     if (snprintf(rsp_path, sizeof(rsp_path), "%s\\rsp\\%s.rsp", m->build, out_file) >= (int)sizeof(rsp_path)) {
@@ -478,18 +615,26 @@ static bool lower_target(Lower* L, u32 ti) {
         return mf_fail_plain(m, "path too long: %s", out_file);
     }
     Vec<char> rsp = {};
-    vec_append(&rsp, "", 0);
-    for (u32 i = 0; i < objs.count; i++) rsp_line(&rsp, objs.data[i]);
+    ok = vec_append(&rsp, "", 0);
+    for (u32 i = 0; ok && i < objs.count; i++) ok = rsp_line(&rsp, objs.data[i]);
+    if (!ok) mf_fail_plain(m, "out of memory");
     Cmd c = {};
     Vec<u32> ins = {}, implicit = {}, outs = {};
-    for (u32 i = 0; i < objs.count; i++) {
+    for (u32 i = 0; ok && i < objs.count; i++) {
         char a[PATH_CAP];
-        abs_in_build(L, objs.data[i], a);
-        vec_push(&ins, graph_node(g, a));
+        if (!abs_in_build(L, objs.data[i], a)) {
+            ok = false;
+            break;
+        }
+        const u32 id = graph_node(g, a);
+        if (id == ~0u || !vec_push(&ins, id)) ok = mf_fail_plain(m, "out of memory");
     }
-    vec_push(&outs, graph_node(g, out_path));
-    u8 kind;
-    if (t->kind == TK_LIB) {
+    if (ok) {
+        const u32 on = graph_node(g, out_path);
+        if (on == ~0u || !vec_push(&outs, on)) ok = mf_fail_plain(m, "out of memory");
+    }
+    u8 kind = EDGE_LIB;
+    if (ok && t->kind == TK_LIB) {
         kind = EDGE_LIB;
         arg(&c, L->llvm_lib);
         arg(&c, "/nologo");
@@ -497,83 +642,114 @@ static bool lower_target(Lower* L, u32 ti) {
         argf(&c, "/out:%s", out_file);
         argf(&c, "@%s", rsp_path);
         snprintf(desc, sizeof(desc), "LIB %s", out_file);
-    } else {
+        ok = cmd_check(L, &c);
+    } else if (ok) {
         kind = EDGE_LINK;
         LinkReqs lr;
-        mf_link_reqs(m, ti, &lr);
-        t = &m->targets.data[ti];
-        const Target* cfg = config_block(m);
-        char base[PATH_CAP];
-        str_copy(base, sizeof(base), out_file);
-        char* dot = strrchr(base, '.');
-        if (dot) *dot = 0;
-        arg(&c, L->lld_link);
-        arg(&c, "/nologo");
-        argf(&c, "@%s", rsp_path);
-        argf(&c, "/out:%s", out_file);
-        argf(&c, "/pdb:%s.pdb", base);
-        if (t->kind == TK_DLL) {
-            arg(&c, "/dll");
-            argf(&c, "/implib:%s.lib", base);
-            char implib[PATH_CAP];
-            snprintf(implib, sizeof(implib), "%s\\%s.lib", m->build, base);
-            vec_push(&outs, graph_node(g, implib));
-        } else {
-            arg(&c, t->windows ? "/subsystem:windows" : "/subsystem:console");
-        }
-        argf(&c, "/PDBSOURCEPATH:%s", m->root);
-        arg(&c, "/machine:x64");
-        if (is_debug(m)) {
-            arg(&c, "/debug");
-            arg(&c, "/INCREMENTAL");
-        } else if (is_release(m)) {
-            arg(&c, "/INCREMENTAL:NO");
-        }
-        Vec<const char*> ldflags = {};
-        if (cfg)
-            for (u32 i = 0; i < cfg->ldflags.count; i++) push_unique(&ldflags, cfg->ldflags.data[i].s);
-        for (u32 i = 0; i < lr.ldflags.count; i++) push_unique(&ldflags, lr.ldflags.data[i]);
-        // CMake (vs_link_exe) embeds the default manifest unless the target says /MANIFEST:NO.
-        if (!has_manifest_flag(&ldflags)) arg(&c, "/MANIFEST:EMBED");
-        for (u32 i = 0; i < ldflags.count; i++) arg(&c, ldflags.data[i]);
-        for (u32 i = 0; i < lr.libs.count; i++) {
-            const Target* lib = &m->targets.data[lr.libs.data[i]];
-            char lib_path[PATH_CAP], lib_rel[PATH_CAP];
-            if (lib->kind == TK_DLL) {
-                str_copy(lib_path, sizeof(lib_path), lib->out_path);
-                char* d = strrchr(lib_path, '.');
-                if (d) str_copy(d, (u32)(sizeof(lib_path) - (d - lib_path)), ".lib");
+        ok = mf_link_reqs(m, ti, &lr);
+        if (ok) {
+            t = &m->targets.data[ti];
+            const Target* cfg = config_block(m);
+            char base[PATH_CAP];
+            str_copy(base, sizeof(base), out_file);
+            char* dot = strrchr(base, '.');
+            if (dot) *dot = 0;
+            arg(&c, L->lld_link);
+            arg(&c, "/nologo");
+            argf(&c, "@%s", rsp_path);
+            argf(&c, "/out:%s", out_file);
+            argf(&c, "/pdb:%s.pdb", base);
+            if (t->kind == TK_DLL) {
+                arg(&c, "/dll");
+                argf(&c, "/implib:%s.lib", base);
+                char implib[PATH_CAP];
+                if (snprintf(implib, sizeof(implib), "%s\\%s.lib", m->build, base) >= (int)sizeof(implib)) {
+                    ok = mf_fail_plain(m, "path too long: %s", base);
+                } else {
+                    const u32 imp_node = graph_node(g, implib);
+                    if (imp_node == ~0u || !vec_push(&outs, imp_node)) ok = mf_fail_plain(m, "out of memory");
+                }
             } else {
-                str_copy(lib_path, sizeof(lib_path), lib->out_path);
+                arg(&c, t->windows ? "/subsystem:windows" : "/subsystem:console");
             }
-            if (!rel_path(lib_path, m->build, lib_rel, sizeof(lib_rel))) str_copy(lib_rel, sizeof(lib_rel), lib_path);
-            arg(&c, lib_rel);
-            vec_push(&implicit, graph_node(g, lib_path));
+            argf(&c, "/PDBSOURCEPATH:%s", m->root);
+            arg(&c, "/machine:x64");
+            if (is_debug(m)) {
+                arg(&c, "/debug");
+                arg(&c, "/INCREMENTAL");
+            } else if (is_release(m)) {
+                arg(&c, "/INCREMENTAL:NO");
+            }
+            Vec<const char*> ldflags = {};
+            if (cfg)
+                for (u32 i = 0; ok && i < cfg->ldflags.count; i++)
+                    if (!push_unique(&ldflags, cfg->ldflags.data[i].s)) ok = mf_fail_plain(m, "out of memory");
+            for (u32 i = 0; ok && i < lr.ldflags.count; i++)
+                if (!push_unique(&ldflags, lr.ldflags.data[i])) ok = mf_fail_plain(m, "out of memory");
+            // CMake (vs_link_exe) embeds the default manifest unless the target says /MANIFEST:NO.
+            if (ok && !has_manifest_flag(&ldflags)) arg(&c, "/MANIFEST:EMBED");
+            for (u32 i = 0; ok && i < ldflags.count; i++) arg(&c, ldflags.data[i]);
+            for (u32 i = 0; ok && i < lr.libs.count; i++) {
+                const Target* lib = &m->targets.data[lr.libs.data[i]];
+                char lib_path[PATH_CAP], lib_rel[PATH_CAP];
+                if (lib->kind == TK_DLL) {
+                    str_copy(lib_path, sizeof(lib_path), lib->out_path);
+                    char* d = strrchr(lib_path, '.');
+                    if (d) str_copy(d, (u32)(sizeof(lib_path) - (d - lib_path)), ".lib");
+                } else {
+                    str_copy(lib_path, sizeof(lib_path), lib->out_path);
+                }
+                if (!rel_path(lib_path, m->build, lib_rel, sizeof(lib_rel))) str_copy(lib_rel, sizeof(lib_rel), lib_path);
+                // Prefix relative .lib paths with ".\" so lld-link never treats them as @rsp or -flags.
+                if (!path_is_absolute(lib_rel) && !str_starts_with(lib_rel, ".\\") && !str_starts_with(lib_rel, "..\\"))
+                    argf(&c, ".\\%s", lib_rel);
+                else
+                    arg(&c, lib_rel);
+                const u32 ln = graph_node(g, lib_path);
+                if (ln == ~0u || !vec_push(&implicit, ln)) ok = mf_fail_plain(m, "out of memory");
+            }
+            Vec<const char*> syslibs = {};
+            for (u32 i = 0; ok && i < lr.syslibs.count; i++)
+                if (!push_unique(&syslibs, lr.syslibs.data[i])) ok = mf_fail_plain(m, "out of memory");
+            if (cfg)
+                for (u32 i = 0; ok && i < cfg->syslibs.count; i++)
+                    if (!push_unique(&syslibs, cfg->syslibs.data[i].s)) ok = mf_fail_plain(m, "out of memory");
+            for (const char* s : DEFAULT_SYSLIBS)
+                if (ok && !push_unique(&syslibs, s)) ok = mf_fail_plain(m, "out of memory");
+            for (u32 i = 0; ok && i < syslibs.count; i++) arg(&c, syslibs.data[i]);
+            vec_free(&ldflags);
+            vec_free(&syslibs);
+            link_reqs_free(&lr);
+            snprintf(desc, sizeof(desc), "LINK %s", out_file);
+            if (ok) ok = cmd_check(L, &c);
         }
-        Vec<const char*> syslibs = {};
-        for (u32 i = 0; i < lr.syslibs.count; i++) push_unique(&syslibs, lr.syslibs.data[i]);
-        if (cfg)
-            for (u32 i = 0; i < cfg->syslibs.count; i++) push_unique(&syslibs, cfg->syslibs.data[i].s);
-        for (const char* s : DEFAULT_SYSLIBS) push_unique(&syslibs, s);
-        for (u32 i = 0; i < syslibs.count; i++) arg(&c, syslibs.data[i]);
-        vec_free(&ldflags);
-        vec_free(&syslibs);
-        link_reqs_free(&lr);
-        snprintf(desc, sizeof(desc), "LINK %s", out_file);
     }
-    Edge* e = graph_add_edge(g, kind);
-    const u32 ei = g->edges.count - 1;
-    e->desc = heap_dup(desc);
-    e->cmdline = heap_dup(c.v.data);
-    e->cwd = heap_dup(m->build);
-    e->rspfile = heap_dup(rsp_path);
-    e->rsp = heap_dup(rsp.data);
-    e->ins = ins;
-    e->implicit = implicit;
-    e->outs = outs;
-    for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
-    ok = finish_edge(L, ei);
-    if (ok && !t->manual) vec_push(&g->defaults, g->edges.data[ei].outs.data[0]);
+    Edge* e = ok ? graph_add_edge(g, kind) : nullptr;
+    if (!e) {
+        if (ok) ok = mf_fail_plain(m, "out of memory");
+        vec_free(&ins);
+        vec_free(&implicit);
+        vec_free(&outs);
+    } else {
+        const u32 ei = g->edges.count - 1;
+        e->desc = heap_dup(desc);
+        e->cmdline = heap_dup(c.v.data);
+        e->cwd = heap_dup(m->build);
+        e->rspfile = heap_dup(rsp_path);
+        e->rsp = heap_dup(rsp.data);
+        e->ins = ins;
+        e->implicit = implicit;
+        e->outs = outs;
+        ok = e->desc && e->cmdline && e->cwd && e->rspfile && e->rsp;
+        for (u32 i = 0; ok && i < order.count; i++) ok = vec_push(&e->order_only, order.data[i]);
+        if (!ok) {
+            mf_fail_plain(m, "out of memory");
+        } else {
+            ok = finish_edge(L, ei);
+            if (ok && !t->manual && !vec_push(&g->defaults, g->edges.data[ei].outs.data[0]))
+                ok = mf_fail_plain(m, "out of memory");
+        }
+    }
     vec_free(&c.v);
     vec_free(&rsp);
     vec_free(&objs);
@@ -593,9 +769,12 @@ bool mf_lower(Mf* m, Graph* g) {
         if (t->kind == TK_FLAGS || !t->live) continue;
         if (!lower_target(&L, i)) return false;
         t = &m->targets.data[i];
-        const char* n = t->name;
-        vec_push(&g->target_names, heap_dup(n));
-        vec_push(&g->target_nodes, graph_node(g, t->out_path));
+        char* ndup = heap_dup(t->name);
+        const u32 tn = graph_node(g, t->out_path);
+        if (!ndup || tn == ~0u || !vec_push(&g->target_names, ndup) || !vec_push(&g->target_nodes, tn)) {
+            if (ndup && (!g->target_names.count || g->target_names.data[g->target_names.count - 1] != ndup)) free(ndup);
+            return mf_fail_plain(m, "out of memory");
+        }
     }
     return true;
 }
@@ -617,6 +796,7 @@ bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
     if (!file[0] || !path_is_absolute(file)) ok = mf_fail_plain(&m, "%s: the manifest path must be absolute", o->file);
     const char* cfg = o->config && o->config[0] ? o->config : "debug";
     if (ok && str_copy(m.config, sizeof(m.config), cfg) != strlen(cfg)) ok = mf_fail_plain(&m, "config name too long");
+    if (ok && !mf_valid_name(m.config)) ok = mf_fail_plain(&m, "bad config name '%s'", m.config);
     if (ok) {
         if (o->source_root && o->source_root[0])
             path_absolute(o->source_root, nullptr, m.root, sizeof(m.root));
@@ -644,8 +824,14 @@ bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
         str_copy(g->root, sizeof(g->root), m.root);
         str_copy(g->build_dir, sizeof(g->build_dir), m.build);
         str_copy(g->config, sizeof(g->config), m.config);
-        for (u32 i = 0; i < m.files.count; i++) vec_push(&g->manifest_files, heap_dup(m.files.data[i].path));
-        ok = mf_lower(&m, g);
+        for (u32 i = 0; ok && i < m.files.count; i++) {
+            char* fdup = heap_dup(m.files.data[i].path);
+            if (!fdup || !vec_push(&g->manifest_files, fdup)) {
+                free(fdup);
+                ok = mf_fail_plain(&m, "out of memory");
+            }
+        }
+        if (ok) ok = mf_lower(&m, g);
     }
     if (ok) ok = graph_check(g, err, cap);
     mf_free(&m);

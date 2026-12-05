@@ -589,5 +589,195 @@ TEST(test_os_files, "os: temp_path, file_read, file_stat") {
     CHECK(!file_stat(t, &m, &s));                   // a directory
     write_file(b, "");
     CHECK(file_read(b, &v) && v.count == 0 && v.data && v.data[0] == 0);
+    // file_read_capped enforces max_bytes before reading.
+    write_file(a, "0123456789");
+    CHECK(file_read_capped(a, 10, &v) && v.count == 10 && !strcmp(v.data, "0123456789"));
+    CHECK(!file_read_capped(a, 9, &v) && v.count == 0);
     vec_free(&v);
+
+    // os_user_sid and os_owner_sd.
+    char sid[128];
+    CHECK(os_user_sid(sid, sizeof(sid)) && strncmp(sid, "S-1-", 4) == 0);
+    void* sd = nullptr;
+    CHECK(os_owner_sd(&sd) && sd != nullptr);
+    os_free_sd(sd);
+}
+
+TEST(test_os_identity_content, "os: file_identity_content hashes content even without root") {
+    char t[CAP], base[CAP], p[CAP];
+    test_temp_path8("idc", t, sizeof(t));
+    mkdirs(t);
+    CHECK(path_long(t, base, sizeof(base)));
+    snprintf(p, sizeof(p), "%s\\main.cpp", base);
+    write_file(p, "const char* d = __DATE__;\n");
+    const u64 old = now_filetime() - 10ull * 60 * 10000000;
+    set_mtime(p, old);
+
+    IdCtx c;
+    id_init(&c, nullptr, 0);
+    Digest ds = {}, dc = {}, ds2 = {}, dc2 = {};
+    u32 fs = 0, fc = 0, fs2 = 0, fc2 = 0;
+    CHECK(file_identity(&c, p, &ds, &fs) && fs == 0);
+    CHECK(file_identity_content(&c, p, &dc, &fc));
+    CHECKF(fc == (ID_CONTENT | ID_TIME_MACRO), "%u", fc);
+    CHECK(!digest_eq(ds, dc));
+    // Stat and content memos stay separate and do not clobber each other.
+    CHECK(file_identity(&c, p, &ds2, &fs2) && fs2 == 0 && digest_eq(ds, ds2));
+    CHECK(file_identity_content(&c, p, &dc2, &fc2) && fc2 == fc && digest_eq(dc, dc2));
+    id_free(&c);
+}
+
+TEST(test_os_exec_hardening, "os: find_program and run_inherit reject scripts and CWD hijacking") {
+    char t[CAP], base[CAP], bat[CAP], cmdf[CAP], out[CAP], err[512];
+    test_temp_path8("exechard", t, sizeof(t));
+    mkdirs(t);
+    CHECK(path_long(t, base, sizeof(base)));
+    snprintf(bat, sizeof(bat), "%s\\evil.bat", base);
+    snprintf(cmdf, sizeof(cmdf), "%s\\evil.cmd", base);
+    write_file(bat, "@echo PWNED\r\n@exit /b 42\r\n");
+    write_file(cmdf, "@echo PWNED\r\n@exit /b 42\r\n");
+
+    char bat_dot[CAP], cmd_sp[CAP];
+    snprintf(bat_dot, sizeof(bat_dot), "%s.", bat);
+    snprintf(cmd_sp, sizeof(cmd_sp), "%s ", cmdf);
+
+    // find_program rejects scripts, trailing dots/spaces, UNC, and device paths.
+    CHECK(!find_program(bat, out, sizeof(out)));
+    CHECK(!find_program(cmdf, out, sizeof(out)));
+    CHECK(!find_program(bat_dot, out, sizeof(out)));
+    CHECK(!find_program(cmd_sp, out, sizeof(out)));
+    CHECK(!find_program("\\\\localhost\\c$\\Windows\\System32\\cmd.exe", out, sizeof(out)));
+    CHECK(!find_program("\\\\.\\C:\\Windows\\System32\\cmd.exe", out, sizeof(out)));
+
+    // run_inherit and run_capture reject scripts, trailing dots/spaces, UNC, and device paths.
+    i32 code = 0;
+    RunResult r = {};
+    char line[CAP + 32];
+    snprintf(line, sizeof(line), "\"%s\"", bat);
+    CHECK(!run_inherit(line, nullptr, &code, err, sizeof(err)) && err[0]);
+    CHECK(!run_capture(line, nullptr, &r, err, sizeof(err)) && err[0]);
+    run_result_free(&r);
+    snprintf(line, sizeof(line), "\"%s\"", cmdf);
+    CHECK(!run_inherit(line, nullptr, &code, err, sizeof(err)) && err[0]);
+    snprintf(line, sizeof(line), "\"%s\"", bat_dot);
+    CHECK(!run_inherit(line, nullptr, &code, err, sizeof(err)) && err[0]);
+    snprintf(line, sizeof(line), "\"%s\"", cmd_sp);
+    CHECK(!run_inherit(line, nullptr, &code, err, sizeof(err)) && err[0]);
+    CHECK(!run_inherit(".\\evil.bat", base, &code, err, sizeof(err)) && err[0]);
+    CHECK(!run_inherit("\\\\localhost\\c$\\Windows\\System32\\cmd.exe /c exit 0", nullptr, &code, err, sizeof(err)));
+    CHECK(!run_inherit("\\\\.\\C:\\Windows\\System32\\cmd.exe /c exit 0", nullptr, &code, err, sizeof(err)));
+
+    // CWD hijacking: a planted cmd.exe or bare exe in the process CWD must never be executed.
+    char fake_cmd[CAP], fake_bare[CAP];
+    snprintf(fake_cmd, sizeof(fake_cmd), "%s\\cmd.exe", base);
+    snprintf(fake_bare, sizeof(fake_bare), "%s\\sb-cwd-only-test.exe", base);
+    write_file(fake_cmd, "not a valid PE");
+    write_file(fake_bare, "not a valid PE");
+    wchar_t old_cwd[CAP], wbase[CAP];
+    const DWORD old_n = GetCurrentDirectoryW(CAP, old_cwd);
+    if (old_n > 0 && old_n < CAP && wide_from_utf8(wbase, CAP, base) && SetCurrentDirectoryW(wbase)) {
+        CHECKF(run_inherit("cmd.exe /c exit 9", nullptr, &code, err, sizeof(err)) && code == 9, "%s (%d)", err, code);
+        CHECK(!run_inherit("sb-cwd-only-test.exe", nullptr, &code, err, sizeof(err)) && err[0]);
+        SetCurrentDirectoryW(old_cwd);
+    }
+}
+
+TEST(test_os_tc_load_hardening, "os: tc_load rejects m==0, UNC, device, zero digest, oversized") {
+    char cl[CAP];
+    if (!find_program("clang-cl", cl, sizeof(cl))) {
+        printf("    clang-cl not on PATH: skipped\n");
+        return;
+    }
+    char store[CAP], err[512];
+    test_temp_path8("tchard", store, sizeof(store));
+    Digest a = {}, b = {};
+    CHECKF(toolchain_fingerprint(store, cl, &a, err, sizeof(err)), "%s", err);
+
+    // Find the cached tc file.
+    char pattern[CAP], file[CAP] = "";
+    snprintf(pattern, sizeof(pattern), "%s\\tc\\*", store);
+    wchar_t wp[CAP];
+    wide_from_utf8(wp, CAP, pattern);
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(wp, &fd);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == L'.') continue;
+            char name[300];
+            utf8_from_wide(name, sizeof(name), fd.cFileName);
+            snprintf(file, sizeof(file), "%s\\tc\\%s", store, name);
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    CHECK(file[0] != 0);
+    if (!file[0]) return;
+
+    char hex[65], bad[512];
+    digest_hex(a, hex);
+    u32 expected_runs = g_tc_runs;
+
+    // m == 0
+    snprintf(bad, sizeof(bad), "%s\n0 C:\\Windows\n", hex);
+    CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
+    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECKF(g_tc_runs == ++expected_runs, "m==0 was accepted");
+
+    // UNC directory
+    snprintf(bad, sizeof(bad), "%s\n12345 \\\\server\\share\\inc\n", hex);
+    CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
+    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECKF(g_tc_runs == ++expected_runs, "UNC dir was accepted");
+
+    // Device path
+    snprintf(bad, sizeof(bad), "%s\n12345 \\\\.\\C:\\Windows\n", hex);
+    CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
+    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECKF(g_tc_runs == ++expected_runs, "device dir was accepted");
+
+    // Zero digest
+    u64 win_mtime = 0;
+    wchar_t ww[] = L"C:\\Windows";
+    WIN32_FILE_ATTRIBUTE_DATA wa = {};
+    if (GetFileAttributesExW(ww, GetFileExInfoStandard, &wa))
+        win_mtime = (u64)wa.ftLastWriteTime.dwHighDateTime << 32 | wa.ftLastWriteTime.dwLowDateTime;
+    snprintf(bad, sizeof(bad), "0000000000000000000000000000000000000000000000000000000000000000\n%llu C:\\Windows\n",
+             (unsigned long long)(win_mtime ? win_mtime : 1));
+    CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
+    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECKF(g_tc_runs == ++expected_runs, "zero digest was accepted");
+
+    // Embedded NUL
+    u32 n = (u32)snprintf(bad, sizeof(bad), "%s\n%llu C:\\Windows\n", hex,
+                          (unsigned long long)(win_mtime ? win_mtime : 1));
+    bad[n - 2] = 0;
+    CHECK(file_write_atomic_ex(file, bad, n, 0, nullptr, 0));
+    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECKF(g_tc_runs == ++expected_runs, "embedded NUL was accepted");
+
+    // Oversized (> 256 KiB)
+    const u32 big_len = 260 * 1024;
+    char* big = (char*)malloc(big_len);
+    CHECK(big != nullptr);
+    if (big) {
+        memset(big, 'a', big_len);
+        memcpy(big, hex, 64);
+        big[64] = '\n';
+        CHECK(file_write_atomic_ex(file, big, big_len, 0, nullptr, 0));
+        free(big);
+        CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+        CHECKF(g_tc_runs == ++expected_runs, "oversized tc file was accepted");
+    }
+}
+
+TEST(test_os_slot_name_validation, "os: invalid SIMPBUILD_SLOT_NAME falls back safely") {
+    EnvKeep k1("SIMPBUILD_SLOT_NAME"), k2("SIMPBUILD_JOBS");
+    env_set("SIMPBUILD_JOBS", "1");
+    env_set("SIMPBUILD_SLOT_NAME", "..\\Global\\evil");
+    Slot s = {};
+    CHECK(slot_acquire(&s, 2000));
+    slot_release(&s);
+    env_set("SIMPBUILD_SLOT_NAME", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    CHECK(slot_acquire(&s, 2000));
+    slot_release(&s);
 }

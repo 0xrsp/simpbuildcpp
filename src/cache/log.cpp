@@ -11,16 +11,30 @@ u64 g_log_rotate_bytes = 8 * 1024 * 1024;
 
 namespace {
 constexpr u32 DETAIL_MAX = 300;
-constexpr u32 LOG_READ_MAX = 256 * 1024 * 1024;
+constexpr u32 LOG_READ_MAX = 32 * 1024 * 1024;
 const char* const EVENT_NAMES[EV_COUNT] = { "hit", "miss", "passthrough", "error", "nostore", "run", "prewarm" };
 }   // namespace
 
 const char* event_name(u8 ev) { return ev < EV_COUNT ? EVENT_NAMES[ev] : "unknown"; }
 
+static bool is_reparse_point_w(const wchar_t* w) {
+    DWORD a = GetFileAttributesW(w);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
 static HANDLE open_log(const wchar_t* w, bool with_delete) {
     DWORD access = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | (with_delete ? DELETE : 0);
-    return CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                       FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    FILE_ATTRIBUTE_TAG_INFO info = {};
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) ||
+        (info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        CloseHandle(h);
+        SetLastError(ERROR_REPARSE_TAG_INVALID);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
 }
 
 void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
@@ -43,19 +57,23 @@ void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
     }
     line[len++] = '\n';
 
-    char p8[PATH_CAP], p1[PATH_CAP];
-    wchar_t w[WCAP], w1[WCAP];
+    char p8[PATH_CAP], p1[PATH_CAP], log_dir[PATH_CAP];
+    wchar_t w[WCAP], w1[WCAP], wroot[WCAP], wdir[WCAP];
+    store_path(s, log_dir, sizeof(log_dir), "log");
     store_path(s, p8, sizeof(p8), "log\\events.log");
     store_path(s, p1, sizeof(p1), "log\\events.1.log");
-    if (!p8[0] || !p1[0] || !to_wide(p8, w) || !fs_wide(p1, w1, WCAP)) return;
+    if (!log_dir[0] || !p8[0] || !p1[0] || !to_wide(s->dir, wroot) || !to_wide(log_dir, wdir) || !to_wide(p8, w) ||
+        !fs_wide(p1, w1, WCAP))
+        return;
+    if (is_reparse_point_w(wroot) || is_reparse_point_w(wdir)) return;
     bool with_delete = true;
     HANDLE h = open_log(w, true);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
+        if (e == ERROR_REPARSE_TAG_INVALID) return;
         if (e == ERROR_PATH_NOT_FOUND) {
-            char dir[PATH_CAP];
-            store_path(s, dir, sizeof(dir), "log");
-            dir_create_all(dir);
+            dir_create_all(log_dir);
+            if (is_reparse_point_w(wdir)) return;
         } else if (e == ERROR_ACCESS_DENIED) {
             with_delete = false;
         }

@@ -17,7 +17,18 @@ namespace sb {
 namespace {
 
 constexpr u64 FILETIME_PER_SEC = 10000000ull;
-const char* const KEY_ENV[] = {"CL", "_CL_", "CCC_OVERRIDE_OPTIONS"};
+const char* const KEY_ENV[] = {"CL", "_CL_", "CCC_OVERRIDE_OPTIONS", "SOURCE_DATE_EPOCH"};
+const char* const PASSTHROUGH_ENV[] = {
+    "CL",
+    "_CL_",
+    "CCC_OVERRIDE_OPTIONS",
+    "CC_PRINT_HEADERS",
+    "CC_PRINT_HEADERS_FORMAT",
+    "CC_PRINT_OPTIONS",
+    "CC_PRINT_OPTIONS_FILE",
+    "CC_LOG_DIAGNOSTICS",
+    "CC_LOG_DIAGNOSTICS_FILE",
+};
 
 struct Cc {
     u64 t0;
@@ -82,24 +93,50 @@ PRINTF_FMT(4, 5) bool fail(Cc* c, char* why, u32 cap, const char* fmt, ...) {
     return false;
 }
 
+bool is_clang_cl_basename(const char* prog) {
+    if (!prog || !*prog) return false;
+    const char* base = prog;
+    for (const char* p = prog; *p; p++)
+        if (is_sep(*p) || (*p == ':' && p == prog + 1)) base = p + 1;
+    return str_ieq(base, "clang-cl") || str_ieq(base, "clang-cl.exe");
+}
+
+bool check_passthrough_env(char* why, u32 cap) {
+    for (const char* name : PASSTHROUGH_ENV) {
+        Vec<char> v = {};
+        bool is_set = false;
+        bool ok = cmd_env_vec(name, &v, &is_set);
+        bool blocked = !ok || (is_set && v.count > 0);
+        vec_free(&v);
+        if (blocked) return why_false(why, cap, "env %s is set", name);
+    }
+    return true;
+}
+
 void hash_env(Hasher* h, const char* name) {
-    char v[4096];
+    Vec<char> v = {};
+    bool is_set = false;
     hasher_str(h, name);
-    bool set = cmd_env(name, v, sizeof(v));
-    hasher_u64(h, set ? 1 : 0);
-    hasher_str(h, set ? v : "");
+    if (!cmd_env_vec(name, &v, &is_set)) {
+        h->ok = false;
+        vec_free(&v);
+        return;
+    }
+    hasher_u64(h, is_set ? 1 : 0);
+    hasher_str_n(h, is_set && v.data ? v.data : "", is_set ? v.count : 0);
+    vec_free(&v);
 }
 
 // `text` with the root replaced by ROOT_TOKEN (no root: as is), appended to *out.
-void normalize_text(const Cc* c, Vec<char>* out, const char* text, u32 len) {
+bool normalize_text(const Cc* c, Vec<char>* out, const char* text, u32 len) {
     if (c->has_root)
-        text_replace_path(out, text, len, c->root_sp, ROOT_TOKEN);
-    else
-        vec_append(out, text, len);
+        return text_replace_path(out, text, len, c->root_sp, ROOT_TOKEN);
+    return vec_append(out, text, len);
 }
 
 // Recorded dependency path -> absolute path to check now. False when it can't name a file here.
 bool expand_dep(const Cc* c, const char* rec, char* out, u32 cap) {
+    if (!rec || !rec[0] || path_has_ctrl(rec) || path_is_network(rec) || path_is_device(rec)) return false;
     u32 tl = (u32)strlen(ROOT_TOKEN);
     if (strncmp(rec, ROOT_TOKEN, tl) == 0) {
         if (!c->has_root) return false;
@@ -108,10 +145,14 @@ bool expand_dep(const Cc* c, const char* rec, char* out, u32 cap) {
         int n = snprintf(out, cap, "%s%s", c->root, rest);
         if (n < 0 || (u32)n >= cap) return false;
         path_normalize(out);
+        if (path_is_network(out) || path_is_device(out) || !path_under(out, c->root, nullptr)) return false;
         return true;
     }
     if (!path_is_absolute(rec)) return false;
-    if (str_copy(out, cap, rec) + 1 >= cap) return false;
+    if (strlen(rec) >= cap) return false;
+    str_copy(out, cap, rec);
+    path_normalize(out);
+    if (path_is_network(out) || path_is_device(out)) return false;
     return true;
 }
 
@@ -129,13 +170,6 @@ bool record_dep(const Cc* c, const char* abs, char* out, u32 cap) {
 bool write_file_atomic(const char* path, const void* data, u32 len) {
     char err[256];
     return file_write_atomic_ex(path, data, len, ATOMIC_CREATE_DIRS, err, sizeof(err));
-}
-
-// Last-write time = now (CopyFile keeps the cached object's time; Ninja must see the output newer than its inputs).
-void touch_now(const char* path) {
-    u64 ft = now_filetime();
-    u64 unix_ms = (ft - 116444736000000000ull) / 10000ull;
-    file_set_mtime_ms(path, unix_ms);
 }
 
 // ---- simpbuild serve (DESIGN.md §9.3) ---------------------------------------------------------------------------
@@ -198,30 +232,35 @@ bool entry_matches(Cc* c, const ManifestEntry& e) {
     return e.deps.count > 0;
 }
 
-// Gives the caller the cached result: the object is already in place (store_result_get); writes the depfile and
-// replays the output. False = treat as a miss.
+// Gives the caller the cached result: the object is already in place (store_result_get created it with a fresh
+// mtime); writes the depfile and replays the output. False = treat as a miss.
 bool replay(Cc* c, const Vec<char>& text) {
     ResultBlob b;
     if (!blob_decode(text.data, text.count, &b)) return false;
     Vec<char> out = {};
     Vec<char> dep = {};
+    Vec<char> target_esc = {};
     bool ok = true;
     if (c->has_root)
-        text_replace_path(&out, b.output, b.output_len, ROOT_TOKEN, c->root_sp);
+        ok = text_replace_path(&out, b.output, b.output_len, ROOT_TOKEN, c->root_sp);
     else
-        vec_append(&out, b.output, b.output_len);
-    if (!c->has_root && out.data && strstr(out.data, ROOT_TOKEN)) ok = false;
+        ok = vec_append(&out, b.output, b.output_len);
+    if (ok && !c->has_root && out.data && strstr(out.data, ROOT_TOKEN)) ok = false;
     if (ok && c->args.depfile[0]) {
         const char* target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
+        if (c->args.dep_target[0] && c->args.dep_quote) {
+            depfile_escape(&target_esc, target);
+            if (!target_esc.data) ok = false;
+            else target = target_esc.data;
+        }
         char dep_abs[PATH_CAP];
         path_absolute(c->args.depfile, c->cwd, dep_abs, sizeof(dep_abs));
-        ok = depfile_from_deps(&dep, target, b.deps, b.deps_len, c->has_root ? c->root_sp : nullptr) &&
+        ok = ok && dep_abs[0] &&
+             depfile_from_deps(&dep, target, b.deps, b.deps_len, c->has_root ? c->root_sp : nullptr) &&
              write_file_atomic(dep_abs, dep.data, dep.count);
     }
-    if (ok) {
-        touch_now(c->obj_abs);
-        if (out.count) out_write(out.data, out.count);
-    }
+    if (ok && out.count) out_write(out.data, out.count);
+    vec_free(&target_esc);
     vec_free(&out);
     vec_free(&dep);
     return ok;
@@ -236,10 +275,12 @@ bool try_hit(Cc* c) {
             if (!entry_matches(c, e)) continue;
             Vec<char> text = {};
             char err[512] = "";
-            if (store_result_get(&c->store, e.result, c->obj_abs, &text, err, sizeof(err)))
+            if (store_result_get(&c->store, e.result, c->obj_abs, &text, err, sizeof(err))) {
                 hit = replay(c, text);
-            else if (err[0])
+                if (!hit) file_delete(c->obj_abs);
+            } else if (err[0]) {
                 log_event(c, EV_ERROR, err);
+            }
             if (hit) rec_deps_from_entry(c, e);
             vec_free(&text);
         }
@@ -250,34 +291,61 @@ bool try_hit(Cc* c) {
 
 // ---- PCH (DESIGN.md §9.2) -------------------------------------------------------------------------------------
 
-// /Yu: the digest in the .pch's sidecar. False (`why` set) when there is no usable one: the compile passes through.
-bool pch_key_read(Cc* c, Digest* out, char* why, u32 cap) {
-    u64 pch_mtime = 0, key_mtime = 0, size = 0;
-    if (!file_stat(c->pch_abs, &pch_mtime, &size)) return why_false(why, cap, "PCH not found: %s", c->pch_abs);
-    if (!file_stat(c->pch_key, &key_mtime, &size) || key_mtime < pch_mtime || size > 66)
-        return why_false(why, cap, "pch without simpbuild key");
-    char text[80];
-    const u32 n = file_read_head(c->pch_key, text, sizeof(text));
-    char hex[65];
-    if (n == ~0u || n < 64 || (n > 64 && strcmp(text + 64, "\n") != 0 && strcmp(text + 64, "\r\n") != 0))
-        return why_false(why, cap, "pch without simpbuild key");
-    memcpy(hex, text, 64);
-    hex[64] = 0;
-    if (!digest_parse(hex, out) || digest_is_zero(*out)) return why_false(why, cap, "pch without simpbuild key");
+bool parse_u64_exact(const char* s, u32 len, u32* pos, u64* out) {
+    u32 i = *pos;
+    if (i >= len || s[i] < '0' || s[i] > '9') return false;
+    u64 v = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        u64 d = (u64)(s[i] - '0');
+        if (v > (0xFFFFFFFFFFFFFFFFull - d) / 10ull) return false;
+        v = v * 10ull + d;
+        i++;
+    }
+    *pos = i;
+    *out = v;
     return true;
 }
 
-// /Yc, after a successful compile: writes the sidecar (temp + rename) once the .pch exists, so its mtime is >= the
-// .pch's. False (`why` set) when it couldn't (later /Yu compiles then pass through).
+// /Yu: the digest in the .pch's sidecar ("<64hex> <pch_size> <pch_mtime>\n"). False (`why` set) when there is no
+// usable one: the compile passes through.
+bool pch_key_read(Cc* c, Digest* out, char* why, u32 cap) {
+    u64 pch_mtime = 0, pch_size = 0, key_mtime = 0, key_size = 0;
+    if (!file_stat(c->pch_abs, &pch_mtime, &pch_size)) return why_false(why, cap, "PCH not found: %s", c->pch_abs);
+    if (!file_stat(c->pch_key, &key_mtime, &key_size) || key_mtime < pch_mtime || key_size < 69 || key_size > 128)
+        return why_false(why, cap, "pch without simpbuild key");
+    char text[132];
+    const u32 n = file_read_head(c->pch_key, text, sizeof(text));
+    if (n == ~0u || n != (u32)key_size || n < 69 || text[64] != ' ' || memchr(text, 0, n) != nullptr)
+        return why_false(why, cap, "pch without simpbuild key");
+    char hex[65];
+    memcpy(hex, text, 64);
+    hex[64] = 0;
+    if (!digest_parse(hex, out) || digest_is_zero(*out)) return why_false(why, cap, "pch without simpbuild key");
+    u32 pos = 65;
+    u64 got_size = 0, got_mtime = 0;
+    if (!parse_u64_exact(text, n, &pos, &got_size) || pos >= n || text[pos] != ' ')
+        return why_false(why, cap, "pch without simpbuild key");
+    pos++;
+    if (!parse_u64_exact(text, n, &pos, &got_mtime) || pos + 1 != n || text[pos] != '\n')
+        return why_false(why, cap, "pch without simpbuild key");
+    if (got_size != pch_size || got_mtime != pch_mtime)
+        return why_false(why, cap, "pch without simpbuild key");
+    return true;
+}
+
+// /Yc, after a successful compile: writes the sidecar (temp + rename) once the .pch exists, binding the key to the
+// .pch's exact size and mtime. False (`why` set) when it couldn't (later /Yu compiles then pass through).
 bool pch_key_write(Cc* c, const Digest& d, char* why, u32 cap) {
-    u64 pch_mtime = 0, key_mtime = 0, size = 0;
-    if (!file_stat(c->pch_abs, &pch_mtime, &size)) return why_false(why, cap, "/Yc: no PCH written");
-    char text[66];
-    digest_hex(d, text);
-    text[64] = '\n';
-    text[65] = 0;
-    if (!write_file_atomic(c->pch_key, text, 65)) return why_false(why, cap, "/Yc: can't write %s", c->pch_key);
-    if (!file_stat(c->pch_key, &key_mtime, &size) || key_mtime < pch_mtime) {
+    u64 pch_mtime = 0, pch_size = 0, key_mtime = 0, key_size = 0;
+    if (!file_stat(c->pch_abs, &pch_mtime, &pch_size)) return why_false(why, cap, "/Yc: no PCH written");
+    char hex[65];
+    digest_hex(d, hex);
+    char text[128];
+    int n = snprintf(text, sizeof(text), "%s %llu %llu\n", hex, (unsigned long long)pch_size,
+                     (unsigned long long)pch_mtime);
+    if (n < 0 || (u32)n >= sizeof(text)) return why_false(why, cap, "/Yc: PCH key format error");
+    if (!write_file_atomic(c->pch_key, text, (u32)n)) return why_false(why, cap, "/Yc: can't write %s", c->pch_key);
+    if (!file_stat(c->pch_key, &key_mtime, &key_size) || key_mtime < pch_mtime) {
         file_delete(c->pch_key);
         return why_false(why, cap, "/Yc: PCH key older than the PCH");
     }
@@ -309,6 +377,7 @@ bool key_hits(Cc* c) {
 // `why` set when the result must not be stored (EV_NOSTORE), true when stored or a store error was logged.
 bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u32 cap) {
     if (c->src_flags & ID_TIME_MACRO) return why_false(why, cap, "__DATE__/__TIME__ in the source");
+    if (c->args.has_time_macro_define) return why_false(why, cap, "__DATE__/__TIME__ in -D define");
     if (c->src_flags & ID_TOO_NEW) return why_false(why, cap, "source modified as the compile started");
     Vec<char> dtext = {};
     if (!file_read(dep_abs, &dtext)) return why_false(why, cap, "depfile not written");
@@ -351,8 +420,11 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
                 strcpy(p, rec);
                 d->path = p;
                 d->id = id;
-                normalize_text(c, &dep_lines, deps.data[i], (u32)strlen(deps.data[i]));
-                vec_append_str(&dep_lines, "\n");
+                if (!normalize_text(c, &dep_lines, deps.data[i], (u32)strlen(deps.data[i])) ||
+                    !vec_append_str(&dep_lines, "\n")) {
+                    snprintf(why, cap, "out of memory");
+                    ok = false;
+                }
             }
         }
     }
@@ -379,11 +451,12 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
     } else if (ok) {
         Vec<char> out_norm = {};
         Vec<char> blob = {};
-        normalize_text(c, &out_norm, rr.output.data ? rr.output.data : "", rr.output.count);
-        blob_encode(&blob, out_norm.data ? out_norm.data : "", out_norm.count, dep_lines.data ? dep_lines.data : "",
-                    dep_lines.count);
+        bool out_ok = normalize_text(c, &out_norm, rr.output.data ? rr.output.data : "", rr.output.count);
+        if (out_ok)
+            blob_encode(&blob, out_norm.data ? out_norm.data : "", out_norm.count,
+                        dep_lines.data ? dep_lines.data : "", dep_lines.count);
         char err[512] = "";
-        if (!blob.data) {
+        if (!out_ok || !blob.data) {
             log_event(c, EV_ERROR, "out of memory");
         } else if (!store_result_put(&c->store, e.result, c->obj_abs, blob.data, blob.count, err, sizeof(err))) {
             log_event(c, EV_ERROR, err[0] ? err : "store_result_put failed");
@@ -402,12 +475,22 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
 // Compiles with the remap flags and a depfile, stores the result when it may. False = couldn't run the compiler
 // (the caller falls back to the command as given).
 bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
+    char prewarm_dir[PATH_CAP] = "";
+    if (c->prewarm) {
+        store_path(&c->store, prewarm_dir, sizeof(prewarm_dir), "tmp");
+        if (!prewarm_dir[0] || !dir_create_all(prewarm_dir))
+            return fail(c, why, cap, "prewarm temp dir");
+    }
     char dep_abs[PATH_CAP];
     char dep_run[PATH_CAP];
     bool temp_dep = !c->args.depfile[0] || c->prewarm;
     if (temp_dep) {
         char dir[PATH_CAP];
-        path_dir_of(dir, sizeof(dir), c->obj_abs);
+        if (c->prewarm) {
+            str_copy(dir, sizeof(dir), prewarm_dir);
+        } else {
+            path_dir_of(dir, sizeof(dir), c->obj_abs);
+        }
         if (!dir[0]) return fail(c, why, cap, "object directory of %s", c->obj_abs);
         temp_path(dep_abs, sizeof(dep_abs), dir, "simpbuild-dep");
         if (!dep_abs[0]) return fail(c, why, cap, "temp depfile path");
@@ -415,14 +498,14 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     } else {
         str_copy(dep_run, sizeof(dep_run), c->args.depfile);
         path_absolute(c->args.depfile, c->cwd, dep_abs, sizeof(dep_abs));
+        if (!dep_abs[0]) return fail(c, why, cap, "depfile path: %s", c->args.depfile);
     }
 
-    // --prewarm: the object goes to a temp file but names the caller's path (S_OBJNAME), as a normal compile would.
+    // --prewarm: the object goes to a temp file in <store.dir>\tmp but names the caller's path (S_OBJNAME),
+    // as a normal compile would.
     char obj_tmp[PATH_CAP] = "";
     if (c->prewarm) {
-        char dir[PATH_CAP];
-        path_dir_of(dir, sizeof(dir), c->obj_abs);
-        if (dir[0]) temp_path(obj_tmp, sizeof(obj_tmp), dir, "simpbuild-prewarm");
+        temp_path(obj_tmp, sizeof(obj_tmp), prewarm_dir, "simpbuild-prewarm");
         if (!obj_tmp[0]) return fail(c, why, cap, "temp object path");
     }
 
@@ -431,6 +514,7 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     rs.object_name = c->prewarm ? c->obj_run : nullptr;
     rs.depfile = dep_run;
     rs.dep_target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
+    rs.dep_quote = c->args.dep_target[0] ? c->args.dep_quote : false;
     rs.root = c->has_root ? c->root_sp : nullptr;
     Vec<char> cmdline = {};
     cc_run_cmdline(&c->args, &rs, &cmdline);
@@ -446,6 +530,7 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     if (!started) {
         run_result_free(&rr);
         if (temp_dep) file_delete(dep_abs);
+        if (obj_tmp[0]) file_delete(obj_tmp);
         return fail(c, why, cap, "can't start the compiler: %s", err);
     }
 
@@ -480,16 +565,22 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
 // why (already logged as EV_ERROR for internal failures).
 bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     char err[512] = "";
+    if (c->prewarm &&
+        (!is_clang_cl_basename(c->argv[0]) || path_is_network(c->argv[0]) || path_is_device(c->argv[0])))
+        return why_false(why, cap, "prewarm: refusing non-compiler %s", c->argv[0]);
     if (!cwd_get(c->cwd, sizeof(c->cwd))) return why_false(why, cap, "can't read the cwd");
+    c->store_ok = store_open(&c->store, nullptr, err, sizeof(err));
+    if (!c->store_ok) return why_false(why, cap, "cache: %s", err);
+    if (!check_passthrough_env(why, cap)) return false;
     c->args_ok = true;
     if (!cc_parse(&c->args, c->argc, c->argv, c->cwd, err, sizeof(err)))
         return why_false(why, cap, "response file: %s", err);
-    c->store_ok = store_open(&c->store, nullptr, err, sizeof(err));
-    if (!c->store_ok) return why_false(why, cap, "cache: %s", err);
     const bool pch_create = c->args.pch == PCH_CREATE;     // compiled under our flags, never cached (§9.2)
     if ((!c->args.cacheable && !pch_create) || c->args.src_index < 0 ||
         (u32)c->args.src_index >= c->args.argv.count)
         return why_false(why, cap, "%s", c->args.why[0] ? c->args.why : "not cacheable");
+    // /Yc rewrites the .pch and its key in the build dir: never from a prewarm (it only ever fills the cache).
+    if (pch_create && c->prewarm) return why_false(why, cap, "prewarm: /Yc writes build outputs");
     if (c->args.pch != PCH_NONE) {
         path_absolute(c->args.pch_path, c->cwd, c->pch_abs, sizeof(c->pch_abs));
         int n = snprintf(c->pch_key, sizeof(c->pch_key), "%s.sbkey", c->pch_abs);
@@ -503,6 +594,8 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     // Root (DESIGN.md §2) and its spelling in this command (§3: the prefix map must match the command's paths).
     if (!(cmd_env("SIMPBUILD_REMAP", err, sizeof(err)) && strcmp(err, "0") == 0))
         c->has_root = root_detect(c->root_opt, c->cwd, c->root, sizeof(c->root));
+    if (c->has_root && (strlen(c->root) <= 3 || strchr(c->root, '=') != nullptr))
+        c->has_root = false;
     if (c->has_root) {
         u32 n = (u32)strlen(c->root);
         while (n > 0 && is_sep(c->root[n - 1])) n--;
@@ -510,10 +603,14 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
             str_copy_n(c->root_sp, sizeof(c->root_sp), src, n);
         else
             str_copy(c->root_sp, sizeof(c->root_sp), c->root);
+        if (strchr(c->root_sp, '=') != nullptr) c->has_root = false;
     }
 
     if (!find_program(c->argv[0], c->compiler, sizeof(c->compiler)))
         return fail(c, why, cap, "compiler not found: %s", c->argv[0]);
+    if (c->prewarm &&
+        (!is_clang_cl_basename(c->compiler) || path_is_network(c->compiler) || path_is_device(c->compiler)))
+        return why_false(why, cap, "prewarm: refusing compiler path %s", c->compiler);
     if (!toolchain_fingerprint(c->store.dir, c->compiler, &c->toolchain, err, sizeof(err)))
         return fail(c, why, cap, "toolchain fingerprint: %s", err);
 
@@ -522,7 +619,7 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     id_init(&c->ids, c->has_root ? c->root : nullptr, now_filetime() - FILETIME_PER_SEC / 10);
     c->ids_ok = true;
     path_absolute(src, c->cwd, c->src_abs, sizeof(c->src_abs));
-    if (!c->src_abs[0] || !file_identity(&c->ids, c->src_abs, &c->src_id, &c->src_flags))
+    if (!c->src_abs[0] || !file_identity_content(&c->ids, c->src_abs, &c->src_id, &c->src_flags))
         return why_false(why, cap, "source not readable: %s", src);
 
     // Object: relative to the cwd when it's under it (an absolute /Fo lands in S_OBJNAME, DESIGN.md §3).
@@ -552,15 +649,14 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     hasher_u64(&h, c->args.lang);
     cc_hash_args(&c->args, c->has_root ? c->root_sp : nullptr, &h);
     Vec<char> src_norm = {};
-    normalize_text(c, &src_norm, src, (u32)strlen(src));
-    hasher_str_n(&h, src_norm.data ? src_norm.data : "", src_norm.count);
+    if (!normalize_text(c, &src_norm, src, (u32)strlen(src)) || !src_norm.data)
+        h.ok = false;
+    else
+        hasher_str_n(&h, src_norm.data, src_norm.count);
     vec_free(&src_norm);
     hasher_digest(&h, c->src_id);
-    // The object path as given: it's written into the object (S_OBJNAME, DESIGN.md §9.1).
-    Vec<char> obj_norm = {};
-    normalize_text(c, &obj_norm, c->args.obj, (u32)strlen(c->args.obj));
-    hasher_str_n(&h, obj_norm.data ? obj_norm.data : "", obj_norm.count);
-    vec_free(&obj_norm);
+    // The object path passed to /Fo: written verbatim into the object (S_OBJNAME, DESIGN.md §9.1).
+    hasher_str(&h, c->obj_run);
     if (c->args.pch == PCH_USE) {       // what the PCH was built from (§9.2)
         Digest pch;
         if (!pch_key_read(c, &pch, why, cap)) return false;
@@ -570,18 +666,17 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     for (const char* name : KEY_ENV) hash_env(&h, name);
     c->key1 = hasher_end(&h);
     if (digest_is_zero(c->key1)) return fail(c, why, cap, "hash failed");
-    // /Yc rewrites the .pch and its key in the build dir: never from a prewarm (it only ever fills the cache).
-    if (pch_create && c->prewarm) return why_false(why, cap, "prewarm: /Yc writes build outputs");
     if (pch_create) return compile(c, exit_code, why, cap);
 
+    const bool has_time_macro = (c->src_flags & ID_TIME_MACRO) != 0 || c->args.has_time_macro_define;
     if (c->prewarm) {
-        if (!(c->src_flags & ID_TIME_MACRO) && key_hits(c)) {
+        if (!has_time_macro && key_hits(c)) {
             *exit_code = 0;
             return true;
         }
         return compile(c, exit_code, why, cap);
     }
-    if (!(c->src_flags & ID_TIME_MACRO) && try_hit(c)) {
+    if (!has_time_macro && try_hit(c)) {
         log_event(c, EV_HIT, src);
         *exit_code = 0;
         return true;
@@ -617,7 +712,10 @@ int cmd_cc(int argc, char** argv) {
     c->t0 = now_ms();
     int i = 0;
     for (; i < argc; i++) {
-        if (strncmp(argv[i], "--root=", 7) == 0)
+        if (strcmp(argv[i], "--") == 0) {
+            i++;
+            break;
+        } else if (strncmp(argv[i], "--root=", 7) == 0)
             c->root_opt = argv[i] + 7;
         else if (strcmp(argv[i], "--prewarm") == 0)
             c->prewarm = true;
@@ -625,7 +723,7 @@ int cmd_cc(int argc, char** argv) {
             break;
     }
     if (i >= argc) {
-        err_printf("usage: simpbuild cc [--root=<dir>] [--prewarm] <compiler> <args...>\n");
+        err_printf("usage: simpbuild cc [--root=<dir>] [--prewarm] [--] <compiler> <args...>\n");
         free(c);
         return 2;
     }

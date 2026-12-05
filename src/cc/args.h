@@ -23,7 +23,9 @@ struct CcArgs {
                                 // a /Fo naming a directory (trailing separator) gets "<stem>.obj" appended
     char depfile[PATH_CAP];     // -MF value ("" = the caller asked for no depfile)
     char dep_target[PATH_CAP];  // -MT / -MQ value ("" = none given)
+    bool dep_quote;             // true when -MQ was given (escape $, #, spaces in depfile target)
     bool show_includes;         // /showIncludes given (left in the run command; its output is replayed verbatim)
+    bool has_time_macro_define; // a -D / /D define mentions __DATE__ / __TIME__ / __TIMESTAMP__
     u8 pch;                     // CcPch. /Yc /Yu /Fp stay in the run command and in the key (as path options)
     char pch_path[PATH_CAP];    // PCH_CREATE / PCH_USE: the .pch as clang-cl names it: the last /Fp<x> / /Fp:<x> /
                                 // /Fp: <x> value, ".pch" appended when its file name has no extension; else ""
@@ -50,6 +52,7 @@ struct RunSpec {
     const char* root;           // non-null: add the remap flags for this root (DESIGN.md §3)
     const char* object_name;    // non-null: also -Xclang -object-file-name=<it> right after /Fo (the object is
                                 // written elsewhere but must name this path: cc --prewarm)
+    bool dep_quote;             // true: emit -clang:-MQ instead of -clang:-MT
 };
 // Appends the command line actually run (Windows quoting, zc/proc.h cmdline_arg) to *cmdline: argv[0] and every
 // argument not marked in `skip`, in their order, except that these are inserted right before "--" (or before the

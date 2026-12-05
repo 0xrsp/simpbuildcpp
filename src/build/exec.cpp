@@ -33,6 +33,8 @@ constexpr char LOG_HEADER[] = "# simpbuild log 1\n";
 constexpr char COMPDB_NAME[] = "compile_commands.json";
 constexpr u32 NONE = 0xFFFFFFFFu;
 constexpr u32 MAX_JOBS = MAXIMUM_WAIT_OBJECTS;  // one process handle per running edge in WaitForMultipleObjects
+constexpr u64 MAX_LOG_BYTES = 128ull * 1024 * 1024;
+constexpr u32 MAX_CHILD_OUTPUT = 64u * 1024 * 1024;
 // Recorded for a dependency first seen after its command started and modified since: never equals a real mtime,
 // so the edge runs again next time.
 constexpr u64 MTIME_UNKNOWN = 1;
@@ -64,6 +66,32 @@ u64 stat_path(const char* path) {
     return t > MTIME_UNKNOWN ? t : MTIME_UNKNOWN + 1;     // 0 = missing, 1 = unknown: never a real mtime
 }
 
+// True if `path` is outside `base`, too long, or has any intermediate / leaf component under `base` that is a
+// reparse point (symlink / junction).
+bool path_has_reparse_under(const char* base, const char* path) {
+    u32 off = 0;
+    if (!base || !base[0] || !path || !path_under(path, base, &off)) return true;
+    const u32 plen = (u32)strlen(path);
+    char cur[PATH_CAP];
+    if (plen >= sizeof(cur)) return true;
+    memcpy(cur, path, plen + 1);
+    u32 pos = off;
+    while (pos < plen) {
+        u32 end = pos;
+        while (end < plen && !is_sep(cur[end])) end++;
+        const char saved = cur[end];
+        cur[end] = 0;
+        wchar_t w[PATH_CAP + 16];
+        if (!path_wide_long(cur, w, ARRAY_COUNT(w))) return true;
+        const DWORD attrs = GetFileAttributesW(w);
+        cur[end] = saved;
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        pos = end;
+        while (pos < plen && is_sep(cur[pos])) pos++;
+    }
+    return false;
+}
+
 bool delete_path(const char* path, bool* failed) {
     wchar_t w[PATH_CAP + 16];
     if (!path_wide_long(path, w, ARRAY_COUNT(w))) return false;
@@ -73,10 +101,34 @@ bool delete_path(const char* path, bool* failed) {
     return false;
 }
 
+bool safe_delete_under(const char* build_dir, const char* path, bool* failed, char* err, u32 cap) {
+    u32 off = 0;
+    if (!build_dir[0] || !path_under(path, build_dir, &off) || off >= strlen(path)) {
+        if (failed && !*failed) snprintf(err, cap, "refusing to delete path outside build dir: %s", path);
+        if (failed) *failed = true;
+        return false;
+    }
+    if (path_has_reparse_under(build_dir, path)) {
+        if (failed && !*failed) snprintf(err, cap, "refusing to delete through reparse point: %s", path);
+        if (failed) *failed = true;
+        return false;
+    }
+    bool f = false;
+    bool ok = delete_path(path, &f);
+    if (f) {
+        if (failed && !*failed) snprintf(err, cap, "can't delete %s", path);
+        if (failed) *failed = true;
+    }
+    return ok;
+}
+
 Digest edge_hash(const Edge* e) {
     Hasher h;
     hasher_begin(&h);
     hasher_str(&h, e->cmdline ? e->cmdline : "");
+    hasher_u64(&h, e->extra_cmds.count);
+    for (u32 i = 0; i < e->extra_cmds.count; i++)
+        hasher_str(&h, e->extra_cmds.data[i] ? e->extra_cmds.data[i] : "");
     hasher_str(&h, e->rsp ? e->rsp : "");
     hasher_str(&h, e->cwd ? e->cwd : "");
     return hasher_end(&h);
@@ -113,10 +165,52 @@ bool parse_space(const char** p, const char* end) {
 
 bool write_file_if_changed(const char* path, const char* data, u32 len, char* err, u32 cap) {
     Vec<char> old = {};
-    bool same = file_read(path, &old) && old.count == len && memcmp(old.data, data, len) == 0;
+    bool same = file_read(path, &old) && old.count == len && (len == 0 || memcmp(old.data, data, len) == 0);
     vec_free(&old);
     if (same) return true;
     return file_write_atomic_ex(path, data, len, ATOMIC_CREATE_DIRS, err, cap);
+}
+
+bool write_gen_files(const Graph* g, char* err, u32 cap) {
+    for (u32 i = 0; i < g->gen_files.count; i++) {
+        const GenFile* gf = &g->gen_files.data[i];
+        u32 off = 0;
+        if (!gf->path || !path_under(gf->path, g->build_dir, &off) || off >= strlen(gf->path)) {
+            snprintf(err, cap, "generated file outside build dir: %s", gf->path ? gf->path : "?");
+            return false;
+        }
+        if (path_has_reparse_under(g->build_dir, gf->path)) {
+            snprintf(err, cap, "refusing to write through reparse point: %s", gf->path);
+            return false;
+        }
+        const char* content = gf->content ? gf->content : "";
+        const u32 len = (u32)strlen(content);
+        Vec<char> old = {};
+        const bool same = file_read(gf->path, &old) && old.count == len && (len == 0 || memcmp(old.data, content, len) == 0);
+        vec_free(&old);
+        if (same) continue;
+        char parent[PATH_CAP];
+        path_dir_of(parent, sizeof(parent), gf->path);
+        if (parent[0] && !dir_create_all(parent)) {
+            snprintf(err, cap, "can't create dir %s", parent);
+            return false;
+        }
+        if (path_has_reparse_under(g->build_dir, gf->path)) {
+            snprintf(err, cap, "refusing to write through reparse point: %s", gf->path);
+            return false;
+        }
+        if (!file_write_atomic_ex(gf->path, content, len, ATOMIC_CREATE_DIRS, err, cap)) return false;
+        // Backdate by 1 s so `simpbuild cc` (which skips caching files modified right before start) still caches it.
+        u64 ms = 0;
+        if (file_mtime_ms(gf->path, &ms) && ms > 1000) file_set_mtime_ms(gf->path, ms - 1000);
+    }
+    return true;
+}
+
+bool is_gen_file(const Graph* g, const char* path) {
+    for (u32 i = 0; i < g->gen_files.count; i++)
+        if (g->gen_files.data[i].path && str_ieq(g->gen_files.data[i].path, path)) return true;
+    return false;
 }
 
 // ---- state ----------------------------------------------------------------------------------------------------
@@ -135,6 +229,7 @@ enum EdgeState : u8 { ES_NEW, ES_VISITING, ES_WANTED };
 struct Running {
     bool used;
     u32 edge;
+    u32 step;               // 0 = cmdline, 1..extra_cmds.count = extra_cmds[step - 1]
     Spawned sp;
     HANDLE reader;
     Vec<char> output;
@@ -191,18 +286,23 @@ struct Exec {
     u32 run_count;
 };
 
-void ensure_nodes(Exec* x) {
+bool ensure_nodes(Exec* x) {
     const u32 n = x->g->nodes.count;
+    if (x->mtime.count >= n) return true;
+    if (!vec_reserve(&x->mtime, n) || !vec_reserve(&x->known, n) ||
+        !vec_reserve(&x->stamp, n) || !vec_reserve(&x->log_id, n))
+        return false;
     while (x->mtime.count < n) {
-        vec_push(&x->mtime, (u64)0);
-        vec_push(&x->known, (u8)0);
-        vec_push(&x->stamp, (u32)0);
-        vec_push(&x->log_id, NONE);
+        x->mtime.data[x->mtime.count++] = 0;
+        x->known.data[x->known.count++] = 0;
+        x->stamp.data[x->stamp.count++] = 0;
+        x->log_id.data[x->log_id.count++] = NONE;
     }
+    return true;
 }
 
 u64 node_mtime(Exec* x, u32 n) {
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) return stat_path(x->g->nodes.data[n].path);
     if (!x->known.data[n]) {
         x->mtime.data[n] = stat_path(x->g->nodes.data[n].path);
         x->known.data[n] = 1;
@@ -211,7 +311,7 @@ u64 node_mtime(Exec* x, u32 n) {
 }
 
 u64 node_restat(Exec* x, u32 n) {
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) return stat_path(x->g->nodes.data[n].path);
     x->known.data[n] = 0;
     return node_mtime(x, n);
 }
@@ -252,7 +352,8 @@ void progress_text(Exec* x, u32 e, Vec<char>* out) {
     snprintf(head, sizeof(head), "[%u/%u] ", x->done, x->r->total);
     vec_append_str(out, head);
     const Edge* ed = &x->g->edges.data[e];
-    vec_append_str(out, ed->desc ? ed->desc : (ed->outs.count ? x->g->nodes.data[ed->outs.data[0]].path : "?"));
+    const char* label = ed->desc ? ed->desc : (ed->outs.count ? x->g->nodes.data[ed->outs.data[0]].path : "?");
+    vec_append_sanitized(out, label, (u32)strlen(label));
 }
 
 // The overwritable status line (console without -v only).
@@ -318,11 +419,17 @@ void log_write(Exec* x) {
 
 // Log path id of node n, writing its `p` line when new.
 u32 log_path_id(Exec* x, u32 n) {
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) {
+        x->log_broken = true;
+        return NONE;
+    }
     if (x->log_id.data[n] != NONE) return x->log_id.data[n];
     u32 id = x->id_node.count;
-    vec_push(&x->id_node, n);
-    vec_push(&x->id_mtime, (u64)0);
+    if (!vec_push(&x->id_node, n) || !vec_push(&x->id_mtime, (u64)0)) {
+        if (x->id_node.count > id) x->id_node.count = id;
+        x->log_broken = true;
+        return NONE;
+    }
     x->log_id.data[n] = id;
     vec_append_str(&x->wbuf, "p ");
     append_u64(&x->wbuf, id);
@@ -335,10 +442,18 @@ u32 log_path_id(Exec* x, u32 n) {
 // Appends the record text of an edge to wbuf.
 void log_record(Exec* x, u32 out_node, const Digest& hash, const u32* nodes, const u64* mtimes, u32 n) {
     u32 out_id = log_path_id(x, out_node);
+    if (out_id == NONE) return;
     Vec<u32> ids = {};
-    vec_reserve(&ids, n);
+    if (!vec_reserve(&ids, n)) {
+        x->log_broken = true;
+        return;
+    }
     for (u32 i = 0; i < n; i++) {
         u32 id = log_path_id(x, nodes[i]);
+        if (id == NONE) {
+            vec_free(&ids);
+            return;
+        }
         if (x->id_mtime.data[id] != mtimes[i]) {
             x->id_mtime.data[id] = mtimes[i];
             vec_append_str(&x->wbuf, "t ");
@@ -378,14 +493,13 @@ bool log_line(Exec* x, const char* s, const char* end) {
         if (len == 0 || len >= PATH_CAP) return false;
         char path[PATH_CAP];
         for (u32 i = 0; i < len; i++) {
-            if ((u8)p[i] < 0x20) return false;
+            if ((u8)p[i] < 0x20 || (u8)p[i] == 0x7F) return false;
             path[i] = p[i];
         }
         path[len] = 0;
-        if (!path_is_absolute(path)) return false;
+        if (!path_is_absolute(path) || path_is_network(path) || path_is_device(path)) return false;
         u32 n = graph_node(g, path);
-        vec_push(&x->id_node, n);
-        vec_push(&x->id_mtime, (u64)0);
+        if (n == ~0u || !vec_push(&x->id_node, n) || !vec_push(&x->id_mtime, (u64)0)) return false;
         return true;
     }
     if (kind == 't') {
@@ -421,6 +535,7 @@ bool log_line(Exec* x, const char* s, const char* end) {
         if ((u64)n * 2 > (u64)(end - p)) return false;
         // The hot loop of loading (hundreds of ids per compile record): parsed in place.
         const u32 off = x->rec_nodes.count;
+        if (n > 0xFFFFFFFFu - off) return false;
         if (live && (!vec_reserve(&x->rec_nodes, off + n) || !vec_reserve(&x->rec_mtimes, off + n))) return false;
         u32* rn = x->rec_nodes.data + off;
         u64* rm = x->rec_mtimes.data + off;
@@ -481,6 +596,28 @@ bool log_compact(Exec* x) {
     return ok;
 }
 
+bool read_log_handle(HANDLE h, Vec<char>* text) {
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (u64)sz.QuadPart > MAX_LOG_BYTES) return false;
+    const u32 want = (u32)sz.QuadPart;
+    if (!vec_reserve(text, want + 1)) return false;
+    u32 total = 0;
+    while (total < want) {
+        DWORD got = 0;
+        if (!ReadFile(h, text->data + total, want - total, &got, nullptr) || got == 0) break;
+        total += got;
+    }
+    text->count = total;
+    text->data[total] = 0;
+    return true;
+}
+
+bool handle_is_regular_file(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO tag = {};
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag))) return false;
+    return (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0;
+}
+
 // Opens (dry run: just reads) the log and loads every record of the current graph.
 bool log_load(Exec* x, char* err, u32 cap) {
     Graph* g = x->g;
@@ -490,7 +627,15 @@ bool log_load(Exec* x, char* err, u32 cap) {
     }
     Vec<char> text = {};
     if (x->o->dry_run) {
-        file_read(x->log_path, &text);
+        wchar_t w[PATH_CAP + 16];
+        if (path_wide_long(x->log_path, w, ARRAY_COUNT(w))) {
+            HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                if (handle_is_regular_file(h)) read_log_handle(h, &text);
+                CloseHandle(h);
+            }
+        }
     } else {
         if (!dir_create_all(g->build_dir)) {
             snprintf(err, cap, "can't create the build dir %s", g->build_dir);
@@ -503,7 +648,7 @@ bool log_load(Exec* x, char* err, u32 cap) {
         }
         // Readers allowed, writers not: a second build in the same build dir fails here instead of mixing logs.
         HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             DWORD code = GetLastError();
             if (code == ERROR_SHARING_VIOLATION)
@@ -512,20 +657,13 @@ bool log_load(Exec* x, char* err, u32 cap) {
                 snprintf(err, cap, "can't open %s (error %lu)", x->log_path, code);
             return false;
         }
+        if (!handle_is_regular_file(h)) {
+            CloseHandle(h);
+            snprintf(err, cap, "refusing to open %s (reparse point or directory)", x->log_path);
+            return false;
+        }
         x->log = h;
-        LARGE_INTEGER sz = {};
-        bool ok = GetFileSizeEx(h, &sz) && (u64)sz.QuadPart < 0xF0000000ull &&
-                  vec_reserve(&text, (u32)sz.QuadPart + 1);
-        u32 total = 0;
-        while (ok && total < (u32)sz.QuadPart) {
-            DWORD got = 0;
-            if (!ReadFile(h, text.data + total, (u32)sz.QuadPart - total, &got, nullptr) || got == 0) break;
-            total += got;
-        }
-        if (ok) {
-            text.count = total;
-            text.data[total] = 0;
-        }
+        read_log_handle(h, &text);
     }
 
     const u32 len = text.count;
@@ -550,7 +688,10 @@ bool log_load(Exec* x, char* err, u32 cap) {
         pos = (u32)(nl - s) + 1;
     }
     vec_free(&text);
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) {
+        snprintf(err, cap, "out of memory");
+        return false;
+    }
     for (u32 id = 0; id < x->id_node.count; id++) x->log_id.data[x->id_node.data[id]] = id;
 
     if (x->o->dry_run) return true;
@@ -683,7 +824,7 @@ void list_dir(Exec* x, const u32* nodes, u32 count) {
 // GetFileAttributesExW vs. one listing per SDK include dir), the rest is stat'ed lazily.
 void prefetch_stats(Exec* x) {
     Graph* g = x->g;
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) return;
     const u32 mark = ++x->stamp_gen;
     Vec<u32> list = {};
     auto want = [&](u32 n) {
@@ -706,25 +847,30 @@ void prefetch_stats(Exec* x) {
     // Group by directory: dir hash -> group; members chained through `next`.
     HashMap groups = {};
     Vec<u32> head = {}, gcount = {}, next = {};
-    vec_reserve(&next, list.count);
+    if (!vec_reserve(&next, list.count ? list.count : 1)) {
+        vec_free(&list);
+        return;
+    }
     next.count = list.count;
-    for (u32 k = 0; k < list.count; k++) {
+    bool ok = true;
+    for (u32 k = 0; k < list.count && ok; k++) {
         const char* p = g->nodes.data[list.data[k]].path;
         bool ascii = true;
         u64 h = lower_hash(p, name_off(p), &ascii);
         u32 gi;
         if (!hm_get(&groups, h, &gi)) {
             gi = head.count;
-            vec_push(&head, NONE);
-            vec_push(&gcount, 0u);
-            hm_put(&groups, h, gi);
+            if (!vec_push(&head, NONE) || !vec_push(&gcount, 0u) || !hm_put(&groups, h, gi)) {
+                ok = false;
+                break;
+            }
         }
         next.data[k] = head.data[gi];
         head.data[gi] = k;
         gcount.data[gi]++;
     }
     Vec<u32> members = {};
-    for (u32 gi = 0; gi < head.count; gi++) {
+    for (u32 gi = 0; ok && gi < head.count; gi++) {
         if (gcount.data[gi] < LIST_MIN) continue;
         members.count = 0;
         // Same hash, different directory (a collision): only those sharing the first one's directory are listed.
@@ -734,7 +880,7 @@ void prefetch_stats(Exec* x) {
             const char* p = g->nodes.data[list.data[k]].path;
             if (name_off(p) == d0 && _strnicmp(p, p0, d0) == 0) vec_push(&members, list.data[k]);
         }
-        list_dir(x, members.data, members.count);
+        if (members.count) list_dir(x, members.data, members.count);
     }
     vec_free(&members);
     vec_free(&head);
@@ -793,9 +939,13 @@ bool finalize(Exec* x, u32 e, char* err, u32 cap) {
         i32 p = g->nodes.data[n].producer;
         if (p < 0) {
             if (!node_mtime(x, n)) {
-                snprintf(err, cap, "%s, needed by %s, is missing and no command makes it", g->nodes.data[n].path,
-                         ed->desc ? ed->desc : "?");
-                return false;
+                if (x->o->dry_run && is_gen_file(g, g->nodes.data[n].path)) {
+                    dirty = true;
+                } else {
+                    snprintf(err, cap, "%s, needed by %s, is missing and no command makes it", g->nodes.data[n].path,
+                             ed->desc ? ed->desc : "?");
+                    return false;
+                }
             }
         } else if (kind == 0 && x->dirty.data[p]) {
             dirty = true;
@@ -808,7 +958,10 @@ bool finalize(Exec* x, u32 e, char* err, u32 cap) {
         if (!dirty) {
             // Every recorded input still has its recorded mtime; recorded producers that run make this run too.
             const u32 mark = ++x->stamp_gen;
-            ensure_nodes(x);
+            if (!ensure_nodes(x)) {
+                snprintf(err, cap, "out of memory");
+                return false;
+            }
             for (u32 i = 0; i < rc->dep_count && !dirty; i++) {
                 u32 n = x->rec_nodes.data[rc->dep_off + i];
                 x->stamp.data[n] = mark;
@@ -900,8 +1053,8 @@ bool plan(Exec* x, const u32* targets, u32 count, char* err, u32 cap) {
 
 // ---- ready heap -----------------------------------------------------------------------------------------------
 
-void heap_push(Vec<u32>* h, u32 v) {
-    vec_push(h, v);
+bool heap_push(Vec<u32>* h, u32 v) {
+    if (!vec_push(h, v)) return false;
     u32 i = h->count - 1;
     while (i) {
         u32 p = (i - 1) / 2;
@@ -911,6 +1064,7 @@ void heap_push(Vec<u32>* h, u32 v) {
         h->data[i] = t;
         i = p;
     }
+    return true;
 }
 
 u32 heap_pop(Vec<u32>* h) {
@@ -944,12 +1098,21 @@ DWORD WINAPI reader_main(void* arg) {
     Running* r = (Running*)arg;
     char spill[4096];
     for (;;) {
-        // Out of memory: keep draining (the child would block on a full pipe), dropping the text.
-        const bool room = r->output.cap - r->output.count >= 16 * 1024 + 1 ||
-                          vec_reserve(&r->output, r->output.count + 16 * 1024 + 1);
+        // Cap child output at 64 MiB (and on OOM): keep draining so the child never blocks on a full pipe.
+        bool room = false;
+        DWORD want = (DWORD)sizeof(spill);
+        if (r->output.count < MAX_CHILD_OUTPUT) {
+            const u32 rem = MAX_CHILD_OUTPUT - r->output.count;
+            const u32 chunk = rem < 16 * 1024 ? rem : 16 * 1024;
+            const u32 need = r->output.count + chunk + 1;
+            if (r->output.cap >= need || vec_reserve(&r->output, need)) {
+                room = true;
+                const u32 avail = r->output.cap - r->output.count - 1;
+                want = avail < rem ? avail : rem;
+            }
+        }
         DWORD got = 0;
         char* dst = room ? r->output.data + r->output.count : spill;
-        DWORD want = room ? r->output.cap - r->output.count - 1 : (DWORD)sizeof(spill);
         if (!ReadFile((HANDLE)r->sp.out, dst, want, &got, nullptr) || got == 0) break;
         if (room) r->output.count += got;
     }
@@ -967,13 +1130,19 @@ void ensure_dir_of(Exec* x, const char* path) {
     if (dir_create_all(dir)) hm_put(&x->dirs, h, 1);
 }
 
-void print_failure(Exec* x, u32 e, const Vec<char>* output, const char* why) {
+const char* edge_step_cmd(const Edge* ed, u32 step) {
+    if (step == 0) return ed->cmdline ? ed->cmdline : "";
+    return (step - 1 < ed->extra_cmds.count && ed->extra_cmds.data[step - 1]) ? ed->extra_cmds.data[step - 1] : "";
+}
+
+void print_failure(Exec* x, u32 e, u32 step, const Vec<char>* output, const char* why) {
     const Edge* ed = &x->g->edges.data[e];
     Vec<char> t = {};
     vec_append_str(&t, "FAILED: ");
-    vec_append_str(&t, ed->desc ? ed->desc : "?");
+    const char* desc = ed->desc ? ed->desc : "?";
+    vec_append_sanitized(&t, desc, (u32)strlen(desc));
     vec_append_str(&t, "\n");
-    vec_append_str(&t, ed->cmdline ? ed->cmdline : "");
+    vec_append_str(&t, edge_step_cmd(ed, step));
     vec_append_str(&t, "\n");
     if (output) append_output(&t, output);
     if (why) {
@@ -983,6 +1152,36 @@ void print_failure(Exec* x, u32 e, const Vec<char>* output, const char* why) {
     }
     print_block(x, t.data, t.count);
     vec_free(&t);
+}
+
+bool spawn_step(Exec* x, Running* r, const Edge* ed, char* err, u32 cap) {
+    Graph* g = x->g;
+    const char* step_cmd = edge_step_cmd(ed, r->step);
+    Vec<char> cmd = {};
+    vec_append(&cmd, "", 0);
+    cmdline_arg(&cmd, x->self);
+    if (r->step == 0 && (ed->kind == EDGE_CC || ed->kind == EDGE_PCH) && !x->o->no_cache) {
+        cmdline_arg(&cmd, "cc");
+        if (g->root[0]) {
+            char opt[PATH_CAP + 8];
+            snprintf(opt, sizeof(opt), "--root=%s", g->root);
+            cmdline_arg(&cmd, opt);
+        }
+    } else {
+        cmdline_arg(&cmd, "run");
+        cmdline_arg(&cmd, "--");
+    }
+    vec_append_str(&cmd, " ");
+    vec_append_str(&cmd, step_cmd);
+
+    r->sp = {};
+    r->reader = nullptr;
+    bool ok = cmd.data && run_spawn(cmd.data, ed->cwd, &r->sp, err, cap);
+    vec_free(&cmd);
+    if (!ok) return false;
+    r->reader = CreateThread(nullptr, 64 * 1024, reader_main, r, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!r->reader) reader_main(r);     // can't happen in practice; reading inline still drains the pipe
+    return true;
 }
 
 // Starts edge e (prepares outputs / rsp). False when it couldn't start (reported).
@@ -998,54 +1197,36 @@ bool start_edge(Exec* x, u32 e) {
     if (ed->rspfile &&
         !write_file_if_changed(ed->rspfile, ed->rsp ? ed->rsp : "", ed->rsp ? (u32)strlen(ed->rsp) : 0, err,
                                sizeof(err))) {
-        print_failure(x, e, nullptr, err);
+        print_failure(x, e, 0, nullptr, err);
         return false;
     }
     // The old record is void from now on: a crash or a failure must leave this edge dirty.
     if (x->recs.data[e].valid) {
-        vec_append_str(&x->wbuf, "d ");
-        append_u64(&x->wbuf, log_path_id(x, ed->outs.data[0]));
-        vec_append_str(&x->wbuf, "\n");
-        log_write(x);
+        const u32 out_id = log_path_id(x, ed->outs.data[0]);
+        if (out_id != NONE) {
+            vec_append_str(&x->wbuf, "d ");
+            append_u64(&x->wbuf, out_id);
+            vec_append_str(&x->wbuf, "\n");
+            log_write(x);
+        }
         x->recs.data[e].valid = false;
     }
-
-    Vec<char> cmd = {};
-    vec_append(&cmd, "", 0);
-    cmdline_arg(&cmd, x->self);
-    if ((ed->kind == EDGE_CC || ed->kind == EDGE_PCH) && !x->o->no_cache) {
-        cmdline_arg(&cmd, "cc");
-        if (g->root[0]) {
-            char opt[PATH_CAP + 8];
-            snprintf(opt, sizeof(opt), "--root=%s", g->root);
-            cmdline_arg(&cmd, opt);
-        }
-    } else {
-        cmdline_arg(&cmd, "run");
-        cmdline_arg(&cmd, "--");
-    }
-    vec_append_str(&cmd, " ");
-    vec_append_str(&cmd, ed->cmdline ? ed->cmdline : "");
 
     Running* r = nullptr;
     for (u32 i = 0; i < MAX_JOBS && !r; i++)
         if (!x->run[i].used) r = &x->run[i];
     if (!r) {
-        vec_free(&cmd);
-        print_failure(x, e, nullptr, "no free job slot");
+        print_failure(x, e, 0, nullptr, "no free job slot");
         return false;
     }
     *r = {};
     r->edge = e;
+    r->step = 0;
     r->start_ft = now_filetime();
-    bool ok = run_spawn(cmd.data, ed->cwd, &r->sp, err, sizeof(err));
-    vec_free(&cmd);
-    if (!ok) {
-        print_failure(x, e, nullptr, err);
+    if (!spawn_step(x, r, ed, err, sizeof(err))) {
+        print_failure(x, e, 0, nullptr, err);
         return false;
     }
-    r->reader = CreateThread(nullptr, 64 * 1024, reader_main, r, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!r->reader) reader_main(r);     // can't happen in practice; reading inline still drains the pipe
     r->used = true;
     x->run_count++;
     if (x->o->verbose) {
@@ -1068,9 +1249,12 @@ bool record_edge(Exec* x, u32 e, u64 start_ft, char* why, u32 cap) {
     Vec<u32> nodes = {};
     Vec<u64> mtimes = {};
     const u32 mark = ++x->stamp_gen;
-    ensure_nodes(x);
+    if (!ensure_nodes(x)) {
+        snprintf(why, cap, "out of memory");
+        return false;
+    }
     auto add = [&](u32 n, bool discovered) {
-        ensure_nodes(x);
+        if (n == ~0u || !ensure_nodes(x)) return;
         if (x->stamp.data[n] == mark || is_phony_node(x, n)) return;
         x->stamp.data[n] = mark;
         u64 t;
@@ -1116,21 +1300,35 @@ bool record_edge(Exec* x, u32 e, u64 start_ft, char* why, u32 cap) {
     return ok;
 }
 
-// A child exited: collect, report, record.
+// A child exited: collect, advance multi-step commands or report & record.
 void finish_edge(Exec* x, u32 slot, bool* stopping) {
     Running* r = &x->run[slot];
     if (r->reader) {
         WaitForSingleObject(r->reader, INFINITE);
         CloseHandle(r->reader);
+        r->reader = nullptr;
     }
     DWORD code = 1;
     GetExitCodeProcess((HANDLE)r->sp.process, &code);
     run_spawned_close(&r->sp);
     const u32 e = r->edge;
     const Edge* ed = &x->g->edges.data[e];
-    x->done++;
     char why[PATH_CAP + 128] = "";
     bool ok = code == 0;
+    // Sequential multi-run edge: run the next step in the same slot, accumulating output and stopping on error.
+    if (ok && !g_stop && r->step < ed->extra_cmds.count) {
+        r->step++;
+        if (x->o->verbose) {
+            Vec<char> t = {};
+            vec_append_str(&t, edge_step_cmd(ed, r->step));
+            vec_append_str(&t, "\n");
+            print_block(x, t.data, t.count);
+            vec_free(&t);
+        }
+        if (spawn_step(x, r, ed, why, sizeof(why))) return;
+        ok = false;
+    }
+    x->done++;
     if (ok) {
         for (u32 i = 0; i < ed->outs.count; i++) node_restat(x, ed->outs.data[i]);
         ok = record_edge(x, e, r->start_ft, why, sizeof(why));
@@ -1153,7 +1351,7 @@ void finish_edge(Exec* x, u32 slot, bool* stopping) {
         x->r->interrupted = true;
     } else {
         x->r->failed++;
-        print_failure(x, e, &r->output, why[0] ? why : nullptr);
+        print_failure(x, e, r->step, &r->output, why[0] ? why : nullptr);
         if (!x->o->keep_going) *stopping = true;
     }
     vec_free(&r->output);
@@ -1243,6 +1441,7 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
               vec_fill(&x->adj_head, ne, NONE) && vec_fill(&x->edge_stamp, ne, 0u);
     if (!ok) snprintf(err, cap, "out of memory");
     if (ok) ok = log_load(x, err, cap);
+    if (ok && !o->dry_run) ok = write_gen_files(g, err, cap);
     if (ok && !o->dry_run) ok = exec_compdb(g, err, cap);
     if (ok) prefetch_stats(x);
 
@@ -1258,7 +1457,12 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
     for (u32 e = 0; e < ne; e++) {
         if (x->state.data[e] != ES_WANTED || !x->dirty.data[e]) continue;
         if (g->edges.data[e].kind != EDGE_PHONY) r->total++;
-        if (x->pending.data[e] == 0) heap_push(&x->heap, e);
+        if (x->pending.data[e] == 0 && !heap_push(&x->heap, e)) {
+            snprintf(err, cap, "out of memory");
+            exec_free(x);
+            free(x);
+            return false;
+        }
     }
     if (r->total == 0) {
         out_str("simpbuild: no work to do.\n");
@@ -1271,14 +1475,21 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
     if (o->dry_run) {
         while (x->heap.count) {
             u32 e = heap_pop(&x->heap);
-            if (g->edges.data[e].kind != EDGE_PHONY) {
+            const Edge* ed = &g->edges.data[e];
+            if (ed->kind != EDGE_PHONY) {
                 x->done++;
                 Vec<char> t = {};
                 progress_text(x, e, &t);
                 vec_append_str(&t, "\n");
-                if (o->verbose && g->edges.data[e].cmdline) {
-                    vec_append_str(&t, g->edges.data[e].cmdline);
+                if (o->verbose && ed->cmdline) {
+                    vec_append_str(&t, ed->cmdline);
                     vec_append_str(&t, "\n");
+                    for (u32 k = 0; k < ed->extra_cmds.count; k++) {
+                        if (ed->extra_cmds.data[k]) {
+                            vec_append_str(&t, ed->extra_cmds.data[k]);
+                            vec_append_str(&t, "\n");
+                        }
+                    }
                 }
                 out_write(t.data, t.count);
                 vec_free(&t);
@@ -1339,27 +1550,53 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
 
 bool exec_clean(Graph* g, char* err, u32 cap) {
     if (cap) err[0] = 0;
+    if (!g->build_dir[0]) {
+        snprintf(err, cap, "no build dir");
+        return false;
+    }
+    char log[PATH_CAP];
+    if (!path_join(log, sizeof(log), g->build_dir, LOG_NAME)) {
+        snprintf(err, cap, "build dir path too long");
+        return false;
+    }
+    // Acquire exclusive lock on .sb_log if it exists so we never race an active build.
+    HANDLE hlog = INVALID_HANDLE_VALUE;
+    wchar_t wlog[PATH_CAP + 16];
+    if (!path_wide_long(log, wlog, ARRAY_COUNT(wlog))) {
+        snprintf(err, cap, "bad path %s", log);
+        return false;
+    }
+    hlog = CreateFileW(wlog, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hlog == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_SHARING_VIOLATION) {
+            snprintf(err, cap, "another build is running in %s", g->build_dir);
+            return false;
+        }
+        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
+            snprintf(err, cap, "can't open %s (error %lu)", log, code);
+            return false;
+        }
+    } else if (!handle_is_regular_file(hlog)) {
+        CloseHandle(hlog);
+        snprintf(err, cap, "refusing to clean %s (reparse point or directory)", log);
+        return false;
+    }
+
     bool failed = false;
     for (u32 e = 0; e < g->edges.count; e++) {
         const Edge* ed = &g->edges.data[e];
         if (ed->kind == EDGE_PHONY) continue;
         for (u32 i = 0; i < ed->outs.count; i++) {
             const char* p = g->nodes.data[ed->outs.data[i]].path;
-            bool f = false;
-            delete_path(p, &f);
-            if (f && !failed) snprintf(err, cap, "can't delete %s", p);
-            failed |= f;
+            safe_delete_under(g->build_dir, p, &failed, err, cap);
         }
-        if (ed->depfile) delete_path(ed->depfile, nullptr);
-        if (ed->rspfile) delete_path(ed->rspfile, nullptr);
+        if (ed->depfile) safe_delete_under(g->build_dir, ed->depfile, &failed, err, cap);
+        if (ed->rspfile) safe_delete_under(g->build_dir, ed->rspfile, &failed, err, cap);
     }
-    char log[PATH_CAP];
-    if (g->build_dir[0] && path_join(log, sizeof(log), g->build_dir, LOG_NAME)) {
-        bool f = false;
-        delete_path(log, &f);
-        if (f && !failed) snprintf(err, cap, "can't delete %s", log);
-        failed |= f;
-    }
+    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    safe_delete_under(g->build_dir, log, &failed, err, cap);
     return !failed;
 }
 

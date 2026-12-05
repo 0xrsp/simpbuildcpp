@@ -123,7 +123,7 @@ TEST(test_args_crt_vs_dep, "args: CRT flags vs depfile flags") {
     cc_free(&a);
 
     parse(&a, "cl -c -clang:-MD -clang:-MFx.d -clang:-MQx$.obj x.cpp");
-    CHECK(a.cacheable && !strcmp(a.dep_target, "x$.obj"));
+    CHECK(a.cacheable && !strcmp(a.dep_target, "x$.obj") && a.dep_quote);
     cc_free(&a);
 
     // -MF / -MT without -MD: the caller asked for no depfile (clang ignores them); still not part of the command.
@@ -267,10 +267,10 @@ TEST(test_args_values, "args: joined and separate option values") {
     parse(&a, "cl -c -I inc.cpp /I inc2.c -D A.cpp /D B.c -U C.cpp /U D.c /FI f.h -imsvc K:\\i.cpp /imsvc m.c "
               "/external:I e.cpp -Xclang x.cpp -mllvm m.cpp -o o.obj -target t.c /winsysroot w.c /vctoolsdir v.c "
               "/winsdkdir s.c /vctoolsversion 14 /winsdkversion 10 /diasdkdir d.c -resource-dir r.c "
-              "-vfsoverlay v.yaml x.cpp -Ijoined.cpp -imsvcK:\\joined -DX=1 /external:Iz.c");
+              "x.cpp -Ijoined.cpp -imsvcK:\\joined -DX=1 /external:Iz.c");
     CHECKF(a.cacheable, "%s", a.why);
     CHECK(a.src_index >= 0 && !strcmp(a.argv.data[a.src_index], "x.cpp"));
-    CHECK(a.argv.data[a.src_index - 1] == a.argv.data[find_arg(&a, "v.yaml")]);
+    CHECK(a.argv.data[a.src_index - 1] == a.argv.data[find_arg(&a, "r.c")]);
     CHECKF(!strcmp(a.obj, "o.obj"), "%s", a.obj);
     CHECK(skipped(&a, "-o") && skipped(&a, "o.obj"));
     cc_free(&a);
@@ -438,11 +438,12 @@ TEST(test_args_rsp, "args: response files") {
     cc_free(&a);
     const char* argv6[] = {"cl", "@d1.rsp"};       // 9 files
     CHECK(!cc_parse(&a, 2, argv6, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "nested"), "%s", err);
     snprintf(path, sizeof(path), "%s\\self.rsp", dir);
     CHECK(file_write_atomic(path, "-c @self.rsp", 12));
     const char* argv7[] = {"cl", "@self.rsp"};
     CHECK(!cc_parse(&a, 2, argv7, dir, err, sizeof(err)));
-    CHECKF(strstr(err, "nested"), "%s", err);
+    CHECKF(strstr(err, "cycle"), "%s", err);
 
     // Expanded after "--" too (as clang-cl does).
     snprintf(path, sizeof(path), "%s\\src.rsp", dir);
@@ -496,8 +497,8 @@ TEST(test_args_run_cmdline, "args: command line actually run") {
     cc_run_cmdline(&a, &rs, &cmd);
     const char* want =
         "C:\\llvm\\clang-cl.exe /nologo -TP -IK:\\w\\src -MTd -c /Foo\\a.obj.tmp -clang:-MD -clang:-MFo\\a.d.tmp "
-        "-clang:-MTo\\a.obj /Brepro -clang:-ffile-prefix-map=K:\\w\\= -clang:-gno-codeview-command-line "
-        "-clang:-fdebug-compilation-dir=. -- K:\\w\\src\\a.cpp";
+        "-clang:-MTo\\a.obj /Brepro -clang:-ffile-prefix-map=K:\\w\\= -clang:-ffile-prefix-map=K:/w/= "
+        "-clang:-gno-codeview-command-line -clang:-fdebug-compilation-dir=. -- K:\\w\\src\\a.cpp";
     CHECKF(cmd.data && !strcmp(cmd.data, want), "\n got %s\nwant %s", cmd.data, want);
 
     // No root: no remap flags; no -MT when no target; a root with a trailing separator and a space.
@@ -512,8 +513,9 @@ TEST(test_args_run_cmdline, "args: command line actually run") {
     cc_run_cmdline(&a, &rs, &cmd);
     CHECKF(!strcmp(cmd.data, "C:\\llvm\\clang-cl.exe /nologo -TP -IK:\\w\\src -MTd -c \"/Foo b\\a.obj\" -clang:-MD "
                              "\"-clang:-MFo b\\a.d\" \"-clang:-MTo b\\a.obj\" /Brepro "
-                             "\"-clang:-ffile-prefix-map=K:\\my root\\=\" -clang:-gno-codeview-command-line "
-                             "-clang:-fdebug-compilation-dir=. -- K:\\w\\src\\a.cpp"),
+                             "\"-clang:-ffile-prefix-map=K:\\my root\\=\" \"-clang:-ffile-prefix-map=K:/my root/=\" "
+                             "-clang:-gno-codeview-command-line -clang:-fdebug-compilation-dir=. -- "
+                             "K:\\w\\src\\a.cpp"),
            "%s", cmd.data);
     vec_free(&cmd);
     cc_free(&a);
@@ -738,4 +740,212 @@ TEST(test_args_key_root_only_in_paths, "args: root replaced in path options only
     Digest e = key_of("clang-cl -c /D \"EXE=K:/w1/x\" -- K:/w1/a.cpp", "K:/w1");
     Digest f = key_of("clang-cl -c /D \"EXE=K:/w2/x\" -- K:/w2/a.cpp", "K:/w2");
     CHECK(!digest_eq(e, f));
+}
+
+TEST(test_args_security_flag_rejections, "args: /clang:-Xclang, sidecar/untracked, remap-conflicting, reserved paths") {
+    const char* const bad[] = {
+        // /clang:-Xclang bypass & cc1 plugin/sidecar flags
+        "cl -c x.cpp /clang:-Xclang /clang:-include-pch /clang:-Xclang /clang:a.pch",
+        "cl -c x.cpp -clang:-Xclang -clang:-include-pch",
+        "cl -c x.cpp /clang:-Xclang /clang:-load /clang:-Xclang /clang:p.dll",
+        "cl -c x.cpp -Xclang -load -Xclang p.dll",
+        "cl -c x.cpp -Xclang -add-plugin -Xclang myplug",
+        "cl -c x.cpp -Xclang -fplugin=p.dll",
+        "cl -c x.cpp /clang:-Xclang /clang:-emit-llvm",
+        "cl -c x.cpp /clang:-Xclang /clang:-emit-llvm-bc",
+        "cl -c x.cpp /clang:-Xclang /clang:-dependency-file",
+        "cl -c x.cpp /clang:-Xclang -load",                                 // unwrapped next arg
+        // Untracked input & sidecar-writing flags (unwrapped and /clang: wrapped)
+        "cl -c x.cpp -vfsoverlay v.yaml",
+        "cl -c x.cpp /clang:-vfsoverlay /clang:v.yaml",
+        "cl -c x.cpp -ivfsoverlay v.yaml",
+        "cl -c x.cpp /clang:-ivfsoverlay=v.yaml",
+        "cl -c x.cpp -include-pch a.pch",
+        "cl -c x.cpp /clang:-include-pch /clang:a.pch",
+        "cl -c x.cpp --config=my.cfg",
+        "cl -c x.cpp /clang:--config=my.cfg",
+        "cl -c x.cpp -fprofile-use=p.profdata",
+        "cl -c x.cpp /clang:-fprofile-use=p.profdata",
+        "cl -c x.cpp -fprofile-instr-use=p.profdata",
+        "cl -c x.cpp -fprofile-sample-use=p.prof",
+        "cl -c x.cpp -fsanitize-ignorelist=i.txt",
+        "cl -c x.cpp -fsanitize-blacklist=b.txt",
+        "cl -c x.cpp --coverage",
+        "cl -c x.cpp /clang:--coverage",
+        "cl -c x.cpp -ftest-coverage",
+        "cl -c x.cpp -gsplit-dwarf",
+        "cl -c x.cpp /clang:-gsplit-dwarf=single",
+        "cl -c x.cpp -fsave-optimization-record",
+        "cl -c x.cpp -foptimization-record-file=opt.yaml",
+        "cl -c x.cpp -MJout.json",
+        "cl -c x.cpp --serialize-diagnostics d.dia",
+        "cl -c x.cpp -serialize-diagnostics d.dia",
+        // Remap-conflicting flags anywhere in argv (including post-source)
+        "cl -c x.cpp /Brepro-",
+        "cl -c x.cpp -Brepro-",
+        "cl -c x.cpp /clang:-Brepro-",
+        "cl -c x.cpp -gcodeview-command-line",
+        "cl -c x.cpp /clang:-gcodeview-command-line",
+        "cl -c x.cpp -fdebug-compilation-dir=/tmp",
+        "cl -c x.cpp /clang:-fdebug-compilation-dir=/tmp",
+        "cl -c x.cpp -ffile-prefix-map=a=b",
+        "cl -c x.cpp /clang:-ffile-prefix-map=a=b",
+        // Windows reserved device names in /Fo, /Fp, -MF
+        "cl -c x.cpp /FoNUL",
+        "cl -c x.cpp /FoCON.obj",
+        "cl -c x.cpp /Fodir\\AUX\\x.obj",
+        "cl -c x.cpp /Fo\\\\.\\NUL",
+        "cl -c x.cpp /Yupch.h /FpNUL.pch",
+        "cl -c x.cpp -clang:-MD -clang:-MFPRN.d",
+        "cl -c x.cpp -clang:-MD -clang:-MFCOM1",
+    };
+    for (const char* line : bad) {
+        CcArgs a;
+        CHECK(parse(&a, line));
+        CHECKF(!a.cacheable && a.src_index == -1, "'%s' should not be cacheable (why='%s')", line, a.why);
+        cc_free(&a);
+    }
+
+    // -D defines mentioning time macros set has_time_macro_define.
+    const char* const time_defs[] = {
+        "cl -c -DFOO=__DATE__ x.cpp",
+        "cl -c /D BAR=__TIME__ x.cpp",
+        "cl -c /clang:-DBAZ=__TIMESTAMP__ x.cpp",
+        "cl -c /clang:-D /clang:QUX=__DATE__ x.cpp",
+    };
+    for (const char* line : time_defs) {
+        CcArgs a;
+        CHECK(parse(&a, line));
+        CHECKF(a.cacheable && a.has_time_macro_define, "'%s' time macro define not detected", line);
+        cc_free(&a);
+    }
+
+    // -MQ preserved in cc_run_cmdline, and root with '=' disables remap.
+    CcArgs a;
+    CHECK(parse(&a, "cl -c -clang:-MD -clang:-MFx.d -clang:-MQa$b.obj x.cpp"));
+    CHECK(a.cacheable && a.dep_quote);
+    Vec<char> cmd = {};
+    RunSpec rs = {nullptr, nullptr, nullptr, "K:\\a=b"};
+    cc_run_cmdline(&a, &rs, &cmd);
+    CHECKF(cmd.data && strstr(cmd.data, "-clang:-MQa$b.obj") && !strstr(cmd.data, "-ffile-prefix-map"), "%s",
+           cmd.data ? cmd.data : "(null)");
+    vec_free(&cmd);
+    cc_free(&a);
+}
+
+TEST(test_args_bare_yu_does_not_normalize_next_arg, "args: bare /Yu /Yc /Fp do not treat next arg as path") {
+    // Bare /Yu (#pragma hdrstop mode) followed by -DFOO=K:\wt1 must NOT normalize -DFOO across worktrees.
+    Digest a = key_of("clang-cl -c /Yu -DFOO=K:\\wt1 /FpK:\\wt1\\x.pch -- K:\\wt1\\a.cpp", "K:\\wt1");
+    Digest b = key_of("clang-cl -c /Yu -DFOO=K:\\wt2 /FpK:\\wt2\\x.pch -- K:\\wt2\\a.cpp", "K:\\wt2");
+    CHECK(!digest_eq(a, b));
+    Digest c = key_of("clang-cl -c /Yc -DFOO=K:\\wt1 /FpK:\\wt1\\x.pch -- K:\\wt1\\a.cpp", "K:\\wt1");
+    Digest d = key_of("clang-cl -c /Yc -DFOO=K:\\wt2 /FpK:\\wt2\\x.pch -- K:\\wt2\\a.cpp", "K:\\wt2");
+    CHECK(!digest_eq(c, d));
+    Digest e = key_of("clang-cl -c /Fp -DFOO=K:\\wt1 -- K:\\wt1\\a.cpp", "K:\\wt1");
+    Digest f = key_of("clang-cl -c /Fp -DFOO=K:\\wt2 -- K:\\wt2\\a.cpp", "K:\\wt2");
+    CHECK(!digest_eq(e, f));
+    // /Fp: with separate value STILL normalizes its value.
+    Digest g = key_of("clang-cl -c /Yu /Fp: K:\\wt1\\x.pch -- K:\\wt1\\a.cpp", "K:\\wt1");
+    Digest h = key_of("clang-cl -c /Yu /Fp: K:\\wt2\\x.pch -- K:\\wt2\\a.cpp", "K:\\wt2");
+    CHECK(digest_eq(g, h));
+}
+
+TEST(test_args_rsp_hardening, "args: @rsp cycles, expansion bomb, encoding/NUL, \\\\\"\" tokenization") {
+    char dir[sb::PATH_CAP], path[sb::PATH_CAP];
+    test_temp_path8("rsp-sec", dir, sizeof(dir));
+    CHECK(dir_create_all(dir));
+    char err[256] = "";
+    CcArgs a;
+
+    // 1. Indirect cycle (a -> b -> a) caught immediately.
+    snprintf(path, sizeof(path), "%s\\cyc_a.rsp", dir);
+    CHECK(file_write_atomic(path, "@cyc_b.rsp", 10));
+    snprintf(path, sizeof(path), "%s\\cyc_b.rsp", dir);
+    CHECK(file_write_atomic(path, "@cyc_a.rsp", 10));
+    const char* cyc[] = {"cl", "@cyc_a.rsp"};
+    CHECK(!cc_parse(&a, 2, cyc, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "cycle"), "%s", err);
+    cc_free(&a);
+
+    // 2. Expansion bomb: DAG of 6 levels with 2x fanout = 2^6 - 1 = 63 + root = 64; 7 levels > 64 files cap!
+    for (int lv = 0; lv < 7; lv++) {
+        char body[64];
+        snprintf(path, sizeof(path), "%s\\bomb%d.rsp", dir, lv);
+        if (lv < 6) snprintf(body, sizeof(body), "@bomb%d.rsp @bomb%d.rsp", lv + 1, lv + 1);
+        else snprintf(body, sizeof(body), "/DA=1");
+        CHECK(file_write_atomic(path, body, (u32)strlen(body)));
+    }
+    const char* bomb[] = {"cl", "-c", "@bomb0.rsp", "x.cpp"};
+    err[0] = 0;
+    CHECK(!cc_parse(&a, 4, bomb, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "too many response files"), "%s", err);
+    cc_free(&a);
+
+    // 3. Embedded NUL in UTF-8 rsp rejected.
+    const char nul_u8[] = {'-', 'c', ' ', 'x', '.', 'c', 'p', 'p', '\0', '/', 'E'};
+    snprintf(path, sizeof(path), "%s\\nul8.rsp", dir);
+    CHECK(file_write_atomic(path, nul_u8, sizeof(nul_u8)));
+    const char* av_nul8[] = {"cl", "@nul8.rsp"};
+    CHECK(!cc_parse(&a, 2, av_nul8, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "NUL"), "%s", err);
+    cc_free(&a);
+
+    // 4. UTF-16 BE BOM rejected.
+    const u8 u16be[] = {0xFE, 0xFF, 0x00, '-', 0x00, 'c'};
+    snprintf(path, sizeof(path), "%s\\u16be.rsp", dir);
+    CHECK(file_write_atomic(path, u16be, sizeof(u16be)));
+    const char* av_be[] = {"cl", "@u16be.rsp"};
+    CHECK(!cc_parse(&a, 2, av_be, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "UTF-16 BE"), "%s", err);
+    cc_free(&a);
+
+    // 5. Odd-length UTF-16 LE rejected.
+    const u8 u16odd[] = {0xFF, 0xFE, '-', 0x00, 'c'};
+    snprintf(path, sizeof(path), "%s\\u16odd.rsp", dir);
+    CHECK(file_write_atomic(path, u16odd, sizeof(u16odd)));
+    const char* av_odd[] = {"cl", "@u16odd.rsp"};
+    CHECK(!cc_parse(&a, 2, av_odd, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "odd"), "%s", err);
+    cc_free(&a);
+
+    // 6. Embedded U+0000 in UTF-16 LE rejected.
+    const u8 u16nul[] = {0xFF, 0xFE, '-', 0x00, 'c', 0x00, 0x00, 0x00, 'x', 0x00};
+    snprintf(path, sizeof(path), "%s\\u16nul.rsp", dir);
+    CHECK(file_write_atomic(path, u16nul, sizeof(u16nul)));
+    const char* av_u16nul[] = {"cl", "@u16nul.rsp"};
+    CHECK(!cc_parse(&a, 2, av_u16nul, dir, err, sizeof(err)));
+    CHECKF(strstr(err, "NUL"), "%s", err);
+    cc_free(&a);
+
+    // 7. Device & network paths rejected for @rsp.
+    const char* av_dev[] = {"cl", "@\\\\.\\NUL"};
+    CHECK(!cc_parse(&a, 2, av_dev, dir, err, sizeof(err)));
+    cc_free(&a);
+    const char* av_unc[] = {"cl", "@\\\\server\\share\\x.rsp"};
+    CHECK(!cc_parse(&a, 2, av_unc, dir, err, sizeof(err)));
+    cc_free(&a);
+
+    // 8. \\"" inside quotes toggles quoting directly (matches MSVC/clang rsp tokenization).
+    const char qtext[] = "\"/DA=a\\\\\"\"b\" -c x.cpp";
+    snprintf(path, sizeof(path), "%s\\quotes.rsp", dir);
+    CHECK(file_write_atomic(path, qtext, (u32)strlen(qtext)));
+    const char* av_q[] = {"cl", "@quotes.rsp"};
+    CHECKF(cc_parse(&a, 2, av_q, dir, err, sizeof(err)), "%s", err);
+    CHECKF(a.argv.count == 4 && !strcmp(a.argv.data[1], "/DA=a\\b") && !strcmp(a.argv.data[2], "-c") &&
+               !strcmp(a.argv.data[3], "x.cpp"),
+           "got %u: '%s'", a.argv.count, a.argv.count > 1 ? a.argv.data[1] : "");
+    cc_free(&a);
+}
+
+TEST(test_depfile_escaped_colon_target, "args: depfile escaped colon in target does not switch to deps") {
+    Vec<char*> deps = {};
+    // "a\:" has an escaped trailing colon, so "b:" is still a target, and only "c.h" is a dependency.
+    CHECK(depfile_parse("a\\: b: c.h\n", 11, &deps));
+    CHECKF(deps.count == 1 && !strcmp(deps.data[0], "c.h"), "count=%u first='%s'", deps.count,
+           deps.count ? deps.data[0] : "");
+    str_list_free(&deps);
+
+    // Only an escaped colon with no unescaped rule colon is malformed.
+    CHECK(!depfile_parse("a\\: b.h\n", 8, &deps));
+    CHECK(deps.count == 0);
 }
