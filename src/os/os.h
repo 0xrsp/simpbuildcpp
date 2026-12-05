@@ -75,6 +75,15 @@ bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, 
 // Runs with our stdin / stdout / stderr handles inherited (no capture) and waits. False when it couldn't start.
 bool run_inherit(const char* cmdline, const char* cwd, i32* exit_code, char* err, u32 cap);
 void run_result_free(RunResult* r);
+// A started child (the build executor runs many at once): stdout + stderr merged into one pipe, stdin NUL, our
+// console shared (as run_capture). Read `out` to EOF (on any thread; EOF = every holder of the write end exited),
+// wait on `process`, then run_spawned_close.
+struct Spawned {
+    void* process;              // HANDLE, signaled when the child exits
+    void* out;                  // HANDLE, read end of the output pipe
+};
+bool run_spawn(const char* cmdline, const char* cwd, Spawned* s, char* err, u32 cap);
+void run_spawned_close(Spawned* s);     // closes both handles (safe on a zeroed one)
 // Windows-quoted command line from an argv (round-trips through CommandLineToArgvW).
 void cmdline_from_argv(Vec<char>* out, int argc, const char* const* argv);
 

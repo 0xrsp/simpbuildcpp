@@ -193,9 +193,11 @@ files), lowered to a graph of commands, executed with its own dependency log. Co
 ### 10.1 Command line
 
 ```
-simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|release] [-j N] [-k] [-v]
+simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|release] [-j N] [-k] [-v] [-n]
                 [--no-cache] [--clean] [--compdb] [targets...]
 ```
+- Targets: manifest target names, or output paths (relative to the cwd). `-n` prints what would run.
+- `--clean` deletes every edge output (+ depfiles, rsp files) and the log, then stops.
 - `-f` default `simpbuild.sb` in the cwd. `-S` default: the manifest's directory (lets manifests live outside the
   project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`.
 - `-j` default `slots_count() + 2` (the machine-wide slots are the real limit). `-k` keep going after failures.
@@ -287,11 +289,32 @@ sees, so it's decided per target and verified by building (a TU that breaks with
   (explicit, implicit, or discovered from its depfile last time) has an mtime different from the one recorded when the
   edge last ran (different, not newer: going back in git history counts). Recorded mtimes are taken *before* the
   command runs, so an edit during a compile triggers a rebuild next time.
-- Log: `<build dir>\.sb_log` (text, append-only, compacted when > 2× live size): per edge `<output> <cmd hash>
-  <dep count>` then `<mtime> <path>` lines. Depfiles are read after success, folded into the log and deleted.
-- Scheduling: ready edges start in graph order up to `-j`; compile edges run as `simpbuild cc --root=<root> <cmd>`,
-  others as `simpbuild run -- <cmd>` (job slots are taken there); outputs are re-stat'ed when an edge finishes.
-  Ctrl-C kills running children and keeps the log consistent (finished edges recorded, others not).
+- Log: `<build dir>\.sb_log` (text, append-only, compacted when > 2× live size). Every path is written once and
+  records refer to it by number (500 compiles × 400 shared SDK headers would otherwise be 200k path lines):
+  ```
+  # simpbuild log 1                       header (another version: ignored, rewritten)
+  p <id> <path>                           path <id> (0, 1, 2... in order)
+  t <id> <mtime>                          the mtime (FILETIME, decimal) following records mean for <id>
+  e <out id> <cmd hash> <n> <id>...       an edge ran: its first output, SHA-256 of cmdline + rsp + cwd, every
+                                          input (explicit, implicit, from the depfile) with the current `t` value
+  d <out id>                              the edge's record is void (written before it runs again: a failure or a
+                                          crash that leaves an output behind can't look up to date)
+  ```
+  Loading replays the lines; a line that doesn't parse (torn tail, garbage) ends the loading (what follows is dirty)
+  and the log is rewritten before appending. The log is opened without write sharing: a second build in the same
+  build dir fails instead of mixing logs. Depfiles are read after success, folded into the log and deleted; a
+  dependency first seen then and modified after the command started is recorded as "unknown" (dirty next time).
+- Stats: once per node per run. Directories holding ≥ 4 needed nodes are listed once (`FindFirstFileExW`, like
+  ninja) instead of `GetFileAttributesExW` per file (~17 µs each here). No-op of 500 edges × 400 shared discovered
+  deps: ~4.5 ms in release (log parse ~2 ms for 0.9 MB, listings ~1 ms, dirty check ~1 ms); 27 ms with per-file
+  stats.
+- Scheduling: ready edges start in graph order up to `-j` (≤ 64: one `WaitForMultipleObjects`); compile edges run as
+  `simpbuild cc --root=<root> <cmd>`, others as `simpbuild run -- <cmd>` (job slots are taken there); each child's
+  stdout + stderr go to one pipe drained by a reader thread; outputs are re-stat'ed when an edge finishes. Recorded
+  dependencies made by another edge (generated headers) are waited for too. Ctrl-C: the children share the console
+  and get it too; nothing new starts, running edges are waited for, the successful ones recorded.
+- Cost per edge: one extra process (`simpbuild run` / `cc`): ~11–14 ms of process start on this machine (a bare
+  `cmd.exe /c exit 0` costs ~13 ms here; slot + event log are noise). Spread over `-j` parallel edges.
 
 ### 10.6 Migration
 

@@ -100,10 +100,8 @@ static void inherit_list_free(InheritList* l) {
     l->attrs = nullptr;
 }
 
-bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, u32 cap) {
-    *r = {};
-    r->exit_code = -1;
-    vec_append(&r->output, "", 0);
+bool run_spawn(const char* cmdline, const char* cwd, Spawned* s, char* err, u32 cap) {
+    *s = {};
     if (cap) err[0] = 0;
     wchar_t app[WPATH_CAP];
     if (!cmdline || !resolve_app(cmdline, app, WPATH_CAP, err, cap)) return false;
@@ -150,30 +148,12 @@ bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, 
             break;
         }
         CloseHandle(pi.hThread);
-        // Our copy of the write end must go, or the read below never sees EOF.
-        CloseHandle(wr);
-        wr = nullptr;
-        CloseHandle(nul);
-        nul = INVALID_HANDLE_VALUE;
-        // Read until every holder of the write end (the child, anything it started) is gone.
-        for (;;) {
-            if (r->output.cap - r->output.count < 64 * 1024 + 1 &&
-                !vec_reserve(&r->output, r->output.count + 64 * 1024 + 1))
-                break;
-            DWORD got = 0;
-            if (!ReadFile(rd, r->output.data + r->output.count, r->output.cap - r->output.count - 1, &got, nullptr) ||
-                got == 0)
-                break;
-            r->output.count += got;
-        }
-        r->output.data[r->output.count] = 0;
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD code = 0;
-        GetExitCodeProcess(pi.hProcess, &code);
-        r->exit_code = (i32)code;
-        CloseHandle(pi.hProcess);
+        s->process = pi.hProcess;
+        s->out = rd;
+        rd = nullptr;
         ok = true;
     } while (false);
+    // Our copy of the write end must go, or the reader never sees EOF.
     if (rd) CloseHandle(rd);
     if (wr) CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
@@ -181,6 +161,39 @@ bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, 
     free(wcmd);
     free(wcwd);
     return ok;
+}
+
+void run_spawned_close(Spawned* s) {
+    if (s->process) CloseHandle((HANDLE)s->process);
+    if (s->out) CloseHandle((HANDLE)s->out);
+    *s = {};
+}
+
+bool run_capture(const char* cmdline, const char* cwd, RunResult* r, char* err, u32 cap) {
+    *r = {};
+    r->exit_code = -1;
+    vec_append(&r->output, "", 0);
+    Spawned s;
+    if (!run_spawn(cmdline, cwd, &s, err, cap)) return false;
+    // Read until every holder of the write end (the child, anything it started) is gone.
+    for (;;) {
+        if (r->output.cap - r->output.count < 64 * 1024 + 1 &&
+            !vec_reserve(&r->output, r->output.count + 64 * 1024 + 1))
+            break;
+        DWORD got = 0;
+        if (!ReadFile((HANDLE)s.out, r->output.data + r->output.count, r->output.cap - r->output.count - 1, &got,
+                      nullptr) ||
+            got == 0)
+            break;
+        r->output.count += got;
+    }
+    r->output.data[r->output.count] = 0;
+    WaitForSingleObject((HANDLE)s.process, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess((HANDLE)s.process, &code);
+    r->exit_code = (i32)code;
+    run_spawned_close(&s);
+    return true;
 }
 
 bool run_inherit(const char* cmdline, const char* cwd, i32* exit_code, char* err, u32 cap) {
