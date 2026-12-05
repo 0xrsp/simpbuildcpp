@@ -1,0 +1,80 @@
+# libzcomms: mirrors third_party/libzcomms/CMakeLists.txt as a consumer sees it (ZCOMMS_CFG on, no tests / examples).
+# Imported by a project manifest with `import libzcomms.sb base third_party/libzcomms`: relative paths here resolve
+# against the importer's copy of the submodule. zc_ui uses the importer's `imgui` target (CMake: "a consumer that
+# already defines an `imgui` target keeps its own").
+
+# Flags for our own targets: the same baseline every consumer uses (x86-64-v2, no exceptions / RTTI, UTF-8), CFG.
+flags zc_flags
+    cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf
+    defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+
+flags zc_warnings
+    cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+
+# Precompiled header of the areas with enough TUs using <windows.h> to pay off (DESIGN.md §10.4; zc_text has no
+# <windows.h>, zc_fs has 4 TUs: measured no gain).
+set zc_pch <windows.h> <string.h> <stdlib.h> <stdio.h>
+
+# One static library per area: src/<area>/*.cpp + *.c, public headers in include/zc, private ones next to the sources.
+lib zc_core
+    src src/core/*.cpp src/core/*.c
+    public include include
+    include src/core
+    public syslibs kernel32 bcrypt
+    use zc_flags zc_warnings
+    pch $(zc_pch)
+
+lib zc_text                                     # pure: no <windows.h>
+    src src/text/*.cpp src/text/*.c
+    public include include
+    include src/text
+    public use zc_core
+    use zc_flags zc_warnings
+
+lib zc_fs
+    src src/fs/*.cpp src/fs/*.c
+    public include include
+    include src/fs
+    public use zc_text zc_core
+    public syslibs advapi32 shell32 ole32 shlwapi
+    use zc_flags zc_warnings
+
+lib zc_os
+    src src/os/*.cpp src/os/*.c
+    public include include
+    include src/os
+    public use zc_core
+    public syslibs advapi32 shell32 ole32 bcrypt dbghelp
+    use zc_flags zc_warnings
+    pch $(zc_pch)
+
+lib zc_net
+    src src/net/*.cpp src/net/*.c
+    public include include
+    include src/net
+    public use zc_core
+    public syslibs winhttp ws2_32 bcrypt crypt32 advapi32
+    use zc_flags zc_warnings
+    pch $(zc_pch)
+
+# Win32 + D3D11 + Dear ImGui app shell, built against the importer's `imgui`.
+lib zc_ui
+    src src/ui/*.cpp src/ui/*.c
+    public include include
+    include src/ui
+    public use zc_core imgui
+    public syslibs d3d11 dxgi dwmapi windowscodecs comdlg32 shell32 ole32 uuid
+    use zc_flags zc_warnings
+    pch $(zc_pch) imgui.h
+
+# Test harness (zc/test.h). CMake builds zc_test_main as an OBJECT library so wmain is always linked; a static lib
+# works the same here (lld-link takes the entry point from an archive member).
+lib zc_test
+    src src/test/test.cpp
+    public use zc_core
+    use zc_flags zc_warnings
+
+lib zc_test_main
+    src src/test/test_main.cpp
+    public use zc_test
+    use zc_flags

@@ -1,0 +1,85 @@
+# lw-github-gui (Sandcat): mirrors K:\source\lw-github-gui\CMakeLists.txt + cmake/*.cmake. Sources live in the project:
+#     simpbuild build -f projects/lw-github-gui.sb -S K:\source\lw-github-gui
+project lw-gh-gui
+
+# Precompiled header (DESIGN.md §10.4): the SDK + CRT + STL most TUs pull through project headers.
+set lw_pch <windows.h> <atomic> <math.h> <stdio.h> <stdlib.h> <string.h>
+
+# Common flags for all our targets. Baseline x86-64-v2 (SSE4.2 + POPCNT, the Windows 11 24H2 floor).
+flags lw_flags
+    cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus
+    defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    ldflags /DEPENDENTLOADFLAG:0x800                # cmake/hardening.cmake: static imports from System32 only
+
+flags lw_warnings
+    cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+
+# Dear ImGui, docking branch (vendored, warnings off).
+lib imgui
+    src third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp
+        third_party/imgui/imgui_widgets.cpp
+        third_party/imgui/backends/imgui_impl_win32.cpp third_party/imgui/backends/imgui_impl_dx11.cpp
+    public sysinclude third_party/imgui third_party/imgui/backends
+    public defines IMGUI_DISABLE_OBSOLETE_FUNCTIONS IMGUI_DISABLE_DEMO_WINDOWS
+    public defines IMGUI_ENABLE_TEST_ENGINE         # cmake/dev_script.cmake: item hooks for --script
+    defines IMGUI_IMPL_WIN32_DISABLE_GAMEPAD        # cmake/hardening.cmake
+    cflags /W0
+    use lw_flags
+
+# libzcomms (git submodule): zc_ui builds against our imgui (no IMGUI_USE_WCHAR32).
+import libzcomms.sb base third_party/libzcomms
+
+# Core: everything that isn't UI (shared by GUI, CLI and tests), one directory per area.
+lib lw_core
+    src src/core/**/*.cpp src/git/**/*.cpp src/gh/**/*.cpp
+    public include src
+    public use lw_flags zc_core zc_fs zc_os
+    use lw_warnings
+    pch $(lw_pch)
+
+# CLI commands (self-registering, linked with /WHOLEARCHIVE) + the GUI's ImGui-free snapshot / history builders
+# (cmake/cli_bench.cmake).
+lib lw_cli_cmds
+    src src/cli/cmd_*.cpp src/cli/cli.cpp
+    src src/app/repo_logic.cpp src/app/history_logic.cpp
+    public use lw_core
+    use lw_flags lw_warnings
+    pch $(lw_pch)
+
+# GUI: every src/app/*.cpp. The app is called Sandcat (window, About, exe).
+exe lw-gh-gui windows
+    name sandcat
+    src src/app/*.cpp src/app/gui.rc
+    use lw_core zc_ui zc_net imgui lw_flags lw_warnings
+    syslibs d3d11 dxgi dwmapi comdlg32 shell32 ole32 uuid
+    ldflags /MANIFEST:NO
+    rcdeps src/app/app.manifest third_party/inter/Inter-Regular.ttf third_party/inter/Inter-Medium.ttf
+        assets/icon.ico src/app/version.h
+    pch $(lw_pch) imgui.h
+    # app/chrome.h's SbClick enum (SB_NONE, ...) collides with wingdi.h macros: these TUs never see <windows.h>.
+    pch-exclude src/app/actionbar.cpp src/app/demo.cpp src/app/github_ui.cpp src/app/layout.cpp src/app/statusbar.cpp
+
+# CLI: dev / test front end over the same git / gh layers.
+exe lw-gh-cli
+    src src/cli/main_cli.cpp src/cli/app.rc
+    use lw_cli_cmds lw_flags lw_warnings
+    ldflags /MANIFEST:NO /WHOLEARCHIVE:lw_cli_cmds.lib
+    rcdeps src/app/app.manifest assets/icon.ico
+
+# Tests: every tests/*.cpp + the GUI pieces without ImGui they exercise (cmake/tests_*.cmake). The end-to-end tests
+# start sandcat.exe from the build folder (cmake/dev_script.cmake); test_odr.cpp scans the sources (cmake/odr.cmake).
+exe lw-gh-tests
+    src tests/*.cpp src/cli/app.rc
+    src src/app/tasks.cpp src/app/repo_logic.cpp                    # tests_app
+        src/app/changes_logic.cpp src/app/conflicts_logic.cpp       # tests_changes
+        src/app/history_logic.cpp                                   # tests_history
+        src/app/nav_logic.cpp                                       # tests_nav
+        src/app/label_esc.cpp                                       # tests_polish
+        src/app/toolbar_logic.cpp src/app/github_logic.cpp          # tests_toolbar
+    include tests
+    use lw_core lw_flags lw_warnings
+    defines LW_SOURCE_DIR="$(root)"
+    ldflags /MANIFEST:NO
+    rcdeps src/app/app.manifest assets/icon.ico
+    after lw-gh-gui
+    pch $(lw_pch)

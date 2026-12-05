@@ -1,0 +1,647 @@
+// Manifest lowering (DESIGN.md §10.3–10.4): targets -> graph edges with CMake-equivalent command lines, and
+// manifest_load (the area's entry point).
+#include "build/manifest_internal.h"
+#include "os/os.h"
+#include "zc/fileio.h"
+#include "zc/proc.h"
+#include "zc/str.h"
+#include <stdarg.h>
+#include <stdio.h>
+
+namespace sb {
+
+static char* heap_dup(const char* s) {
+    if (!s) return nullptr;
+    const size_t n = strlen(s);
+    char* p = (char*)malloc(n + 1);
+    if (p) memcpy(p, s, n + 1);
+    return p;
+}
+
+static const char* const DEFAULT_SYSLIBS[] = {"kernel32.lib", "user32.lib", "gdi32.lib",    "winspool.lib",
+                                              "shell32.lib",  "ole32.lib",  "oleaut32.lib", "uuid.lib",
+                                              "comdlg32.lib", "advapi32.lib"};
+
+static bool is_debug(const Mf* m) { return !strcmp(m->config, "debug"); }
+static bool is_release(const Mf* m) { return !strcmp(m->config, "release"); }
+
+// The active config block (or null).
+static const Target* config_block(const Mf* m) {
+    for (u32 i = 0; i < m->configs.count; i++)
+        if (!strcmp(m->configs.data[i].name, m->config)) return &m->configs.data[i];
+    return nullptr;
+}
+
+// `path` relative to `base` (both absolute, normalized): "a\b", "..\x\y"; another drive: "_<drive>\rest".
+static bool rel_path(const char* path, const char* base, char* out, u32 cap) {
+    u32 off;
+    if (path_under(path, base, &off)) {
+        str_copy(out, cap, path + off);
+        return true;
+    }
+    // Common leading segments (case-insensitive).
+    u32 i = 0, last_sep = 0;
+    while (path[i] && base[i]) {
+        char a = path[i], b = base[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) break;
+        if (a == '\\') last_sep = i;
+        i++;
+    }
+    out[0] = 0;
+    if (!base[i] && path[i] == '\\') last_sep = i;
+    if (last_sep == 0 || (path[1] == ':' && base[1] == ':' && (path[0] | 32) != (base[0] | 32))) {
+        // Nothing in common (another drive / share).
+        const int k = path[1] == ':' ? snprintf(out, cap, "_%c%s", path[0], path + 2)
+                                     : snprintf(out, cap, "_unc%s", path + 1);
+        return k > 0 && (u32)k < cap;
+    }
+    u32 ups = 0;
+    for (const char* p = base + last_sep; *p; p++)
+        if (*p == '\\') ups++;
+    u32 k = 0;
+    for (u32 u = 0; u < ups; u++) {
+        if (k + 3 >= cap) return false;
+        memcpy(out + k, "..\\", 3);
+        k += 3;
+    }
+    const char* rest = path + last_sep + 1;
+    const u32 rl = (u32)strlen(rest);
+    if (k + rl + 1 > cap) return false;
+    memcpy(out + k, rest, rl + 1);
+    return true;
+}
+
+// Object-path form of a relative path: ".." segments become "__".
+static void dotdot_to_underscores(char* p) {
+    for (char* s = p; *s;) {
+        if (s[0] == '.' && s[1] == '.' && (s[2] == '\\' || !s[2]) && (s == p || s[-1] == '\\')) s[0] = s[1] = '_';
+        while (*s && *s != '\\') s++;
+        if (*s) s++;
+    }
+}
+
+static void fwd(char* p) {
+    for (; *p; p++)
+        if (*p == '\\') *p = '/';
+}
+
+struct Cmd {
+    Vec<char> v;
+};
+static void arg(Cmd* c, const char* a) { cmdline_arg(&c->v, a); }
+static void argf(Cmd* c, const char* fmt, ...) PRINTF_FMT(2, 3);
+static void argf(Cmd* c, const char* fmt, ...) {
+    char buf[PATH_CAP * 2 + 64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    cmdline_arg(&c->v, buf);
+}
+
+struct Lower {
+    Mf* m;
+    Graph* g;
+    char clang_cl[PATH_CAP], lld_link[PATH_CAP], llvm_lib[PATH_CAP], llvm_rc[PATH_CAP];
+};
+
+// Adds the edge (outputs linked); false + err on a duplicate output.
+static bool finish_edge(Lower* L, u32 e) { return graph_link_outputs(L->g, e, L->m->err, L->m->cap); }
+
+static bool abs_in_build(Lower* L, const char* rel, char* out) {
+    if (snprintf(out, PATH_CAP, "%s\\%s", L->m->build, rel) >= (int)PATH_CAP)
+        return mf_fail_plain(L->m, "path too long: %s\\%s", L->m->build, rel);
+    return true;
+}
+
+static void write_if_changed(const char* path, const char* text) {
+    Vec<char> old = {};
+    const bool same = file_read(path, &old) && old.count == strlen(text) && memcmp(old.data, text, old.count) == 0;
+    vec_free(&old);
+    if (!same) file_write_atomic_ex(path, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0);
+}
+
+// Compile flags shared by every TU of a target (everything before the per-source / PCH flags).
+static void compile_flags(Lower* L, const CompileReqs* r, u8 lang, Cmd* c) {
+    Mf* m = L->m;
+    const Target* cfg = config_block(m);
+    arg(c, L->clang_cl);
+    arg(c, "/nologo");
+    arg(c, lang == LANG_C ? "-TC" : "-TP");
+    if (cfg)
+        for (u32 i = 0; i < cfg->defines.count; i++) argf(c, "-D%s", cfg->defines.data[i].s);
+    for (u32 i = 0; i < r->defines.count; i++) argf(c, "-D%s", r->defines.data[i]);
+    if (cfg)
+        for (u32 i = 0; i < cfg->include.count; i++) argf(c, "-I%s", cfg->include.data[i].s);
+    for (u32 i = 0; i < r->include.count; i++) argf(c, "-I%s", r->include.data[i]);
+    if (cfg)
+        for (u32 i = 0; i < cfg->sysinclude.count; i++) argf(c, "-imsvc%s", cfg->sysinclude.data[i].s);
+    for (u32 i = 0; i < r->sysinclude.count; i++) argf(c, "-imsvc%s", r->sysinclude.data[i]);
+    arg(c, "/DWIN32");
+    arg(c, "/D_WINDOWS");
+    if (is_debug(m)) {
+        arg(c, "/Ob0");
+        arg(c, "/Od");
+        arg(c, "/RTC1");
+    } else if (is_release(m)) {
+        arg(c, "/O2");
+        arg(c, "/Ob2");
+        arg(c, "/DNDEBUG");
+    }
+    if (lang == LANG_C)
+        argf(c, "-std:c%u", m->cstd);
+    else
+        argf(c, "-std:c++%u", m->cxxstd);
+    if (is_debug(m)) {
+        arg(c, "-MTd");
+        arg(c, "-Zi");
+    } else if (is_release(m)) {
+        arg(c, "-MT");
+    }
+    if (cfg)
+        for (u32 i = 0; i < cfg->cflags.count; i++) arg(c, cfg->cflags.data[i].s);
+    for (u32 i = 0; i < r->cflags.count; i++) arg(c, r->cflags.data[i]);
+}
+
+// One compile edge: obj = path relative to the build dir.
+static bool compile_edge(Lower* L, u32 ti, const char* source, const char* obj, const CompileReqs* r, u8 lang, u8 kind, i32 pch_edge_node, const char* pch_path,
+                         const char* pch_header, const Vec<u32>* order) {
+    Mf* m = L->m;
+    char obj_abs[PATH_CAP], dep_abs[PATH_CAP], dep_rel[PATH_CAP];
+    if (snprintf(dep_rel, sizeof(dep_rel), "%s.d", obj) >= (int)sizeof(dep_rel))
+        return mf_fail_plain(m, "path too long: %s", obj);
+    if (!abs_in_build(L, obj, obj_abs) || !abs_in_build(L, dep_rel, dep_abs)) return false;
+    Cmd c = {};
+    compile_flags(L, r, lang, &c);
+    if (pch_header) {
+        if (kind == EDGE_PCH)
+            argf(&c, "/Yc%s", pch_header);
+        else
+            argf(&c, "/Yu%s", pch_header);
+        argf(&c, "/Fp%s", pch_path);
+        argf(&c, "/FI%s", pch_header);
+    }
+    argf(&c, "-clang:-MD");
+    argf(&c, "-clang:-MT%s", obj);
+    argf(&c, "-clang:-MF%s", dep_rel);
+    argf(&c, "/Fo%s", obj);
+    arg(&c, "-c");
+    arg(&c, "--");
+    arg(&c, source);
+
+    char desc[PATH_CAP + 32], rel[PATH_CAP];
+    if (kind == EDGE_PCH) {
+        snprintf(desc, sizeof(desc), "PCH %s", m->targets.data[ti].name);
+    } else {
+        if (!rel_path(source, m->root, rel, sizeof(rel))) str_copy(rel, sizeof(rel), source);
+        fwd(rel);
+        snprintf(desc, sizeof(desc), "CC %s", rel);
+    }
+    Graph* g = L->g;
+    const u32 in = graph_node(g, source);
+    const u32 out = graph_node(g, obj_abs);
+    u32 pch_node = 0;
+    if (pch_header) {
+        char pch_abs[PATH_CAP];
+        if (!abs_in_build(L, pch_path, pch_abs)) {
+            vec_free(&c.v);
+            return false;
+        }
+        pch_node = graph_node(g, pch_abs);
+    }
+    Edge* e = graph_add_edge(g, kind);
+    const u32 ei = g->edges.count - 1;
+    e->desc = heap_dup(desc);
+    e->cmdline = heap_dup(c.v.data);
+    e->cwd = heap_dup(m->build);
+    e->source = heap_dup(source);
+    e->depfile = heap_dup(dep_abs);
+    vec_push(&e->ins, in);
+    vec_push(&e->outs, out);
+    if (pch_header && kind == EDGE_PCH) vec_push(&e->outs, pch_node);
+    if (pch_header && kind != EDGE_PCH) {
+        vec_push(&e->implicit, pch_node);
+        if (pch_edge_node >= 0) vec_push(&e->order_only, (u32)pch_edge_node);
+    }
+    for (u32 i = 0; i < order->count; i++) vec_push(&e->order_only, order->data[i]);
+    vec_free(&c.v);
+    return finish_edge(L, ei);
+}
+
+static bool rc_edge(Lower* L, u32 ti, const char* source, const char* res, const CompileReqs* r,
+                    const Vec<u32>* order) {
+    Mf* m = L->m;
+    const Target* cfg = config_block(m);
+    char res_abs[PATH_CAP];
+    if (!abs_in_build(L, res, res_abs)) return false;
+    Cmd c = {};
+    arg(&c, L->llvm_rc);
+    arg(&c, "/nologo");
+    if (cfg)
+        for (u32 i = 0; i < cfg->defines.count; i++) argf(&c, "-D%s", cfg->defines.data[i].s);
+    for (u32 i = 0; i < r->defines.count; i++) argf(&c, "-D%s", r->defines.data[i]);
+    arg(&c, "-DWIN32");
+    if (is_debug(m)) arg(&c, "-D_DEBUG");
+    if (cfg) {
+        for (u32 i = 0; i < cfg->include.count; i++) argf(&c, "-I%s", cfg->include.data[i].s);
+    }
+    for (u32 i = 0; i < r->include.count; i++) argf(&c, "-I%s", r->include.data[i]);
+    if (cfg)
+        for (u32 i = 0; i < cfg->sysinclude.count; i++) argf(&c, "-I%s", cfg->sysinclude.data[i].s);
+    for (u32 i = 0; i < r->sysinclude.count; i++) argf(&c, "-I%s", r->sysinclude.data[i]);
+    arg(&c, "/FO");
+    arg(&c, res);
+    arg(&c, source);
+
+    char desc[PATH_CAP + 8], rel[PATH_CAP];
+    if (!rel_path(source, m->root, rel, sizeof(rel))) str_copy(rel, sizeof(rel), source);
+    fwd(rel);
+    snprintf(desc, sizeof(desc), "RC %s", rel);
+    Graph* g = L->g;
+    const u32 in = graph_node(g, source);
+    const u32 out = graph_node(g, res_abs);
+    Vec<u32> deps = {};
+    const Target* t = &m->targets.data[ti];
+    for (u32 i = 0; i < t->rcdeps.count; i++) vec_push(&deps, graph_node(g, t->rcdeps.data[i]));
+    Edge* e = graph_add_edge(g, EDGE_RC);
+    const u32 ei = g->edges.count - 1;
+    e->desc = heap_dup(desc);
+    e->cmdline = heap_dup(c.v.data);
+    e->cwd = heap_dup(m->build);
+    vec_push(&e->ins, in);
+    vec_push(&e->outs, out);
+    for (u32 i = 0; i < deps.count; i++) vec_push(&e->implicit, deps.data[i]);
+    for (u32 i = 0; i < order->count; i++) vec_push(&e->order_only, order->data[i]);
+    vec_free(&deps);
+    vec_free(&c.v);
+    return finish_edge(L, ei);
+}
+
+// Response file line: one path, quoted when needed (Windows rules, like the command line).
+static void rsp_line(Vec<char>* rsp, const char* path) {
+    Vec<char> q = {};
+    cmdline_arg(&q, path);
+    vec_append(rsp, q.data, q.count);
+    vec_append(rsp, "\n", 1);
+    vec_free(&q);
+}
+
+static bool has_manifest_flag(const Vec<const char*>* ldflags) {
+    for (u32 i = 0; i < ldflags->count; i++) {
+        const char* f = ldflags->data[i];
+        if (f[0] != '/' && f[0] != '-') continue;
+        char low[16] = {};
+        for (u32 k = 0; k < 15 && f[1 + k]; k++) low[k] = (char)((f[1 + k] >= 'A' && f[1 + k] <= 'Z') ? f[1 + k] + 32 : f[1 + k]);
+        if (!strcmp(low, "manifest") || !strncmp(low, "manifest:", 9)) return true;
+    }
+    return false;
+}
+
+static bool lower_target(Lower* L, u32 ti) {
+    Mf* m = L->m;
+    Graph* g = L->g;
+    const Target* t = &m->targets.data[ti];
+    const char* name = t->name;
+
+    // Order-only inputs: the outputs of `after` targets.
+    Vec<u32> order = {};
+    for (u32 i = 0; i < t->afters.count; i++) vec_push(&order, graph_node(g, m->targets.data[t->afters.data[i].target].out_path));
+
+    bool ok = true;
+    if (t->kind == TK_CMD) {
+        Cmd c = {};
+        if (t->runs.count == 1) {
+            const RunCmd r = t->runs.data[0];
+            const char* prog = t->run_args.data[r.first];
+            char exe[PATH_CAP];
+            if (strpbrk(prog, "\\/")) {
+                if (!mf_path(m, t->decl, prog, exe, sizeof(exe))) ok = false;
+            } else if (!find_program(prog, exe, sizeof(exe))) {
+                ok = mf_fail(m, t->decl, "command '%s': program '%s' not found on PATH", name, prog);
+            }
+            if (ok) {
+                arg(&c, exe);
+                for (u32 i = 1; i < r.count; i++) arg(&c, t->run_args.data[r.first + i]);
+            }
+        } else {
+            // Several run lines: cmd.exe /S /C "a && b" (/S: the outer quotes are stripped, the rest is verbatim).
+            char sys[PATH_CAP];
+            if (!find_program("cmd.exe", sys, sizeof(sys))) str_copy(sys, sizeof(sys), "C:\\Windows\\System32\\cmd.exe");
+            Vec<char> inner = {};
+            for (u32 k = 0; k < t->runs.count && ok; k++) {
+                const RunCmd r = t->runs.data[k];
+                if (k) vec_append(&inner, " &&", 3);
+                for (u32 i = 0; i < r.count && ok; i++) {
+                    if (!cmdline_arg_cmd(&inner, t->run_args.data[r.first + i]))
+                        ok = mf_fail(m, t->decl, "command '%s': '%s' can't be passed through cmd.exe", name,
+                                     t->run_args.data[r.first + i]);
+                }
+            }
+            if (ok) {
+                arg(&c, sys);
+                vec_append(&c.v, " /S /C \"", 8);
+                vec_append(&c.v, inner.data, inner.count);
+                vec_append(&c.v, "\"", 1);
+            }
+            vec_free(&inner);
+        }
+        if (ok) {
+            Vec<u32> ins = {}, outs = {};
+            for (u32 i = 0; i < t->ins.count; i++) vec_push(&ins, graph_node(g, t->ins.data[i]));
+            for (u32 i = 0; i < t->outs.count; i++) vec_push(&outs, graph_node(g, t->outs.data[i]));
+            char desc[300];
+            snprintf(desc, sizeof(desc), "CMD %s", name);
+            Edge* e = graph_add_edge(g, EDGE_CMD);
+            const u32 ei = g->edges.count - 1;
+            e->desc = heap_dup(desc);
+            e->cmdline = heap_dup(c.v.data);
+            e->cwd = heap_dup(t->cwd ? t->cwd : m->build);
+            e->ins = ins;
+            e->outs = outs;
+            for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
+            ok = finish_edge(L, ei);
+            if (ok)
+                for (u32 i = 0; i < e->outs.count; i++) vec_push(&g->defaults, g->edges.data[ei].outs.data[i]);
+        }
+        vec_free(&c.v);
+        vec_free(&order);
+        return ok;
+    }
+
+    CompileReqs reqs;
+    mf_compile_reqs(m, ti, &reqs);
+    t = &m->targets.data[ti];
+
+    // Objects: obj\<target>\<source relative to root>.obj ("..": "__").
+    Vec<const char*> objs = {};     // relative to the build dir, in source order (arena)
+    bool any_cxx_pch = false;
+    if (t->pch.count) {
+        for (u32 i = 0; i < t->srcs.count; i++) {
+            if (t->srcs.data[i].lang != LANG_CXX) continue;
+            bool excl = false;
+            for (u32 k = 0; k < t->pch_exclude.count && !excl; k++) excl = glob_match(t->pch_exclude.data[k], t->srcs.data[i].path);
+            if (!excl) any_cxx_pch = true;
+        }
+    }
+    char pch_h[PATH_CAP] = {}, pch_rel[PATH_CAP] = {};
+    i32 pch_out_node = -1;
+    if (any_cxx_pch) {
+        // gen\<target>\pch.h + pch.cpp (rewritten only when their content changes: stable mtimes). No absolute
+        // paths inside (they're content-hashed dependencies, shared across worktrees).
+        char dir[PATH_CAP], pch_cpp[PATH_CAP];
+        Vec<char> h = {};
+        vec_append_str(&h, "// Generated by simpbuild: the precompiled header of this target (manifest `pch`).\n"
+                           "#pragma once\n");
+        for (u32 i = 0; i < t->pch.count; i++) {
+            const char* hdr = t->pch.data[i];
+            vec_append_str(&h, "#include ");
+            if (hdr[0] == '<') {
+                vec_append_str(&h, hdr);
+            } else {
+                vec_append_str(&h, "\"");
+                vec_append_str(&h, hdr);
+                vec_append_str(&h, "\"");
+            }
+            vec_append_str(&h, "\n");
+        }
+        if (snprintf(dir, sizeof(dir), "%s\\gen\\%s", m->build, name) >= (int)sizeof(dir) ||
+            snprintf(pch_h, sizeof(pch_h), "%s\\pch.h", dir) >= (int)sizeof(pch_h) ||
+            snprintf(pch_cpp, sizeof(pch_cpp), "%s\\pch.cpp", dir) >= (int)sizeof(pch_cpp) ||
+            snprintf(pch_rel, sizeof(pch_rel), "obj\\%s\\%s.pch", name, name) >= (int)sizeof(pch_rel)) {
+            vec_free(&h);
+            ok = mf_fail_plain(m, "path too long: %s", dir);
+        } else {
+            write_if_changed(pch_h, h.data);
+            write_if_changed(pch_cpp, "// Generated by simpbuild.\n#include \"pch.h\"\n");
+            vec_free(&h);
+            char obj[PATH_CAP];
+            snprintf(obj, sizeof(obj), "obj\\%s\\pch.cpp.obj", name);
+            ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h, &order);
+            if (ok) {
+                vec_push(&objs, mf_strdup(m, obj));
+                char pch_abs[PATH_CAP];
+                abs_in_build(L, pch_rel, pch_abs);
+                pch_out_node = (i32)graph_node(g, pch_abs);
+            }
+        }
+        t = &m->targets.data[ti];
+    }
+    for (u32 i = 0; i < t->srcs.count && ok; i++) {
+        const Src s = t->srcs.data[i];
+        char rel[PATH_CAP], obj[PATH_CAP];
+        if (!rel_path(s.path, m->root, rel, sizeof(rel))) {
+            ok = mf_fail_plain(m, "path too long: %s", s.path);
+            break;
+        }
+        dotdot_to_underscores(rel);
+        if (snprintf(obj, sizeof(obj), "obj\\%s\\%s.%s", name, rel, s.lang == LANG_RC ? "res" : "obj") >=
+            (int)sizeof(obj)) {
+            ok = mf_fail_plain(m, "path too long: %s", s.path);
+            break;
+        }
+        if (s.lang == LANG_RC) {
+            ok = rc_edge(L, ti, s.path, obj, &reqs, &order);
+        } else {
+            bool use_pch = s.lang == LANG_CXX && any_cxx_pch;
+            for (u32 k = 0; use_pch && k < t->pch_exclude.count; k++)
+                if (glob_match(t->pch_exclude.data[k], s.path)) use_pch = false;
+            ok = compile_edge(L, ti, s.path, obj, &reqs, s.lang, EDGE_CC, pch_out_node, pch_rel,
+                              use_pch ? pch_h : nullptr, &order);
+        }
+        t = &m->targets.data[ti];
+        vec_push(&objs, mf_strdup(m, obj));
+    }
+    compile_reqs_free(&reqs);
+    if (!ok) {
+        vec_free(&objs);
+        vec_free(&order);
+        return false;
+    }
+
+    // lib / link.
+    const char* out_path = t->out_path;
+    char out_file[PATH_CAP], rsp_path[PATH_CAP], desc[300];
+    const char* slash = strrchr(out_path, '\\');
+    str_copy(out_file, sizeof(out_file), slash ? slash + 1 : out_path);
+    if (snprintf(rsp_path, sizeof(rsp_path), "%s\\rsp\\%s.rsp", m->build, out_file) >= (int)sizeof(rsp_path)) {
+        vec_free(&objs);
+        vec_free(&order);
+        return mf_fail_plain(m, "path too long: %s", out_file);
+    }
+    Vec<char> rsp = {};
+    vec_append(&rsp, "", 0);
+    for (u32 i = 0; i < objs.count; i++) rsp_line(&rsp, objs.data[i]);
+    Cmd c = {};
+    Vec<u32> ins = {}, implicit = {}, outs = {};
+    for (u32 i = 0; i < objs.count; i++) {
+        char a[PATH_CAP];
+        abs_in_build(L, objs.data[i], a);
+        vec_push(&ins, graph_node(g, a));
+    }
+    vec_push(&outs, graph_node(g, out_path));
+    u8 kind;
+    if (t->kind == TK_LIB) {
+        kind = EDGE_LIB;
+        arg(&c, L->llvm_lib);
+        arg(&c, "/nologo");
+        arg(&c, "/machine:x64");
+        argf(&c, "/out:%s", out_file);
+        argf(&c, "@%s", rsp_path);
+        snprintf(desc, sizeof(desc), "LIB %s", out_file);
+    } else {
+        kind = EDGE_LINK;
+        LinkReqs lr;
+        mf_link_reqs(m, ti, &lr);
+        t = &m->targets.data[ti];
+        const Target* cfg = config_block(m);
+        char base[PATH_CAP];
+        str_copy(base, sizeof(base), out_file);
+        char* dot = strrchr(base, '.');
+        if (dot) *dot = 0;
+        arg(&c, L->lld_link);
+        arg(&c, "/nologo");
+        argf(&c, "@%s", rsp_path);
+        argf(&c, "/out:%s", out_file);
+        argf(&c, "/pdb:%s.pdb", base);
+        if (t->kind == TK_DLL) {
+            arg(&c, "/dll");
+            argf(&c, "/implib:%s.lib", base);
+            char implib[PATH_CAP];
+            snprintf(implib, sizeof(implib), "%s\\%s.lib", m->build, base);
+            vec_push(&outs, graph_node(g, implib));
+        } else {
+            arg(&c, t->windows ? "/subsystem:windows" : "/subsystem:console");
+        }
+        argf(&c, "/PDBSOURCEPATH:%s", m->root);
+        arg(&c, "/machine:x64");
+        if (is_debug(m)) {
+            arg(&c, "/debug");
+            arg(&c, "/INCREMENTAL");
+        } else if (is_release(m)) {
+            arg(&c, "/INCREMENTAL:NO");
+        }
+        Vec<const char*> ldflags = {};
+        if (cfg)
+            for (u32 i = 0; i < cfg->ldflags.count; i++) push_unique(&ldflags, cfg->ldflags.data[i].s);
+        for (u32 i = 0; i < lr.ldflags.count; i++) push_unique(&ldflags, lr.ldflags.data[i]);
+        // CMake (vs_link_exe) embeds the default manifest unless the target says /MANIFEST:NO.
+        if (!has_manifest_flag(&ldflags)) arg(&c, "/MANIFEST:EMBED");
+        for (u32 i = 0; i < ldflags.count; i++) arg(&c, ldflags.data[i]);
+        for (u32 i = 0; i < lr.libs.count; i++) {
+            const Target* lib = &m->targets.data[lr.libs.data[i]];
+            char lib_path[PATH_CAP], lib_rel[PATH_CAP];
+            if (lib->kind == TK_DLL) {
+                str_copy(lib_path, sizeof(lib_path), lib->out_path);
+                char* d = strrchr(lib_path, '.');
+                if (d) str_copy(d, (u32)(sizeof(lib_path) - (d - lib_path)), ".lib");
+            } else {
+                str_copy(lib_path, sizeof(lib_path), lib->out_path);
+            }
+            if (!rel_path(lib_path, m->build, lib_rel, sizeof(lib_rel))) str_copy(lib_rel, sizeof(lib_rel), lib_path);
+            arg(&c, lib_rel);
+            vec_push(&implicit, graph_node(g, lib_path));
+        }
+        Vec<const char*> syslibs = {};
+        for (u32 i = 0; i < lr.syslibs.count; i++) push_unique(&syslibs, lr.syslibs.data[i]);
+        if (cfg)
+            for (u32 i = 0; i < cfg->syslibs.count; i++) push_unique(&syslibs, cfg->syslibs.data[i].s);
+        for (const char* s : DEFAULT_SYSLIBS) push_unique(&syslibs, s);
+        for (u32 i = 0; i < syslibs.count; i++) arg(&c, syslibs.data[i]);
+        vec_free(&ldflags);
+        vec_free(&syslibs);
+        link_reqs_free(&lr);
+        snprintf(desc, sizeof(desc), "LINK %s", out_file);
+    }
+    Edge* e = graph_add_edge(g, kind);
+    const u32 ei = g->edges.count - 1;
+    e->desc = heap_dup(desc);
+    e->cmdline = heap_dup(c.v.data);
+    e->cwd = heap_dup(m->build);
+    e->rspfile = heap_dup(rsp_path);
+    e->rsp = heap_dup(rsp.data);
+    e->ins = ins;
+    e->implicit = implicit;
+    e->outs = outs;
+    for (u32 i = 0; i < order.count; i++) vec_push(&e->order_only, order.data[i]);
+    ok = finish_edge(L, ei);
+    if (ok) vec_push(&g->defaults, g->edges.data[ei].outs.data[0]);
+    vec_free(&c.v);
+    vec_free(&rsp);
+    vec_free(&objs);
+    vec_free(&order);
+    return ok;
+}
+
+bool mf_lower(Mf* m, Graph* g) {
+    Lower L = {m, g, {}, {}, {}, {}};
+    str_copy(L.clang_cl, sizeof(L.clang_cl), m->o->clang_cl);
+    if (snprintf(L.lld_link, PATH_CAP, "%s\\lld-link.exe", m->tools) >= (int)PATH_CAP ||
+        snprintf(L.llvm_lib, PATH_CAP, "%s\\llvm-lib.exe", m->tools) >= (int)PATH_CAP ||
+        snprintf(L.llvm_rc, PATH_CAP, "%s\\llvm-rc.exe", m->tools) >= (int)PATH_CAP)
+        return mf_fail_plain(m, "path too long: %s", m->tools);
+    for (u32 i = 0; i < m->targets.count; i++) {
+        const Target* t = &m->targets.data[i];
+        if (t->kind == TK_FLAGS) continue;
+        if (!lower_target(&L, i)) return false;
+        t = &m->targets.data[i];
+        const char* n = t->name;
+        vec_push(&g->target_names, heap_dup(n));
+        vec_push(&g->target_nodes, graph_node(g, t->out_path));
+    }
+    return true;
+}
+
+// ---- entry point ---------------------------------------------------------------------------------------------------
+
+bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
+    if (cap) err[0] = 0;
+    Mf m = {};
+    m.o = o;
+    m.err = err;
+    m.cap = cap;
+    m.cstd = 11;
+    m.cxxstd = 20;
+    if (!arena_init(&m.arena, 4ull * GiB)) return snprintf(err, cap, "out of memory"), false;
+    bool ok = true;
+    char file[PATH_CAP];
+    path_absolute(o->file, nullptr, file, sizeof(file));
+    if (!file[0] || !path_is_absolute(file)) ok = mf_fail_plain(&m, "%s: the manifest path must be absolute", o->file);
+    const char* cfg = o->config && o->config[0] ? o->config : "debug";
+    if (ok && str_copy(m.config, sizeof(m.config), cfg) != strlen(cfg)) ok = mf_fail_plain(&m, "config name too long");
+    if (ok) {
+        if (o->source_root && o->source_root[0])
+            path_absolute(o->source_root, nullptr, m.root, sizeof(m.root));
+        else
+            path_dir_of(m.root, sizeof(m.root), file);
+        if (o->build_dir && o->build_dir[0])
+            path_absolute(o->build_dir, nullptr, m.build, sizeof(m.build));
+        else if (snprintf(m.build, sizeof(m.build), "%s\\build\\sb-%s", m.root, m.config) < (int)sizeof(m.build))
+            path_normalize(m.build);
+        else
+            m.build[0] = 0;
+        path_dir_of(m.tools, sizeof(m.tools), o->clang_cl ? o->clang_cl : "");
+        if (!m.root[0] || !m.build[0]) ok = mf_fail_plain(&m, "source root / build dir path too long");
+        else if (!o->clang_cl || !m.tools[0]) ok = mf_fail_plain(&m, "no clang-cl path");
+    }
+    if (ok) ok = mf_parse_file(&m, file, m.root, ~0u);
+    if (ok && strcmp(m.config, "debug") && strcmp(m.config, "release")) {
+        bool known = false;
+        for (u32 i = 0; i < m.configs.count; i++) known |= !strcmp(m.configs.data[i].name, m.config);
+        if (!known) ok = mf_fail_plain(&m, "unknown config '%s' (debug, release or a `config` block)", m.config);
+    }
+    if (ok) ok = mf_resolve(&m);
+    if (ok) {
+        str_copy(g->root, sizeof(g->root), m.root);
+        str_copy(g->build_dir, sizeof(g->build_dir), m.build);
+        str_copy(g->config, sizeof(g->config), m.config);
+        for (u32 i = 0; i < m.files.count; i++) vec_push(&g->manifest_files, heap_dup(m.files.data[i].path));
+        ok = mf_lower(&m, g);
+    }
+    if (ok) ok = graph_check(g, err, cap);
+    mf_free(&m);
+    return ok;
+}
+
+}   // namespace sb
