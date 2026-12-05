@@ -20,7 +20,7 @@ int cmd_run(int argc, char** argv) {
     i32 code = 1;
     char err[512] = "";
     bool ok;
-    if (env_flag("SIMPBUILD_DISABLE")) {
+    if (cmd_env_flag("SIMPBUILD_DISABLE")) {
         ok = run_inherit(cmdline.data, nullptr, &code, err, sizeof(err));
         if (!ok) err_printf("simpbuild: can't run %s: %s\n", argv[first], err);
         vec_free(&cmdline);

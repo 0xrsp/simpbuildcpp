@@ -162,13 +162,13 @@ int cmd_config(int argc, char** argv) {
 
     char cwd[PATH_CAP], root[PATH_CAP];
     if (!cwd_get(cwd, sizeof(cwd))) cwd[0] = 0;
-    if (env_get("SIMPBUILD_REMAP", a, sizeof(a)) && strcmp(a, "0") == 0)
+    if (cmd_env("SIMPBUILD_REMAP", a, sizeof(a)) && strcmp(a, "0") == 0)
         out_printf("root             (remap off: SIMPBUILD_REMAP=0)\n");
     else if (cwd[0] && root_detect(nullptr, cwd, root, sizeof(root)))
         out_printf("root             %s\n", root);
     else
         out_printf("root             (none for %s)\n", cwd);
-    if (env_flag("SIMPBUILD_DISABLE")) out_printf("disabled         SIMPBUILD_DISABLE is set\n");
+    if (cmd_env_flag("SIMPBUILD_DISABLE")) out_printf("disabled         SIMPBUILD_DISABLE is set\n");
 
     char cc[PATH_CAP];
     if (!find_program("clang-cl", cc, sizeof(cc))) {

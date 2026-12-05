@@ -27,7 +27,7 @@ void cmd_command_tail(int argc, char** argv, int first, Vec<char>* out) {
     cmdline_from_argv(out, argc - first, argv + first);
 }
 
-bool env_get(const char* name, char* out, u32 cap) {
+bool cmd_env(const char* name, char* out, u32 cap) {
     out[0] = 0;
     wchar_t wname[128];
     if (!wide_from_utf8(wname, ARRAY_COUNT(wname), name)) return false;
@@ -39,9 +39,9 @@ bool env_get(const char* name, char* out, u32 cap) {
     return utf8_from_wide(out, cap, buf) > 0;
 }
 
-bool env_flag(const char* name) {
+bool cmd_env_flag(const char* name) {
     char v[64];
-    return env_get(name, v, sizeof(v)) && v[0] && strcmp(v, "0") != 0;
+    return cmd_env(name, v, sizeof(v)) && v[0] && strcmp(v, "0") != 0;
 }
 
 static const char USAGE[] =

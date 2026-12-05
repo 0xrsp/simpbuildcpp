@@ -196,8 +196,8 @@ extern const char* g_cmdline;
 // tail of g_cmdline when it splits into exactly those arguments, else re-quoted from argv.
 void cmd_command_tail(int argc, char** argv, int first, Vec<char>* out);
 // Environment variable as UTF-8. False when unset (out = "").
-bool env_get(const char* name, char* out, u32 cap);
+bool cmd_env(const char* name, char* out, u32 cap);
 // True when the variable is set to something other than "" / "0".
-bool env_flag(const char* name);
+bool cmd_env_flag(const char* name);
 
 }   // namespace sb

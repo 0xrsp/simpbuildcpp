@@ -79,7 +79,7 @@ PRINTF_FMT(4, 5) bool fail(Cc* c, char* why, u32 cap, const char* fmt, ...) {
 void hash_env(Hasher* h, const char* name) {
     char v[4096];
     hasher_str(h, name);
-    bool set = env_get(name, v, sizeof(v));
+    bool set = cmd_env(name, v, sizeof(v));
     hasher_u64(h, set ? 1 : 0);
     hasher_str(h, set ? v : "");
 }
@@ -366,7 +366,7 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     const char* src = c->args.argv.data[c->args.src_index];     // expanded argv (response files inlined)
 
     // Root (DESIGN.md §2) and its spelling in this command (§3: the prefix map must match the command's paths).
-    if (!(env_get("SIMPBUILD_REMAP", err, sizeof(err)) && strcmp(err, "0") == 0))
+    if (!(cmd_env("SIMPBUILD_REMAP", err, sizeof(err)) && strcmp(err, "0") == 0))
         c->has_root = root_detect(c->root_opt, c->cwd, c->root, sizeof(c->root));
     if (c->has_root) {
         u32 n = (u32)strlen(c->root);
@@ -478,7 +478,7 @@ int cmd_cc(int argc, char** argv) {
     }
 
     int code;
-    if (env_flag("SIMPBUILD_DISABLE")) {
+    if (cmd_env_flag("SIMPBUILD_DISABLE")) {
         code = 1;
         char err[512] = "";
         i32 ec = 1;
