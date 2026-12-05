@@ -120,7 +120,14 @@ static void write_if_changed(const char* path, const char* text) {
     Vec<char> old = {};
     const bool same = file_read(path, &old) && old.count == strlen(text) && memcmp(old.data, text, old.count) == 0;
     vec_free(&old);
-    if (!same) file_write_atomic_ex(path, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0);
+    if (same) return;
+    // Written a second in the past: the PCH compile starts right after this, and `simpbuild cc` stores nothing built
+    // from a file modified just before it started (racing an editor — impossible for a file we generate). Dirty checks
+    // compare mtimes for inequality, so a backdated but changed file still rebuilds.
+    if (file_write_atomic_ex(path, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0)) {
+        u64 ms = 0;
+        if (file_mtime_ms(path, &ms) && ms > 1000) file_set_mtime_ms(path, ms - 1000);
+    }
 }
 
 // Compile flags shared by every TU of a target (everything before the per-source / PCH flags).

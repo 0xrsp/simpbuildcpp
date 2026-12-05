@@ -46,7 +46,7 @@ Ninja then runs `simpbuild cc <clang-cl.exe> <args...>` for every compile. simpb
 **File identity**: a file under the root = SHA-256 of its content (worktree-independent, small files). Outside the
 root (SDK, MSVC, LLVM headers) = H(path, size, mtime) — immutable in practice, no read needed.
 
-Not stored (still compiled, result returned): a dependency under the root modified less than 2 s before the compile
+Not stored (still compiled, result returned): a dependency under the root modified less than 100 ms before the compile
 started (racing an editor), a source / header under the root using `__DATE__`, `__TIME__` or `__TIMESTAMP__`, a
 non-zero exit (errors aren't cached).
 
@@ -156,7 +156,7 @@ shared. What is shared is everything compiled *with* one:
   `passthrough`). The old sidecar `<pch>.sbkey` is deleted first; after success simpbuild writes a new one: one line,
   the hex of H("simpbuild-pch", key1 of this compile — same rules as any key1 — and every dependency's (path with
   `<root>`, identity) from its depfile). It is worktree-independent like any key. Written temp + rename after the
-  `.pch` exists, so sidecar mtime ≥ pch mtime. A failed compile, `__DATE__` / a dependency modified < 2 s ago, or no
+  `.pch` exists, so sidecar mtime ≥ pch mtime. A failed compile, `__DATE__` / a dependency modified < 100 ms before it, or no
   `.pch` → no sidecar.
 - **`/Yu`** (use): cacheable. key1 additionally hashes the sidecar's digest. No sidecar, malformed, or older than the
   `.pch` → passthrough (`why` = "pch without simpbuild key"); no `.pch` → passthrough ("PCH not found").
@@ -182,7 +182,7 @@ Verified with clang-cl 23.1.5 (`/Yc"pch.h" /Fp<t>.pch /FIpch.h` on a generated p
 Consequences: the PCH's inputs are in every `/Yu` key twice (sidecar + depfile), harmless. Generated PCH files
 (pch.h / pch.cpp) are content-identified dependencies under the root: they must not contain the root (CMake's
 `cmake_pch.hxx` names project headers by absolute path, so CMake-PCH TUs are cached per worktree only) and must be
-rewritten only when their content changes (a fresh mtime invalidates the `.pch`, and a dependency < 2 s old means no
+rewritten only when their content changes (a fresh mtime invalidates the `.pch`, and a dependency < 100 ms old means no
 sidecar for that build).
 
 ### 9.3 `simpbuild serve`: compile on save
@@ -222,7 +222,7 @@ the `--prewarm` / recording parts of `src/cmd/cc.cpp`.
   whose key still hits is one process start). Test: daemon threads suspended while 300 files are written.
 - **Scheduling**: a changed dependency marks its records pending. They are queued (newest change first, no
   duplicates, a running record is not started twice) once there was no relevant change for 300 ms **and** the last
-  one is 2.1 s old: `cc` stores nothing built from a file modified < 2 s before it started (§2), so an earlier
+  one is 400 ms old: `cc` stores nothing built from a file modified < 100 ms before it started (§2), so an earlier
   prewarm would compile for nothing. At most max(1, `slots_count()`/2) run at once, each `"<self> cc --prewarm
   [--root=<root>] <argv...>"` in the record's cwd with the record's environment + `SIMPBUILD_DIR`, in a job object
   (below-normal priority class for the whole tree, killed with the daemon), and still under a machine-wide job slot.

@@ -29,7 +29,7 @@ constexpr u32 MAX_ROOTS = 256;
 constexpr u32 MAX_RUNNING = 32;
 constexpr u32 MAX_ERRORS = 8;
 constexpr u64 DEBOUNCE_MS = 300;            // quiet time after the last relevant change
-constexpr u64 SETTLE_MS = 2100;             // cc stores nothing built from a file modified < 2 s before it started
+constexpr u64 SETTLE_MS = 400;              // cc stores nothing built from a file modified < 100 ms before it started
 constexpr u32 OVERFLOW_BURST = 256;         // a watch buffer overflow prewarms at most this many records of the root
 constexpr u32 WATCH_BUF = 64 * 1024;        // ReadDirectoryChangesW buffer per root (env SIMPBUILD_SERVE_WATCH_BUF:
                                             // tests force overflows with a small one)

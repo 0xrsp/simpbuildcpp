@@ -309,7 +309,7 @@ bool key_hits(Cc* c) {
 // `why` set when the result must not be stored (EV_NOSTORE), true when stored or a store error was logged.
 bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u32 cap) {
     if (c->src_flags & ID_TIME_MACRO) return why_false(why, cap, "__DATE__/__TIME__ in the source");
-    if (c->src_flags & ID_TOO_NEW) return why_false(why, cap, "source modified < 2 s ago");
+    if (c->src_flags & ID_TOO_NEW) return why_false(why, cap, "source modified as the compile started");
     Vec<char> dtext = {};
     if (!file_read(dep_abs, &dtext)) return why_false(why, cap, "depfile not written");
     Vec<char*> deps = {};
@@ -335,7 +335,7 @@ bool store_result(Cc* c, const RunResult& rr, const char* dep_abs, char* why, u3
             snprintf(why, cap, "__DATE__/__TIME__ in %s", deps.data[i]);
             ok = false;
         } else if (flags & ID_TOO_NEW) {
-            snprintf(why, cap, "%s modified < 2 s ago", deps.data[i]);
+            snprintf(why, cap, "%s modified as the compile started", deps.data[i]);
             ok = false;
         } else if (!record_dep(c, abs, rec, sizeof(rec)) || strchr(deps.data[i], '\n')) {
             snprintf(why, cap, "dependency path too long");
@@ -517,7 +517,9 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     if (!toolchain_fingerprint(c->store.dir, c->compiler, &c->toolchain, err, sizeof(err)))
         return fail(c, why, cap, "toolchain fingerprint: %s", err);
 
-    id_init(&c->ids, c->has_root ? c->root : nullptr, now_filetime() - 2 * FILETIME_PER_SEC);
+    // Files written after the compile started are "too new" (DESIGN.md §2). 100 ms of margin: NTFS stamps writes
+    // with the clock tick (~16 ms), so a write after the start can look up to one tick older than it.
+    id_init(&c->ids, c->has_root ? c->root : nullptr, now_filetime() - FILETIME_PER_SEC / 10);
     c->ids_ok = true;
     path_absolute(src, c->cwd, c->src_abs, sizeof(c->src_abs));
     if (!c->src_abs[0] || !file_identity(&c->ids, c->src_abs, &c->src_id, &c->src_flags))
