@@ -1,6 +1,9 @@
 #pragma once
-// clang-cl command lines (DESIGN.md §4): parse + classify, key material, the command actually run, depfiles.
+// clang-cl command lines (DESIGN.md §4): parse + classify, key material, the command actually run, depfiles, and the
+// shared cached-compile driver used by both `simpbuild cc` and `simpbuild build`.
 #include "sb/base.h"
+#include "cache/store.h"
+#include "os/os.h"
 
 namespace sb {
 
@@ -70,5 +73,68 @@ bool depfile_parse(const char* text, u32 len, Vec<char*>* deps);
 void depfile_escape(Vec<char>* out, const char* path);
 
 void str_list_free(Vec<char*>* v);  // frees every string and the vector
+
+// ---- cached compile driver (shared by `simpbuild cc` and in-process `simpbuild build`) -----------------------
+
+struct CcKeyEnv {
+    bool ok;
+    bool is_set;
+    Vec<char> val;
+};
+
+struct CcShared {
+    Store store;
+    bool store_ok;
+    char store_err[512];
+    bool disabled;                      // SIMPBUILD_DISABLE=1
+    bool remap_enabled;                 // SIMPBUILD_REMAP != "0"
+    bool passthrough_env_ok;
+    char passthrough_env_why[160];
+    CcKeyEnv key_env[4];                // CL, _CL_, CCC_OVERRIDE_OPTIONS, SOURCE_DATE_EPOCH
+
+    bool has_default_root;
+    char default_root_opt[PATH_CAP];
+    char default_root[PATH_CAP];
+    IdCtx ids;                          // thread-safe shared file identities
+
+    void* tc_lock;                      // SRWLOCK protecting cached toolchain lookup
+    char tc_arg0[PATH_CAP];
+    char tc_cwd[PATH_CAP];
+    char tc_compiler[PATH_CAP];
+    Digest tc_digest;
+    bool tc_cached;
+
+    void* log_lock;                     // SRWLOCK protecting batched event log lines
+    Vec<char> log_buf;
+};
+
+void cc_shared_init(CcShared* s, const char* root_opt, const char* base_cwd);
+void cc_shared_log(CcShared* s, u8 ev, u32 ms, const char* detail);
+void cc_shared_flush_logs(CcShared* s);
+void cc_shared_free(CcShared* s);
+
+struct CcExecReq {
+    const char* root_opt;               // --root=<dir>, or null
+    const char* cwd;                    // working directory (null = current process cwd)
+    int argc;                           // compiler argv (0 = split raw_cmdline with CommandLineToArgvW)
+    const char* const* argv;
+    const char* raw_cmdline;            // raw compiler command line (for passthrough)
+    const char* caller_depfile_abs;     // optional: stale depfile to delete before a real compile / passthrough
+    bool prewarm;                       // --prewarm
+    bool capture_io;                    // true: capture output into out->output instead of inheriting stdio
+    bool skip_depfile_write;            // true: return parsed dependencies in out->deps instead of leaving a depfile
+};
+
+struct CcExecOut {
+    i32 exit_code;
+    bool spawn_failed;
+    char err[512];
+    Vec<char> output;
+    bool have_deps;
+    Vec<char*> deps;
+};
+
+// Executes one compiler invocation (using `shared` when non-null, else standalone per-invocation state).
+int cc_exec(CcShared* shared, const CcExecReq* req, CcExecOut* out);
 
 }   // namespace sb

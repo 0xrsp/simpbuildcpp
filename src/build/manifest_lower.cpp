@@ -414,12 +414,18 @@ static bool lower_target(Lower* L, u32 ti) {
     const Target* t = &m->targets.data[ti];
     const char* name = t->name;
 
-    // Order-only inputs: the outputs of `after` targets.
-    Vec<u32> order = {};
+    // Order-only inputs: custom commands in `after` may generate headers/sources, so compile/rc edges wait for them;
+    // binary targets (exe / dll / lib) and `link-after` entries only produce runtime/archive outputs, so only the
+    // target's final edge (lib / link / cmd) waits for them, allowing sources to compile in parallel.
+    Vec<u32> compile_order = {}, final_order = {};
     for (u32 i = 0; i < t->afters.count; i++) {
-        const u32 an = graph_node(g, m->targets.data[t->afters.data[i].target].out_path);
-        if (an == ~0u || !vec_push(&order, an)) {
-            vec_free(&order);
+        const Use& af = t->afters.data[i];
+        const Target* dep = &m->targets.data[af.target];
+        const u32 an = graph_node(g, dep->out_path);
+        const bool need_for_compile = !af.pub && dep->kind == TK_CMD;
+        if (an == ~0u || !vec_push(&final_order, an) || (need_for_compile && !vec_push(&compile_order, an))) {
+            vec_free(&compile_order);
+            vec_free(&final_order);
             return mf_fail_plain(m, "out of memory");
         }
     }
@@ -469,7 +475,7 @@ static bool lower_target(Lower* L, u32 ti) {
                 e->ins = ins;
                 e->outs = outs;
                 ok = e->desc && e->cmdline && e->cwd;
-                for (u32 i = 0; ok && i < order.count; i++) ok = vec_push(&e->order_only, order.data[i]);
+                for (u32 i = 0; ok && i < final_order.count; i++) ok = vec_push(&e->order_only, final_order.data[i]);
                 if (!ok) {
                     mf_fail_plain(m, "out of memory");
                 } else {
@@ -486,20 +492,23 @@ static bool lower_target(Lower* L, u32 ti) {
             vec_free(&extra);
         }
         vec_free(&c.v);
-        vec_free(&order);
+        vec_free(&compile_order);
+        vec_free(&final_order);
         return ok;
     }
 
     for (u32 i = 0; i < t->pch.count; i++) {
         if (!valid_pch_header(t->pch.data[i])) {
-            vec_free(&order);
+            vec_free(&compile_order);
+            vec_free(&final_order);
             return mf_fail(m, t->decl, "invalid `pch` header '%s'", t->pch.data[i]);
         }
     }
 
     CompileReqs reqs;
     if (!mf_compile_reqs(m, ti, &reqs)) {
-        vec_free(&order);
+        vec_free(&compile_order);
+        vec_free(&final_order);
         return false;
     }
     t = &m->targets.data[ti];
@@ -552,7 +561,8 @@ static bool lower_target(Lower* L, u32 ti) {
             char obj[PATH_CAP];
             if (ok && snprintf(obj, sizeof(obj), "obj\\%s\\pch.cpp.obj", name) >= (int)sizeof(obj))
                 ok = mf_fail_plain(m, "path too long: %s", name);
-            if (ok) ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h, &order);
+            if (ok)
+                ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h, &compile_order);
             if (ok) {
                 const char* obj_dup = mf_strdup(m, obj);
                 char pch_abs[PATH_CAP];
@@ -583,13 +593,13 @@ static bool lower_target(Lower* L, u32 ti) {
             break;
         }
         if (s.lang == LANG_RC) {
-            ok = rc_edge(L, ti, s.path, obj, &reqs, &order);
+            ok = rc_edge(L, ti, s.path, obj, &reqs, &compile_order);
         } else {
             bool use_pch = s.lang == LANG_CXX && any_cxx_pch;
             for (u32 k = 0; use_pch && k < t->pch_exclude.count; k++)
                 if (glob_match(t->pch_exclude.data[k], s.path)) use_pch = false;
             ok = compile_edge(L, ti, s.path, obj, &reqs, s.lang, EDGE_CC, pch_out_node, pch_rel,
-                              use_pch ? pch_h : nullptr, &order);
+                              use_pch ? pch_h : nullptr, &compile_order);
         }
         t = &m->targets.data[ti];
         if (ok) {
@@ -600,7 +610,8 @@ static bool lower_target(Lower* L, u32 ti) {
     compile_reqs_free(&reqs);
     if (!ok) {
         vec_free(&objs);
-        vec_free(&order);
+        vec_free(&compile_order);
+        vec_free(&final_order);
         return false;
     }
 
@@ -611,7 +622,8 @@ static bool lower_target(Lower* L, u32 ti) {
     str_copy(out_file, sizeof(out_file), slash ? slash + 1 : out_path);
     if (snprintf(rsp_path, sizeof(rsp_path), "%s\\rsp\\%s.rsp", m->build, out_file) >= (int)sizeof(rsp_path)) {
         vec_free(&objs);
-        vec_free(&order);
+        vec_free(&compile_order);
+        vec_free(&final_order);
         return mf_fail_plain(m, "path too long: %s", out_file);
     }
     Vec<char> rsp = {};
@@ -741,7 +753,7 @@ static bool lower_target(Lower* L, u32 ti) {
         e->implicit = implicit;
         e->outs = outs;
         ok = e->desc && e->cmdline && e->cwd && e->rspfile && e->rsp;
-        for (u32 i = 0; ok && i < order.count; i++) ok = vec_push(&e->order_only, order.data[i]);
+        for (u32 i = 0; ok && i < final_order.count; i++) ok = vec_push(&e->order_only, final_order.data[i]);
         if (!ok) {
             mf_fail_plain(m, "out of memory");
         } else {
@@ -753,7 +765,8 @@ static bool lower_target(Lower* L, u32 ti) {
     vec_free(&c.v);
     vec_free(&rsp);
     vec_free(&objs);
-    vec_free(&order);
+    vec_free(&compile_order);
+    vec_free(&final_order);
     return ok;
 }
 

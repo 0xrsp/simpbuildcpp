@@ -14,6 +14,7 @@ namespace {
 constexpr u32 OUT_MAX_BYTES = 64 * 1024 * 1024;
 constexpr u64 OBJ_MAX_BYTES = 1024ull * 1024 * 1024;
 constexpr u32 COPY_BUF = 1024 * 1024;
+constexpr u32 STACK_COPY_BUF = 64 * 1024;
 constexpr char OUT_MAGIC[] = "simpbuild-result 1 ";
 }   // namespace
 
@@ -27,20 +28,33 @@ static bool result_paths(const Store* s, const Digest& r, char* obj, char* out) 
     return obj[0] && out[0];
 }
 
-// Copies the rest of `src` into a new temp file next to target8, hashing it. True: the temp file is complete and
-// closed (path in wtmp). False: no temp file left behind, *code set.
-static bool copy_to_temp(HANDLE src, const char* target8, wchar_t* wtmp, Digest* digest, u64* size, u32* code) {
+// Copies the rest of `src` into a new temp file next to target8, hashing it. When `keep_open` is non-null, returns
+// the open temp handle in *keep_open instead of closing it so the caller can rename without re-opening.
+static bool copy_to_temp(HANDLE src, u64 size_hint, const char* target8, wchar_t* wtmp, HANDLE* keep_open,
+                         Digest* digest, u64* size, u32* code) {
+    if (keep_open) *keep_open = INVALID_HANDLE_VALUE;
     HANDLE t = create_temp(target8, wtmp, code);
     if (t == INVALID_HANDLE_VALUE) return false;
-    u8* buf = (u8*)malloc(COPY_BUF);
-    bool ok = buf != nullptr;
-    if (!ok) *code = ERROR_NOT_ENOUGH_MEMORY;
+    u8 stack_buf[STACK_COPY_BUF];
+    u32 chunk = STACK_COPY_BUF;
+    u8* heap_buf = nullptr;
+    u8* buf = stack_buf;
+    bool ok = true;
+    if (size_hint > STACK_COPY_BUF) {
+        chunk = size_hint < COPY_BUF ? (u32)size_hint : COPY_BUF;
+        heap_buf = (u8*)malloc(chunk);
+        if (heap_buf) {
+            buf = heap_buf;
+        } else {
+            chunk = STACK_COPY_BUF;
+        }
+    }
     Hasher h;
     hasher_begin(&h);
     u64 total = 0;
     while (ok) {
         DWORD got = 0;
-        if (!ReadFile(src, buf, COPY_BUF, &got, nullptr)) {
+        if (!ReadFile(src, buf, chunk, &got, nullptr)) {
             *code = GetLastError();
             ok = false;
             break;
@@ -59,17 +73,21 @@ static bool copy_to_temp(HANDLE src, const char* target8, wchar_t* wtmp, Digest*
         }
         total += got;
     }
-    free(buf);
+    free(heap_buf);
     Digest d = hasher_end(&h);
     if (ok && digest_is_zero(d)) {
         *code = ERROR_INVALID_FUNCTION;     // BCrypt failed
         ok = false;
     }
-    if (!CloseHandle(t) && ok) {
-        *code = GetLastError();
-        ok = false;
-    }
     if (!ok) {
+        CloseHandle(t);
+        DeleteFileW(wtmp);
+        return false;
+    }
+    if (keep_open) {
+        *keep_open = t;
+    } else if (!CloseHandle(t)) {
+        *code = GetLastError();
         DeleteFileW(wtmp);
         return false;
     }
@@ -99,9 +117,12 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
     }
     // Object into a temp file first (hash known), then the .out, then the object renamed in: an .obj that exists
     // always has its .out.
+    LARGE_INTEGER src_sz = {};
+    u64 src_hint = (GetFileSizeEx(src, &src_sz) && src_sz.QuadPart > 0) ? (u64)src_sz.QuadPart : COPY_BUF;
     Digest d;
     u64 size = 0;
-    bool ok = copy_to_temp(src, obj8, wtmp, &d, &size, &code);
+    HANDLE htmp = INVALID_HANDLE_VALUE;
+    bool ok = copy_to_temp(src, src_hint, obj8, wtmp, &htmp, &d, &size, &code);
     CloseHandle(src);
     if (!ok) {
         set_err(err, cap, obj8, code);
@@ -113,6 +134,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
     u64 total = (hn > 0 && (u32)hn < sizeof(head)) ? (u64)hn + text_len : (u64)OUT_MAX_BYTES + 1;
     char* body = total <= OUT_MAX_BYTES ? (char*)malloc((size_t)total) : nullptr;
     if (!body) {
+        CloseHandle(htmp);
         DeleteFileW(wtmp);
         snprintf(err, cap, "%s: output too large", out8);
         return false;
@@ -123,13 +145,16 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
     free(body);
     if (ok) {
         if (!to_wide(obj8, w)) {
+            CloseHandle(htmp);
             ok = false;
             code = ERROR_FILENAME_EXCED_RANGE;
         } else {
-            ok = move_replace(wtmp, w, &code);
+            ok = close_and_move_temp(htmp, wtmp, w, &code);
+            htmp = INVALID_HANDLE_VALUE;
         }
         if (!ok) set_err(err, cap, obj8, code);
     }
+    if (htmp != INVALID_HANDLE_VALUE) CloseHandle(htmp);
     if (!ok) DeleteFileW(wtmp);
     return ok;
 }
@@ -194,13 +219,15 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     }
     Digest got;
     u64 got_size = 0;
-    if (!copy_to_temp(src, dest_obj, wtmp, &got, &got_size, &code)) {
+    HANDLE htmp = INVALID_HANDLE_VALUE;
+    if (!copy_to_temp(src, want_size, dest_obj, wtmp, &htmp, &got, &got_size, &code)) {
         free(out);
         CloseHandle(src);
         set_err(err, cap, dest_obj, code);
         return false;
     }
     if (got_size != want_size || !digest_eq(got, want)) {
+        CloseHandle(htmp);
         DeleteFileW(wtmp);
         free(out);
         CloseHandle(src);
@@ -209,6 +236,7 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     // Prepare the output text before renaming wtmp over dest_obj so OOM never leaves a half-applied hit.
     text->count = 0;
     if (!vec_append(text, out + text_off, len - text_off)) {
+        CloseHandle(htmp);
         DeleteFileW(wtmp);
         free(out);
         CloseHandle(src);
@@ -222,7 +250,7 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
         SetFileTime(src, nullptr, nullptr, &ft);
     }
     CloseHandle(src);
-    if (!move_replace(wtmp, wdest, &code)) {
+    if (!close_and_move_temp(htmp, wtmp, wdest, &code)) {
         DeleteFileW(wtmp);
         text->count = 0;
         if (text->data) text->data[0] = 0;

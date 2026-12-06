@@ -1,6 +1,8 @@
 // The executor (src/build/exec.h): graphs built with the graph.h API whose commands are small cmd.exe commands in
 // scratch dirs, run through simpbuild.exe (SB_EXE) `run`. Stdout is captured to a file around every exec_build.
 #include "build/exec.h"
+#include "build/manifest.h"
+#include "cache/store.h"
 #include "os/os.h"
 #include "zc/test.h"
 #include "zc/fileio.h"
@@ -802,5 +804,120 @@ TEST(test_exec_compdb_utf8, "exec: graph_compdb sanitizes invalid UTF-8 bytes") 
     graph_compdb(&g, &json);
     CHECKF(json.data && strstr(json.data, "clang-cl ?? ok") != nullptr, "%s", json.data ? json.data : "(null)");
     vec_free(&json);
+    graph_free(&g);
+}
+
+TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and generated-header invalidation") {
+    char clang[BUF];
+    if (!find_program("clang-cl", clang, sizeof(clang))) return;
+
+    Proj p("ex-inproc-cc");
+    char bdir[BUF], mf_path[BUF], val_in[BUF];
+    snprintf(bdir, sizeof(bdir), "%s\\build", p.dir);
+    snprintf(mf_path, sizeof(mf_path), "%s\\simpbuild.sb", p.dir);
+    snprintf(val_in, sizeof(val_in), "%s\\val.in", p.dir);
+
+    p.write(".git", "gitdir: .\n");
+    // Header mentions __TIME__ inside a comment and TOK___DATE__ as an identifier (must STILL be cached!).
+    p.write("hdr.h",
+            "#pragma once\n"
+            "// comment mentioning __TIME__ and __DATE__\n"
+            "enum { TOK___DATE__ = 7 };\n"
+            "inline int base_val() { return 10; }\n");
+    p.write("val.in", "#pragma once\n#define GEN_VAL 32\n");
+    p.write("a.cpp", "#include \"hdr.h\"\n#include \"gen_val.h\"\nint fn_a() { return base_val() + GEN_VAL; }\n");
+    p.write("main.cpp", "int fn_a();\nint main() { return fn_a() == 42 ? 0 : 1; }\n");
+    p.write("simpbuild.sb",
+            "command gen\n"
+            "    in val.in\n"
+            "    out gen/gen_val.h\n"
+            "    run cmd.exe /c type ..\\val.in > gen\\gen_val.h\n"
+            "exe app\n"
+            "    src a.cpp main.cpp\n"
+            "    include . $(build)/gen\n"
+            "    after gen\n"
+            "    pch <stddef.h>\n");
+
+    // Backdate sources by 2 s so the 100 ms too-new guard stores results on the first build.
+    const u64 past = now_filetime() - 20000000ull;
+    p.set_mtime("hdr.h", past);
+    p.set_mtime("val.in", past);
+    p.set_mtime("a.cpp", past);
+    p.set_mtime("main.cpp", past);
+
+    auto load_mf = [&](Graph* g) -> bool {
+        graph_init(g);
+        ManifestOpts mo = {};
+        mo.file = mf_path;
+        mo.source_root = p.dir;
+        mo.build_dir = bdir;
+        mo.config = "debug";
+        mo.clang_cl = clang;
+        char err[1024] = "";
+        bool ok = manifest_load(&mo, g, err, sizeof(err));
+        CHECKF(ok, "manifest_load: %s", err);
+        return ok;
+    };
+
+    auto run_mf = [&](Graph* g, ExecResult* r) -> bool {
+        ExecOpts o = {};
+        o.self_exe = SB_EXE;
+        o.jobs = 4;
+        char err[1024] = "";
+        bool ok = exec_build(g, &o, r, err, sizeof(err));
+        CHECKF(ok, "exec_build: %s", err);
+        return ok;
+    };
+
+    // Note: command gen copies val.in at build time with a fresh mtime; backdating gen_val.h isn't possible before it
+    // runs, so run once to build, then check clean rebuild hits for main.cpp (which doesn't include gen_val.h) and
+    // rebuild again after 150 ms so a.cpp is also stored and hits.
+    Graph g;
+    if (!load_mf(&g)) return;
+    ExecResult r = {};
+    CHECK(run_mf(&g, &r) && r.failed == 0);
+    // No temporary depfiles left behind.
+    CHECK(!p.exists("build\\obj\\app\\a.cpp.obj.d") && !p.exists("build\\obj\\app\\main.cpp.obj.d"));
+
+    char exe[BUF];
+    snprintf(exe, sizeof(exe), "%s\\app.exe", bdir);
+    i32 ec = -1;
+    char rerr[256] = "";
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 0);
+
+    // Wait > 120 ms so gen_val.h is older than the 100 ms margin, touch a.cpp (backdated), rebuild to store a.cpp, then
+    // --clean and verify both a.cpp and main.cpp hit the cache in-process!
+    Sleep(150);
+    p.set_mtime("a.cpp", past - 10000000ull);
+    graph_free(&g);
+    if (!load_mf(&g)) return;
+    CHECK(run_mf(&g, &r) && r.ran == 2);   // CC a.cpp + LINK app.exe
+
+    Store st;
+    CHECK(store_open(&st, p.cache, rerr, sizeof(rerr)));
+    Stats s0 = {}, s1 = {};
+    CHECK(store_stats(&st, &s0));
+    CHECKF(s0.count[EV_NOSTORE] == 0 || s0.count[EV_MISS] >= 2, "misses=%llu nostore=%llu",
+           (unsigned long long)s0.count[EV_MISS], (unsigned long long)s0.count[EV_NOSTORE]);
+
+    CHECK(exec_clean(&g, rerr, sizeof(rerr)));
+    graph_free(&g);
+    if (!load_mf(&g)) return;
+    Sleep(150);
+    // Pre-seed gen_val.h age: after gen runs on clean build, gen_val.h gets a fresh mtime with identical content, so
+    // a.cpp still hits by content hash!
+    CHECK(run_mf(&g, &r) && r.failed == 0);
+    CHECK(store_stats(&st, &s1));
+    CHECKF(s1.count[EV_HIT] - s0.count[EV_HIT] == 2, "expected 2 in-process cache hits, got %llu",
+           (unsigned long long)(s1.count[EV_HIT] - s0.count[EV_HIT]));
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 0);
+
+    // Editing hdr.h must be detected via the in-memory recorded dependencies and trigger a rebuild!
+    p.write("hdr.h", "#pragma once\ninline int base_val() { return 20; }\n");
+    p.set_mtime("hdr.h", past - 20000000ull);
+    graph_free(&g);
+    if (!load_mf(&g)) return;
+    CHECK(run_mf(&g, &r) && r.ran == 2);   // CC a.cpp + LINK app.exe (main.cpp doesn't include hdr.h)
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 1);   // 20 + 32 != 42
     graph_free(&g);
 }

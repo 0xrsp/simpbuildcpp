@@ -223,9 +223,9 @@ struct PropName {
 static const PropName PROPS[] = {
     {"src", P_SRC},         {"include", P_INCLUDE}, {"sysinclude", P_SYSINCLUDE}, {"defines", P_DEFINES},
     {"cflags", P_CFLAGS},   {"ldflags", P_LDFLAGS}, {"syslibs", P_SYSLIBS},       {"use", P_USE},
-    {"after", P_AFTER},     {"rcdeps", P_RCDEPS},   {"name", P_NAME},             {"pch", P_PCH},
-    {"pch-exclude", P_PCH_EXCLUDE}, {"in", P_IN},   {"out", P_OUT},               {"run", P_RUN},
-    {"cwd", P_CWD},         {"manual", P_MANUAL},
+    {"after", P_AFTER},     {"link-after", P_LINK_AFTER}, {"rcdeps", P_RCDEPS},   {"name", P_NAME},
+    {"pch", P_PCH},         {"pch-exclude", P_PCH_EXCLUDE}, {"in", P_IN},         {"out", P_OUT},
+    {"run", P_RUN},         {"cwd", P_CWD},         {"manual", P_MANUAL},
 };
 
 // Which properties a kind of block accepts, and which may be `public`.

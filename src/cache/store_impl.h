@@ -26,9 +26,12 @@ bool full_path_w(const wchar_t* w, wchar_t* out);
 // Renames the open file `h` (opened with DELETE access) to to_full, replacing; posix = FileRenameInfoEx with
 // FILE_RENAME_FLAG_POSIX_SEMANTICS. Last error set on failure.
 bool rename_handle(HANDLE h, const wchar_t* to_full, bool posix);
-// Creates "<target8>.<16 hex>.tmp" (CREATE_NEW, GENERIC_WRITE) next to the target, creating the parent folder when
-// it's missing. wtmp gets the temp path. INVALID_HANDLE_VALUE + *code on failure.
+// Creates "<target8>.<16 hex>.tmp" (CREATE_NEW, GENERIC_WRITE | DELETE | SYNCHRONIZE) next to the target, creating
+// the parent folder when it's missing. wtmp gets the temp path. INVALID_HANDLE_VALUE + *code on failure.
 HANDLE create_temp(const char* target8, wchar_t* wtmp, u32* code);
+// Renames an open temp handle directly over `to` (POSIX rename on the open handle, falling back to close + move_replace),
+// always closing `h`. False + *code on failure (caller deletes wtmp).
+bool close_and_move_temp(HANDLE h, const wchar_t* wtmp, const wchar_t* wto, u32* code);
 // Temp file + rename. False with err set on failure (the target is untouched, the temp removed).
 bool write_file_atomic(const char* target8, const void* data, u32 len, char* err, u32 cap);
 // Opens for reading with every share mode (a concurrent rename-over / delete works), retrying transient errors.

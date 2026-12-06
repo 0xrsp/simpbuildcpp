@@ -929,3 +929,53 @@ TEST(test_mf_sec_var_bomb_and_glob, "manifest security: variable expansion bomb,
     CHECKF(!l.ok && strstr(l.err, "too deep"), "got '%s'", l.err);
     graph_free(&l.g);
 }
+
+TEST(test_mf_after_binary_and_link_after, "manifest: binary `after` and `link-after` order only final lib/link edges") {
+    char d[CAP];
+    proj("mf-link-after", d);
+    put(d, "gen.txt", "");
+    put(d, "plugin.c", "int plug(void) { return 1; }\n");
+    put(d, "helper.cpp", "int main() { return 0; }\n");
+    put(d, "core.cpp", "int core() { return 2; }\n");
+    put(d, "test.cpp", "int core(); int main() { return core() - 2; }\n");
+    put(d, "simpbuild.sb",
+        "command gen_hdr\n"
+        "    in gen.txt\n"
+        "    out gen/hdr.h\n"
+        "    run cmd.exe /c echo //hdr\n"
+        "command runtime_fx\n"
+        "    in gen.txt\n"
+        "    out fx/.stamp\n"
+        "    run cmd.exe /c echo ok\n"
+        "dll plug\n"
+        "    src plugin.c\n"
+        "exe helper\n"
+        "    src helper.cpp\n"
+        "lib core\n"
+        "    src core.cpp\n"
+        "    after gen_hdr plug\n"
+        "exe tests\n"
+        "    src test.cpp\n"
+        "    use core\n"
+        "    after helper\n"
+        "    link-after runtime_fx\n");
+    Loaded l;
+    load(&l, d);
+    LOAD_OK(l);
+
+    // `after gen_hdr` (a command) orders CC core.cpp, whereas `after plug` (a dll) orders only LIB core.lib.
+    const Edge* cc_core = edge(&l, "CC core.cpp");
+    const Edge* lib_core = edge(&l, "LIB core.lib");
+    CHECK(cc_core && lists(&l, &cc_core->order_only, "\\build\\gen\\hdr.h"));
+    CHECK(cc_core && !lists(&l, &cc_core->order_only, "\\build\\plug.dll"));
+    CHECK(lib_core && lists(&l, &lib_core->order_only, "\\build\\plug.dll"));
+
+    // `after helper` (an exe) and `link-after runtime_fx` order LINK tests.exe without blocking CC test.cpp.
+    const Edge* cc_test = edge(&l, "CC test.cpp");
+    const Edge* link_test = edge(&l, "LINK tests.exe");
+    CHECK(cc_test && !lists(&l, &cc_test->order_only, "\\build\\helper.exe"));
+    CHECK(cc_test && !lists(&l, &cc_test->order_only, "\\build\\fx\\.stamp"));
+    CHECK(link_test && lists(&l, &link_test->order_only, "\\build\\helper.exe"));
+    CHECK(link_test && lists(&l, &link_test->order_only, "\\build\\fx\\.stamp"));
+    graph_free(&l.g);
+}

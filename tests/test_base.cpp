@@ -136,3 +136,32 @@ TEST(test_path_safety_helpers, "base: path_is_device, path_is_reserved_name, pat
     CHECK(!path_has_ctrl(""));
     CHECK(!path_has_ctrl(nullptr));
 }
+
+TEST(test_has_time_macro, "base: C/C++ token-aware __DATE__ / __TIME__ / __TIMESTAMP__ scan") {
+    auto has_tm = [](const char* s) { return has_time_macro(s, (u32)strlen(s)); };
+
+    // Real macro tokens.
+    CHECK(has_tm("const char* d = __DATE__;"));
+    CHECK(has_tm("const char* t = __TIME__;"));
+    CHECK(has_tm("const char* ts = __TIMESTAMP__;"));
+    CHECK(has_tm("__DATE__"));
+    CHECK(has_tm("#define STAMP __TIME__\n"));
+    CHECK(has_tm("const char* d = __DA\\\nTE__;"));
+    CHECK(has_tm("const char* d = __DA\\\r\nTE__;"));
+    CHECK(has_tm("int x = 1'000'000; const char* d = __DATE__;"));
+    CHECK(has_tm("int x = 0xFF'AA; const char* t = __TIME__;"));
+    CHECK(has_tm("char q = '\"'; const char* d = __DATE__;"));
+    CHECK(has_tm("#define PASTE __ ## DATE__\n"));
+
+    // False-positive cases: comments, strings, raw strings, and longer identifiers (e.g. TinyCC / apihash.h).
+    CHECK(!has_tm("// obfusheader.h 2.0: salt of a __TIME__ digit sum\nint ok = 1;\n"));
+    CHECK(!has_tm("// spliced line comment \\\n   still comment __DATE__\nint ok = 1;\n"));
+    CHECK(!has_tm("/* block __DATE__ __TIME__ __TIMESTAMP__ */ int ok = 1;"));
+    CHECK(!has_tm("const char* s = \"__DATE__ __TIME__ __TIMESTAMP__\";"));
+    CHECK(!has_tm("const char* s = \"escaped \\\" __DATE__\";"));
+    CHECK(!has_tm("const char* r = R\"delim(__DATE__ \"__TIME__\" __TIMESTAMP__)delim\";"));
+    CHECK(!has_tm("enum { TOK___DATE__, TOK___TIME__, MY___TIMESTAMP___X };"));
+    CHECK(!has_tm("DEF(TOK___DATE__, \"__DATE__\")"));
+    CHECK(!has_tm("int plain_code = 42;"));
+    CHECK(!has_tm(""));
+}

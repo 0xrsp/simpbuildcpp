@@ -377,6 +377,7 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
             break;
         case P_USE:
         case P_AFTER:
+        case P_LINK_AFTER:
             for (u32 i = 0; i < v.count && ok; i++) {
                 const i32 u = mf_find_target(m, v.data[i]);
                 if (u < 0) {
@@ -389,7 +390,7 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
                                  "builds)", v.data[i], uk == TK_EXE ? "an exe" : "a command");
                     break;
                 }
-                if (p.kind == P_AFTER && uk == TK_FLAGS) {
+                if ((p.kind == P_AFTER || p.kind == P_LINK_AFTER) && uk == TK_FLAGS) {
                     ok = mf_fail(m, p.line, "'%s' is a flag set: nothing to build first", v.data[i]);
                     break;
                 }
@@ -402,7 +403,8 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
                     ok = mf_fail(m, p.line, "out of memory");
                     break;
                 }
-                *us = {(u32)u, p.pub, p.line};
+                // On `afters`, `pub` records `link-after` (only `use` accepts `public`).
+                *us = {(u32)u, (u8)(p.kind == P_USE ? p.pub : (p.kind == P_LINK_AFTER ? 1 : 0)), p.line};
             }
             break;
         case P_RCDEPS:
@@ -604,7 +606,7 @@ static bool scan_props(Live* L, const Vec<MProp>* props) {
         const MProp p = props->data[pi];
         const MLine* l = &m->lines.data[p.line];
         for (u32 k = p.first; k < l->tok + l->ntok; k++) scan_text(L, m->toks.data[k].s, 0);
-        if (p.kind != P_USE && p.kind != P_AFTER) continue;
+        if (p.kind != P_USE && p.kind != P_AFTER && p.kind != P_LINK_AFTER) continue;
         v.count = 0;
         ok = prop_values(m, &p, &v);
         for (u32 i = 0; ok && i < v.count; i++) {

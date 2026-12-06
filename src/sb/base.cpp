@@ -228,6 +228,251 @@ bool vec_append_sanitized(Vec<char>* out, const char* s, u32 len) {
     return true;
 }
 
+static bool is_ident_start(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$';
+}
+
+static bool is_ident_body(char c) {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+// Next character after C/C++ phase-2 backslash-newline splicing; 0 at end of buffer.
+static char next_logical(const char* p, u32 n, u32 pos, u32* after) {
+    while (pos < n && p[pos] == '\\') {
+        if (pos + 1 < n && p[pos + 1] == '\n') {
+            pos += 2;
+        } else if (pos + 2 < n && p[pos + 1] == '\r' && p[pos + 2] == '\n') {
+            pos += 3;
+        } else {
+            break;
+        }
+    }
+    if (pos >= n) {
+        *after = n;
+        return 0;
+    }
+    *after = pos + 1;
+    return p[pos];
+}
+
+// True if `p[q..n)` starts with `"` and forms a valid C++11 raw string literal `R"delim(...)delim"`; sets *after.
+static bool skip_raw_string(const char* p, u32 n, u32 q, u32* after) {
+    if (q >= n || p[q] != '"') return false;
+    u32 d0 = q + 1;
+    u32 d = d0;
+    while (d < n && p[d] != '(') {
+        char c = p[d];
+        if (d - d0 >= 16 || c == ' ' || c == ')' || c == '\\' || c == '\t' || c == '\v' || c == '\f' || c == '\r' ||
+            c == '\n')
+            return false;
+        d++;
+    }
+    if (d >= n) return false;
+    u32 dlen = d - d0;
+    u32 i = d + 1;
+    while (i < n) {
+        const char* rp = (const char*)memchr(p + i, ')', n - i);
+        if (!rp) return false;
+        u32 rpos = (u32)(rp - p);
+        if (rpos + 1 + dlen < n && (dlen == 0 || memcmp(p + rpos + 1, p + d0, dlen) == 0) && p[rpos + 1 + dlen] == '"') {
+            *after = rpos + 2 + dlen;
+            return true;
+        }
+        i = rpos + 1;
+    }
+    return false;
+}
+
+static bool raw_has_time_candidate(const char* p, u32 n) {
+    const char* cur = p;
+    const char* end = p + n;
+    while (cur < end) {
+        const char* u = (const char*)memchr(cur, '_', (size_t)(end - cur));
+        if (!u) break;
+        u32 rest = (u32)(end - u);
+        if (rest >= 8 && u[1] == '_' &&
+            (!memcmp(u + 2, "DATE__", 6) || !memcmp(u + 2, "TIME__", 6) ||
+             (rest >= 13 && !memcmp(u + 2, "TIMESTAMP__", 11))))
+            return true;
+        // Also run the full lexer if a backslash-newline splice occurs near '_'.
+        u32 win = rest < 16 ? rest : 16;
+        for (u32 k = 1; k + 1 < win; k++) {
+            if (u[k] == '\\' && (u[k + 1] == '\n' || u[k + 1] == '\r')) return true;
+        }
+        cur = u + 1;
+    }
+    // Also check for `##` token pasting when `_` is present anywhere in the file.
+    if (memchr(p, '_', n) != nullptr) {
+        cur = p;
+        while (cur + 1 < end) {
+            const char* h = (const char*)memchr(cur, '#', (size_t)(end - cur - 1));
+            if (!h) break;
+            if (h[1] == '#') return true;
+            cur = h + 1;
+        }
+    }
+    return false;
+}
+
+bool has_time_macro(const char* p, u32 n) {
+    if (!p || n < 8 || !raw_has_time_candidate(p, n)) return false;
+    u32 pos = 0;
+    bool after_paste = false;
+    while (pos < n) {
+        u32 next = 0;
+        char c = next_logical(p, n, pos, &next);
+        if (!c) break;
+        pos = next;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') continue;
+
+        if (c == '/') {
+            u32 n2 = 0;
+            char c2 = next_logical(p, n, pos, &n2);
+            if (c2 == '/') {
+                pos = n2;
+                while (pos < n) {
+                    char lc = next_logical(p, n, pos, &pos);
+                    if (!lc || lc == '\n') break;
+                }
+                after_paste = false;
+                continue;
+            }
+            if (c2 == '*') {
+                pos = n2;
+                char prev = 0;
+                while (pos < n) {
+                    char bc = next_logical(p, n, pos, &pos);
+                    if (!bc || (prev == '*' && bc == '/')) break;
+                    prev = bc;
+                }
+                continue;
+            }
+            after_paste = false;
+            continue;
+        }
+
+        if (c == '"' || c == '\'') {
+            char quote = c;
+            while (pos < n) {
+                char sc = next_logical(p, n, pos, &pos);
+                if (!sc || sc == '\n' || sc == quote) break;
+                if (sc == '\\') {
+                    u32 esc_next = 0;
+                    char ec = next_logical(p, n, pos, &esc_next);
+                    if (ec && ec != '\n') pos = esc_next;
+                }
+            }
+            after_paste = false;
+            continue;
+        }
+
+        // pp-number: consumes C++14 digit separators (1'000, 0xFF'FF) so '\'' isn't mistaken for a char literal.
+        bool start_num = (c >= '0' && c <= '9');
+        if (!start_num && c == '.') {
+            u32 n2 = 0;
+            char c2 = next_logical(p, n, pos, &n2);
+            start_num = (c2 >= '0' && c2 <= '9');
+        }
+        if (start_num) {
+            while (pos < n) {
+                u32 n2 = 0;
+                char c2 = next_logical(p, n, pos, &n2);
+                if (c2 == '\'') {
+                    u32 n3 = 0;
+                    char c3 = next_logical(p, n, n2, &n3);
+                    if (is_ident_body(c3)) {
+                        pos = n3;
+                        continue;
+                    }
+                    break;
+                }
+                if (c2 == 'e' || c2 == 'E' || c2 == 'p' || c2 == 'P') {
+                    pos = n2;
+                    u32 n3 = 0;
+                    char c3 = next_logical(p, n, pos, &n3);
+                    if (c3 == '+' || c3 == '-') pos = n3;
+                    continue;
+                }
+                if (is_ident_body(c2) || c2 == '.') {
+                    pos = n2;
+                    continue;
+                }
+                break;
+            }
+            after_paste = false;
+            continue;
+        }
+
+        if (c == '#') {
+            u32 n2 = 0;
+            if (next_logical(p, n, pos, &n2) == '#') {
+                pos = n2;
+                after_paste = true;
+                continue;
+            }
+            after_paste = false;
+            continue;
+        }
+
+        if (is_ident_start(c)) {
+            char ident[32];
+            ident[0] = c;
+            u32 ilen = 1;
+            while (pos < n) {
+                u32 n2 = 0;
+                char c2 = next_logical(p, n, pos, &n2);
+                if (!is_ident_body(c2)) break;
+                if (ilen < sizeof(ident) - 1) ident[ilen] = c2;
+                ilen++;
+                pos = n2;
+            }
+            ident[ilen < sizeof(ident) ? ilen : sizeof(ident) - 1] = 0;
+
+            bool is_raw_prefix = (ilen == 1 && ident[0] == 'R') ||
+                                 (ilen == 2 && (ident[0] == 'L' || ident[0] == 'u' || ident[0] == 'U') && ident[1] == 'R') ||
+                                 (ilen == 3 && ident[0] == 'u' && ident[1] == '8' && ident[2] == 'R');
+            if (is_raw_prefix && pos < n && p[pos] == '"') {
+                u32 raw_after = 0;
+                if (skip_raw_string(p, n, pos, &raw_after)) {
+                    pos = raw_after;
+                    after_paste = false;
+                    continue;
+                }
+            }
+
+            if ((ilen == 8 && (!memcmp(ident, "__DATE__", 8) || !memcmp(ident, "__TIME__", 8))) ||
+                (ilen == 13 && !memcmp(ident, "__TIMESTAMP__", 13)))
+                return true;
+
+            // Check if followed by `##` token paste; conservatively flag pasted fragments naming DATE / TIME.
+            u32 p2 = pos;
+            bool next_paste = false;
+            while (p2 < n) {
+                u32 p3 = 0;
+                char ws = next_logical(p, n, p2, &p3);
+                if (ws == ' ' || ws == '\t' || ws == '\v' || ws == '\f') {
+                    p2 = p3;
+                    continue;
+                }
+                if (ws == '#') {
+                    u32 p4 = 0;
+                    if (next_logical(p, n, p3, &p4) == '#') next_paste = true;
+                }
+                break;
+            }
+            if ((after_paste || next_paste) && ilen < sizeof(ident) &&
+                (strstr(ident, "DATE") != nullptr || strstr(ident, "TIME") != nullptr))
+                return true;
+
+            after_paste = false;
+            continue;
+        }
+
+        after_paste = false;
+    }
+    return false;
+}
+
 static bool is_path_char(char c) {
     return c && !is_sep(c) && c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '"' && c != '\'' &&
            c != ':' && c != '(' && c != ')' && c != ',' && c != ';' && c != '<' && c != '>' && c != '|';

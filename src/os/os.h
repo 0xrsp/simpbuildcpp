@@ -25,22 +25,30 @@ enum IdFlags : u32 {
 };
 struct IdCtx {
     const char* root;           // may be null: every file is identified by path / size / mtime
-    u64 not_after;              // FILETIME (now_filetime() - 2 s at compile start); 0 = no check
+    u64 not_after;              // FILETIME (now_filetime() - 100 ms at compile start); 0 = no check
+    void* lock;                 // SRWLOCK (zero-initialized = SRWLOCK_INIT): safe across worker threads
     HashMap memo;               // hash64 of the lower-cased normalized path -> index into ids / flags
     Vec<Digest> ids;
-    Vec<u32> flags;
+    Vec<u32> flags;             // ID_CONTENT | ID_TIME_MACRO (+ internal torn flag)
+    Vec<u64> mtimes;            // FILETIME observed when identified (evaluated against not_after)
     Vec<u8> ok;
+    Vec<u8> valid;              // 1 = live memo entry, 0 = invalidated (re-stat/re-hash on next lookup)
     StrPool paths;              // the lower-cased paths (a hash64 collision must never return another file's id)
     Vec<u32> path_off;          // per entry: offset in paths
 };
 void id_init(IdCtx* c, const char* root, u64 not_after);
 void id_free(IdCtx* c);
+// Invalidates cached identities for `path` or everything under `dir` (when a build step writes outputs).
+void id_invalidate(IdCtx* c, const char* path);
+void id_invalidate_under(IdCtx* c, const char* dir);
 // Identity of an absolute, normalized path. Under root: SHA-256 of "c" + content (and the ID_TIME_MACRO scan);
-// elsewhere SHA-256 of "s" + lower-cased path + size + last-write time. Memoized per process (the same path is asked
-// for many times per compile). False when the file doesn't exist / can't be read.
+// elsewhere SHA-256 of "s" + lower-cased path + size + last-write time. Memoized and thread-safe. False when the file
+// doesn't exist / can't be read.
 bool file_identity(IdCtx* c, const char* path, Digest* out, u32* flags);
 // Always uses content hashing + time-macro scanning (used for the primary source file even when SIMPBUILD_REMAP=0).
 bool file_identity_content(IdCtx* c, const char* path, Digest* out, u32* flags);
+// Like file_identity / file_identity_content, but checks ID_TOO_NEW against an explicit per-compile `not_after`.
+bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_after, Digest* out, u32* flags);
 
 // ---- toolchain -----------------------------------------------------------------------------------------------
 // A bare name ("clang-cl") is searched on PATH (".exe" added when there is no extension); a path is made absolute

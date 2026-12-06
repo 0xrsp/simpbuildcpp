@@ -37,12 +37,11 @@ static HANDLE open_log(const wchar_t* w, bool with_delete) {
     return h;
 }
 
-void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
-    char line[DETAIL_MAX + 96];
+static u32 format_log_line(char* line, u32 cap, u8 ev, u32 ms, const char* detail) {
     u64 ft = now_filetime();
     u64 unix_ms = ft >= FT_UNIX_EPOCH ? (ft - FT_UNIX_EPOCH) / FT_PER_MS : 0;
-    int n = snprintf(line, sizeof(line), "%llu %s %u ", (unsigned long long)unix_ms, event_name(ev), ms);
-    if (n < 0) return;
+    int n = snprintf(line, cap, "%llu %s %u ", (unsigned long long)unix_ms, event_name(ev), ms);
+    if (n < 0 || (u32)n + 2 >= cap) return 0;
     u32 len = (u32)n;
     if (detail) {
         u32 dl = (u32)strnlen(detail, DETAIL_MAX + 1);
@@ -50,13 +49,24 @@ void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
             dl = DETAIL_MAX;
             while (dl > 0 && ((u8)detail[dl] & 0xC0) == 0x80) dl--;     // don't cut a UTF-8 sequence
         }
+        if (len + dl + 1 >= cap) dl = cap - len - 2;
         for (u32 i = 0; i < dl; i++) {
             char c = detail[i];
             line[len++] = (c == '\n' || c == '\r') ? ' ' : c;
         }
     }
     line[len++] = '\n';
+    return len;
+}
 
+void store_log_append_line(Vec<char>* buf, u8 ev, u32 ms, const char* detail) {
+    char line[DETAIL_MAX + 96];
+    u32 len = format_log_line(line, sizeof(line), ev, ms, detail);
+    if (len) vec_append(buf, line, len);
+}
+
+void store_log_flush(Store* s, const char* data, u32 len) {
+    if (!s || !data || !len) return;
     char p8[PATH_CAP], p1[PATH_CAP], log_dir[PATH_CAP];
     wchar_t w[WCAP], w1[WCAP], wroot[WCAP], wdir[WCAP];
     store_path(s, log_dir, sizeof(log_dir), "log");
@@ -91,8 +101,14 @@ void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
         }
     }
     DWORD written = 0;
-    WriteFile(h, line, len, &written, nullptr);
+    WriteFile(h, data, len, &written, nullptr);
     CloseHandle(h);
+}
+
+void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
+    char line[DETAIL_MAX + 96];
+    u32 len = format_log_line(line, sizeof(line), ev, ms, detail);
+    if (len) store_log_flush(s, line, len);
 }
 
 // ---- stats -------------------------------------------------------------------------------------------------------

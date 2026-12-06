@@ -32,9 +32,9 @@ constexpr char LOG_NAME[] = ".sb_log";
 constexpr char LOG_HEADER[] = "# simpbuild log 1\n";
 constexpr char COMPDB_NAME[] = "compile_commands.json";
 constexpr u32 NONE = 0xFFFFFFFFu;
-constexpr u32 MAX_JOBS = MAXIMUM_WAIT_OBJECTS;  // one process handle per running edge in WaitForMultipleObjects
+constexpr u32 MAX_JOBS = 256;
+constexpr u32 MAX_WORKERS = 64;
 constexpr u64 MAX_LOG_BYTES = 128ull * 1024 * 1024;
-constexpr u32 MAX_CHILD_OUTPUT = 64u * 1024 * 1024;
 // Recorded for a dependency first seen after its command started and modified since: never equals a real mtime,
 // so the edge runs again next time.
 constexpr u64 MTIME_UNKNOWN = 1;
@@ -226,14 +226,16 @@ struct Record {
 
 enum EdgeState : u8 { ES_NEW, ES_VISITING, ES_WANTED };
 
-struct Running {
-    bool used;
+struct Job {
     u32 edge;
-    u32 step;               // 0 = cmdline, 1..extra_cmds.count = extra_cmds[step - 1]
-    Spawned sp;
-    HANDLE reader;
-    Vec<char> output;
     u64 start_ft;
+    i32 exit_code;
+    u32 failed_step;
+    bool spawn_failed;
+    char err[PATH_CAP + 128];
+    Vec<char> output;
+    bool have_deps;
+    Vec<char*> deps;
 };
 
 struct Exec {
@@ -281,9 +283,20 @@ struct Exec {
     bool status_open;           // a status line without its newline is on screen
     u32 width;
     u32 done;
+    u64 last_status_ms;
 
-    Running run[MAX_JOBS];      // stable slots: a reader thread holds a pointer to its entry
-    u32 run_count;
+    // in-process worker pool + shared compile cache context
+    CcShared cc;
+    bool cc_inited;
+    SRWLOCK q_lock;
+    CONDITION_VARIABLE q_work_cv;
+    CONDITION_VARIABLE q_done_cv;
+    Vec<Job*> todo;
+    u32 todo_head;
+    Vec<Job*> finished;
+    bool q_shutdown;
+    Vec<HANDLE> workers;
+    u32 in_flight;
 };
 
 bool ensure_nodes(Exec* x) {
@@ -356,9 +369,12 @@ void progress_text(Exec* x, u32 e, Vec<char>* out) {
     vec_append_sanitized(out, label, (u32)strlen(label));
 }
 
-// The overwritable status line (console without -v only).
-void status(Exec* x, u32 e) {
+// The overwritable status line (console without -v only), throttled during rapid bursts so ConPTY writes never stall.
+void status(Exec* x, u32 e, bool force = false) {
     if (!x->con || x->o->verbose) return;
+    const u64 now = now_ms();
+    if (!force && x->status_open && x->done < x->r->total && now - x->last_status_ms < 25) return;
+    x->last_status_ms = now;
     Vec<char> t = {};
     vec_append_str(&t, "\r");
     progress_text(x, e, &t);
@@ -1094,32 +1110,6 @@ void release_dependents(Exec* x, u32 e) {
 
 // ---- running --------------------------------------------------------------------------------------------------
 
-DWORD WINAPI reader_main(void* arg) {
-    Running* r = (Running*)arg;
-    char spill[4096];
-    for (;;) {
-        // Cap child output at 64 MiB (and on OOM): keep draining so the child never blocks on a full pipe.
-        bool room = false;
-        DWORD want = (DWORD)sizeof(spill);
-        if (r->output.count < MAX_CHILD_OUTPUT) {
-            const u32 rem = MAX_CHILD_OUTPUT - r->output.count;
-            const u32 chunk = rem < 16 * 1024 ? rem : 16 * 1024;
-            const u32 need = r->output.count + chunk + 1;
-            if (r->output.cap >= need || vec_reserve(&r->output, need)) {
-                room = true;
-                const u32 avail = r->output.cap - r->output.count - 1;
-                want = avail < rem ? avail : rem;
-            }
-        }
-        DWORD got = 0;
-        char* dst = room ? r->output.data + r->output.count : spill;
-        if (!ReadFile((HANDLE)r->sp.out, dst, want, &got, nullptr) || got == 0) break;
-        if (room) r->output.count += got;
-    }
-    if (r->output.data) r->output.data[r->output.count] = 0;
-    return 0;
-}
-
 void ensure_dir_of(Exec* x, const char* path) {
     char dir[PATH_CAP];
     path_dir_of(dir, sizeof(dir), path);
@@ -1133,6 +1123,30 @@ void ensure_dir_of(Exec* x, const char* path) {
 const char* edge_step_cmd(const Edge* ed, u32 step) {
     if (step == 0) return ed->cmdline ? ed->cmdline : "";
     return (step - 1 < ed->extra_cmds.count && ed->extra_cmds.data[step - 1]) ? ed->extra_cmds.data[step - 1] : "";
+}
+
+void cmd_prog_basename(const char* cmdline, char* out, u32 cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (!cmdline) return;
+    const char* p = cmdline;
+    while (*p == ' ' || *p == '\t') p++;
+    const char* s = p;
+    const char* e = p;
+    if (*p == '"') {
+        s = ++p;
+        e = strchr(s, '"');
+        if (!e) e = s + strlen(s);
+    } else {
+        while (*e && *e != ' ' && *e != '\t') e++;
+    }
+    const char* base = s;
+    for (const char* q = s; q < e; q++)
+        if (is_sep(*q)) base = q + 1;
+    u32 len = (u32)(e - base);
+    if (len >= cap) len = cap - 1;
+    if (len) memcpy(out, base, len);
+    out[len] = 0;
 }
 
 void print_failure(Exec* x, u32 e, u32 step, const Vec<char>* output, const char* why) {
@@ -1154,46 +1168,121 @@ void print_failure(Exec* x, u32 e, u32 step, const Vec<char>* output, const char
     vec_free(&t);
 }
 
-bool spawn_step(Exec* x, Running* r, const Edge* ed, char* err, u32 cap) {
-    Graph* g = x->g;
-    const char* step_cmd = edge_step_cmd(ed, r->step);
-    Vec<char> cmd = {};
-    vec_append(&cmd, "", 0);
-    cmdline_arg(&cmd, x->self);
-    if (r->step == 0 && (ed->kind == EDGE_CC || ed->kind == EDGE_PCH) && !x->o->no_cache) {
-        cmdline_arg(&cmd, "cc");
-        if (g->root[0]) {
-            char opt[PATH_CAP + 8];
-            snprintf(opt, sizeof(opt), "--root=%s", g->root);
-            cmdline_arg(&cmd, opt);
-        }
-    } else {
-        cmdline_arg(&cmd, "run");
-        cmdline_arg(&cmd, "--");
-    }
-    vec_append_str(&cmd, " ");
-    vec_append_str(&cmd, step_cmd);
-
-    r->sp = {};
-    r->reader = nullptr;
-    bool ok = cmd.data && run_spawn(cmd.data, ed->cwd, &r->sp, err, cap);
-    vec_free(&cmd);
-    if (!ok) return false;
-    r->reader = CreateThread(nullptr, 64 * 1024, reader_main, r, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!r->reader) reader_main(r);     // can't happen in practice; reading inline still drains the pipe
-    return true;
+void free_job(Job* j) {
+    if (!j) return;
+    vec_free(&j->output);
+    str_list_free(&j->deps);
+    free(j);
 }
 
-// Starts edge e (prepares outputs / rsp). False when it couldn't start (reported).
+void run_job(Exec* x, Job* j) {
+    const Edge* ed = &x->g->edges.data[j->edge];
+    const bool use_cc = (ed->kind == EDGE_CC || ed->kind == EDGE_PCH) && !x->o->no_cache;
+    u32 first_run_step = 0;
+    if (use_cc) {
+        CcExecReq req = {};
+        req.root_opt = x->g->root[0] ? x->g->root : nullptr;
+        req.cwd = ed->cwd;
+        req.raw_cmdline = ed->cmdline ? ed->cmdline : "";
+        req.caller_depfile_abs = ed->depfile;
+        req.capture_io = true;
+        req.skip_depfile_write = true;
+        CcExecOut co = {};
+        cc_exec(&x->cc, &req, &co);
+        j->exit_code = co.exit_code;
+        j->spawn_failed = co.spawn_failed;
+        if (co.err[0]) str_copy(j->err, sizeof(j->err), co.err);
+        j->output = co.output;
+        j->have_deps = co.have_deps;
+        j->deps = co.deps;
+        if (j->spawn_failed || j->exit_code != 0) {
+            j->failed_step = 0;
+            return;
+        }
+        first_run_step = 1;
+    } else if (ed->depfile) {
+        delete_path(ed->depfile, nullptr);      // a stale one must never be read as this run's
+    }
+
+    const u32 total_steps = 1 + ed->extra_cmds.count;
+    for (u32 step = first_run_step; step < total_steps; step++) {
+        if (step > 0 && g_stop) break;
+        const char* step_cmd = edge_step_cmd(ed, step);
+        const u64 t0 = now_ms();
+        Slot slot = {};
+        if (!x->cc.disabled) slot_acquire(&slot);
+        RunResult rr = {};
+        char rerr[512] = "";
+        const bool started = run_capture(step_cmd, ed->cwd, &rr, rerr, sizeof(rerr));
+        if (!x->cc.disabled) slot_release(&slot);
+
+        if (!x->cc.disabled && x->cc.store_ok) {
+            const u64 d = now_ms() - t0;
+            const u32 ms = d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)d;
+            char prog[PATH_CAP];
+            cmd_prog_basename(step_cmd, prog, sizeof(prog));
+            cc_shared_log(&x->cc, started ? EV_RUN : EV_ERROR, ms, started ? prog : rerr);
+        }
+
+        if (rr.output.count) {
+            if (j->output.count && j->output.data[j->output.count - 1] != '\n') vec_append_str(&j->output, "\n");
+            vec_append(&j->output, rr.output.data, rr.output.count);
+        }
+        const i32 ec = rr.exit_code;
+        run_result_free(&rr);
+
+        if (!started) {
+            j->spawn_failed = true;
+            j->failed_step = step;
+            j->exit_code = 1;
+            str_copy(j->err, sizeof(j->err), rerr);
+            return;
+        }
+        j->exit_code = ec;
+        if (ec != 0) {
+            j->failed_step = step;
+            return;
+        }
+    }
+}
+
+DWORD WINAPI worker_main(void* arg) {
+    Exec* x = (Exec*)arg;
+    for (;;) {
+        Job* j = nullptr;
+        AcquireSRWLockExclusive(&x->q_lock);
+        while (x->todo_head >= x->todo.count && !x->q_shutdown) {
+            SleepConditionVariableSRW(&x->q_work_cv, &x->q_lock, INFINITE, 0);
+        }
+        if (x->todo_head < x->todo.count) {
+            j = x->todo.data[x->todo_head++];
+            if (x->todo_head >= x->todo.count) {
+                x->todo_head = 0;
+                x->todo.count = 0;
+            }
+        } else if (x->q_shutdown) {
+            ReleaseSRWLockExclusive(&x->q_lock);
+            return 0;
+        }
+        ReleaseSRWLockExclusive(&x->q_lock);
+        if (!j) continue;
+
+        run_job(x, j);
+
+        AcquireSRWLockExclusive(&x->q_lock);
+        vec_push(&x->finished, j);
+        ReleaseSRWLockExclusive(&x->q_lock);
+        WakeConditionVariable(&x->q_done_cv);
+    }
+}
+
+// Starts edge e (prepares output dirs / rsp, enqueues onto worker pool). False when it couldn't start (reported).
 bool start_edge(Exec* x, u32 e) {
     Graph* g = x->g;
     const Edge* ed = &g->edges.data[e];
     char err[PATH_CAP + 128] = "";
     for (u32 i = 0; i < ed->outs.count; i++) ensure_dir_of(x, g->nodes.data[ed->outs.data[i]].path);
-    if (ed->depfile) {
-        ensure_dir_of(x, ed->depfile);
-        delete_path(ed->depfile, nullptr);      // a stale one must never be read as this run's
-    }
+    if (ed->depfile) ensure_dir_of(x, ed->depfile);
     if (ed->rspfile &&
         !write_file_if_changed(ed->rspfile, ed->rsp ? ed->rsp : "", ed->rsp ? (u32)strlen(ed->rsp) : 0, err,
                                sizeof(err))) {
@@ -1212,28 +1301,35 @@ bool start_edge(Exec* x, u32 e) {
         x->recs.data[e].valid = false;
     }
 
-    Running* r = nullptr;
-    for (u32 i = 0; i < MAX_JOBS && !r; i++)
-        if (!x->run[i].used) r = &x->run[i];
-    if (!r) {
-        print_failure(x, e, 0, nullptr, "no free job slot");
+    Job* j = (Job*)calloc(1, sizeof(Job));
+    if (!j) {
+        print_failure(x, e, 0, nullptr, "out of memory");
         return false;
     }
-    *r = {};
-    r->edge = e;
-    r->step = 0;
-    r->start_ft = now_filetime();
-    if (!spawn_step(x, r, ed, err, sizeof(err))) {
-        print_failure(x, e, 0, nullptr, err);
+    j->edge = e;
+    j->start_ft = now_filetime();
+
+    AcquireSRWLockExclusive(&x->q_lock);
+    const bool pushed = vec_push(&x->todo, j);
+    ReleaseSRWLockExclusive(&x->q_lock);
+    if (!pushed) {
+        free_job(j);
+        print_failure(x, e, 0, nullptr, "out of memory");
         return false;
     }
-    r->used = true;
-    x->run_count++;
+    x->in_flight++;
+    WakeConditionVariable(&x->q_work_cv);
+
     if (x->o->verbose) {
-        // -v: the command line when it starts (ninja prints it instead of the description)
         Vec<char> t = {};
         vec_append_str(&t, ed->cmdline ? ed->cmdline : "");
         vec_append_str(&t, "\n");
+        for (u32 k = 0; k < ed->extra_cmds.count; k++) {
+            if (ed->extra_cmds.data[k]) {
+                vec_append_str(&t, ed->extra_cmds.data[k]);
+                vec_append_str(&t, "\n");
+            }
+        }
         print_block(x, t.data, t.count);
         vec_free(&t);
     } else {
@@ -1242,8 +1338,8 @@ bool start_edge(Exec* x, u32 e) {
     return true;
 }
 
-// Reads the depfile and records the edge in the log. False (why filled) when the depfile is missing / bad.
-bool record_edge(Exec* x, u32 e, u64 start_ft, char* why, u32 cap) {
+// Records the edge's dependencies (either already resolved in `mem_deps` or read from `ed->depfile`) in the log.
+bool record_edge(Exec* x, u32 e, u64 start_ft, const Vec<char*>* mem_deps, char* why, u32 cap) {
     Graph* g = x->g;
     const Edge* ed = &g->edges.data[e];
     Vec<u32> nodes = {};
@@ -1270,7 +1366,11 @@ bool record_edge(Exec* x, u32 e, u64 start_ft, char* why, u32 cap) {
     for (u32 i = 0; i < ed->ins.count; i++) add(ed->ins.data[i], false);
     for (u32 i = 0; i < ed->implicit.count; i++) add(ed->implicit.data[i], false);
     bool ok = true;
-    if (ed->depfile) {
+    if (mem_deps) {
+        for (u32 i = 0; i < mem_deps->count; i++) {
+            if (mem_deps->data[i] && mem_deps->data[i][0]) add(graph_node(g, mem_deps->data[i]), true);
+        }
+    } else if (ed->depfile) {
         Vec<char> text = {};
         Vec<char*> deps = {};
         if (!file_read(ed->depfile, &text)) {
@@ -1300,50 +1400,42 @@ bool record_edge(Exec* x, u32 e, u64 start_ft, char* why, u32 cap) {
     return ok;
 }
 
-// A child exited: collect, advance multi-step commands or report & record.
-void finish_edge(Exec* x, u32 slot, bool* stopping) {
-    Running* r = &x->run[slot];
-    if (r->reader) {
-        WaitForSingleObject(r->reader, INFINITE);
-        CloseHandle(r->reader);
-        r->reader = nullptr;
-    }
-    DWORD code = 1;
-    GetExitCodeProcess((HANDLE)r->sp.process, &code);
-    run_spawned_close(&r->sp);
-    const u32 e = r->edge;
-    const Edge* ed = &x->g->edges.data[e];
-    char why[PATH_CAP + 128] = "";
-    bool ok = code == 0;
-    // Sequential multi-run edge: run the next step in the same slot, accumulating output and stopping on error.
-    if (ok && !g_stop && r->step < ed->extra_cmds.count) {
-        r->step++;
-        if (x->o->verbose) {
-            Vec<char> t = {};
-            vec_append_str(&t, edge_step_cmd(ed, r->step));
-            vec_append_str(&t, "\n");
-            print_block(x, t.data, t.count);
-            vec_free(&t);
-        }
-        if (spawn_step(x, r, ed, why, sizeof(why))) return;
-        ok = false;
-    }
+void finish_job(Exec* x, Job* j, bool* stopping) {
+    Graph* g = x->g;
+    const u32 e = j->edge;
+    const Edge* ed = &g->edges.data[e];
+    x->in_flight--;
     x->done++;
+
+    if (j->spawn_failed) {
+        x->r->failed++;
+        print_failure(x, e, j->failed_step, &j->output, j->err[0] ? j->err : "can't start command");
+        if (!x->o->keep_going) *stopping = true;
+        free_job(j);
+        return;
+    }
+
+    char why[PATH_CAP + 128] = "";
+    bool ok = j->exit_code == 0;
     if (ok) {
-        for (u32 i = 0; i < ed->outs.count; i++) node_restat(x, ed->outs.data[i]);
-        ok = record_edge(x, e, r->start_ft, why, sizeof(why));
+        for (u32 i = 0; i < ed->outs.count; i++) {
+            node_restat(x, ed->outs.data[i]);
+            if (x->cc_inited) id_invalidate(&x->cc.ids, g->nodes.data[ed->outs.data[i]].path);
+        }
+        if (ed->kind == EDGE_CMD && x->cc_inited) id_invalidate_under(&x->cc.ids, g->build_dir);
+        ok = record_edge(x, e, j->start_ft, j->have_deps ? &j->deps : nullptr, why, sizeof(why));
     }
     x->r->ran++;
     if (ok) {
-        if (!x->con || x->o->verbose || r->output.count) {
+        if (!x->con || x->o->verbose || j->output.count) {
             Vec<char> t = {};
             progress_text(x, e, &t);
             vec_append_str(&t, "\n");
-            append_output(&t, &r->output);
+            append_output(&t, &j->output);
             print_block(x, t.data, t.count);
             vec_free(&t);
         } else {
-            status(x, e);
+            status(x, e, x->done == x->r->total);
         }
         release_dependents(x, e);
     } else if (g_stop) {
@@ -1351,15 +1443,36 @@ void finish_edge(Exec* x, u32 slot, bool* stopping) {
         x->r->interrupted = true;
     } else {
         x->r->failed++;
-        print_failure(x, e, r->step, &r->output, why[0] ? why : nullptr);
+        print_failure(x, e, j->failed_step, &j->output, why[0] ? why : nullptr);
         if (!x->o->keep_going) *stopping = true;
     }
-    vec_free(&r->output);
-    r->used = false;
-    x->run_count--;
+    free_job(j);
+}
+
+void stop_workers(Exec* x) {
+    if (x->workers.count) {
+        AcquireSRWLockExclusive(&x->q_lock);
+        x->q_shutdown = true;
+        ReleaseSRWLockExclusive(&x->q_lock);
+        WakeAllConditionVariable(&x->q_work_cv);
+        for (u32 i = 0; i < x->workers.count; i++) {
+            WaitForSingleObject(x->workers.data[i], INFINITE);
+            CloseHandle(x->workers.data[i]);
+        }
+        vec_free(&x->workers);
+    }
+    for (u32 i = x->todo_head; i < x->todo.count; i++) free_job(x->todo.data[i]);
+    for (u32 i = 0; i < x->finished.count; i++) free_job(x->finished.data[i]);
+    vec_free(&x->todo);
+    vec_free(&x->finished);
 }
 
 void exec_free(Exec* x) {
+    stop_workers(x);
+    if (x->cc_inited) {
+        cc_shared_free(&x->cc);
+        x->cc_inited = false;
+    }
     vec_free(&x->mtime);
     vec_free(&x->known);
     vec_free(&x->stamp);
@@ -1502,14 +1615,43 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
         return true;
     }
 
+    cc_shared_init(&x->cc, g->root[0] ? g->root : nullptr, g->build_dir);
+    x->cc_inited = true;
+
+    u32 nworkers = x->jobs < r->total ? x->jobs : r->total;
+    if (nworkers > MAX_WORKERS) nworkers = MAX_WORKERS;
+    if (nworkers < 1) nworkers = 1;
+    for (u32 i = 0; i < nworkers; i++) {
+        HANDLE th = CreateThread(nullptr, 256 * 1024, worker_main, x, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (!th || !vec_push(&x->workers, th)) {
+            if (th) {
+                AcquireSRWLockExclusive(&x->q_lock);
+                x->q_shutdown = true;
+                ReleaseSRWLockExclusive(&x->q_lock);
+                WakeAllConditionVariable(&x->q_work_cv);
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
+            }
+            if (x->workers.count == 0) {
+                snprintf(err, cap, "can't start worker threads");
+                con_done(x);
+                exec_free(x);
+                free(x);
+                return false;
+            }
+            break;
+        }
+    }
+
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     bool stopping = false;
+    Vec<Job*> batch = {};
     for (;;) {
         if (g_stop) {
             stopping = true;
             r->interrupted = true;
         }
-        while (!stopping && x->run_count < x->jobs && x->heap.count) {
+        while (!stopping && x->in_flight < x->jobs && x->heap.count) {
             u32 e = heap_pop(&x->heap);
             if (g->edges.data[e].kind == EDGE_PHONY) {
                 release_dependents(x, e);
@@ -1521,24 +1663,28 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
                 if (!o->keep_going) stopping = true;
             }
         }
-        if (x->run_count == 0) break;
-        HANDLE hs[MAX_JOBS];
-        u32 slot_of[MAX_JOBS];
-        u32 n = 0;
-        for (u32 i = 0; i < MAX_JOBS; i++) {
-            if (!x->run[i].used) continue;
-            hs[n] = (HANDLE)x->run[i].sp.process;
-            slot_of[n++] = i;
+        if (x->in_flight == 0) break;
+
+        batch.count = 0;
+        AcquireSRWLockExclusive(&x->q_lock);
+        if (x->finished.count == 0) {
+            SleepConditionVariableSRW(&x->q_done_cv, &x->q_lock, 25, 0);
         }
-        DWORD w = WaitForMultipleObjects(n, hs, FALSE, INFINITE);
-        if (w >= WAIT_OBJECT_0 + n) {
-            // Can't wait on them all (shouldn't happen): finish the first one.
-            w = WAIT_OBJECT_0;
-            WaitForSingleObject(hs[0], INFINITE);
+        if (x->finished.count) {
+            Vec<Job*> tmp = batch;
+            batch = x->finished;
+            x->finished = tmp;
         }
-        finish_edge(x, slot_of[w - WAIT_OBJECT_0], &stopping);
+        ReleaseSRWLockExclusive(&x->q_lock);
+
+        for (u32 i = 0; i < batch.count; i++) {
+            finish_job(x, batch.data[i], &stopping);
+        }
     }
+    vec_free(&batch);
     SetConsoleCtrlHandler(on_ctrl, FALSE);
+    stop_workers(x);
+    cc_shared_flush_logs(&x->cc);
     if (g_stop) r->interrupted = true;
     con_done(x);
     if (r->interrupted) err_printf("simpbuild: interrupted\n");

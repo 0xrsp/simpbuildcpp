@@ -57,6 +57,9 @@ const char* event_name(u8 ev);  // "hit" "miss" "passthrough" "error" "nostore" 
 // handle (concurrent writers don't interleave lines). detail: no newlines (replaced by spaces), at most 300 bytes.
 // Past 8 MB the log is renamed to events.1.log (replacing the old one) and a new one started.
 void store_log(Store* s, u8 ev, u32 ms, const char* detail);
+// Formats one event line into *buf and flushes a batch of formatted lines in a single open + WriteFile.
+void store_log_append_line(Vec<char>* buf, u8 ev, u32 ms, const char* detail);
+void store_log_flush(Store* s, const char* data, u32 len);
 struct Stats {
     u64 count[EV_COUNT];
     u64 ms[EV_COUNT];           // summed durations per event

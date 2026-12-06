@@ -47,7 +47,8 @@ Ninja then runs `simpbuild cc <clang-cl.exe> <args...>` for every compile. simpb
 root (SDK, MSVC, LLVM headers) = H(path, size, mtime) — immutable in practice, no read needed.
 
 Not stored (still compiled, result returned): a dependency under the root modified less than 100 ms before the compile
-started (racing an editor), a source / header under the root using `__DATE__`, `__TIME__` or `__TIMESTAMP__`, a
+started (racing an editor), a source / header under the root using `__DATE__`, `__TIME__` or `__TIMESTAMP__` as a C/C++
+preprocessing token (comments, string/character literals, and longer identifiers like `TOK___DATE__` are ignored), a
 non-zero exit (errors aren't cached).
 
 ## 3. Worktree-independent objects (verified)
@@ -335,7 +336,9 @@ cflags <flags...>            # compile flags, in order after the config's and th
 ldflags <flags...>           # link flags (exe / dll); public ones propagate to whoever links this
 syslibs <names...>           # system libraries (.lib added when missing); propagate with the link closure
 use <targets...>             # flag sets / libs / dlls: their public properties apply here; libs are linked
-after <targets...>           # build those first (order only, on every edge of this target); not flag sets
+after <targets...>           # build those first: custom commands order every edge of this target (generated headers);
+                             # binary targets (exe / dll / lib) order only the final lib / link / cmd edge
+link-after <targets...>      # build those first, ordering only the final lib / link edge (e.g. runtime test fixtures)
 rcdeps <files...>            # extra inputs of this target's .rc compiles (rc files aren't dependency-scanned)
 name <base name>             # output file name (default: the target name)
 pch <headers...>             # precompiled header: `<windows.h>` -> #include <windows.h>, `imgui.h` -> #include
@@ -431,13 +434,15 @@ named like a wingdi.h macro (`SB_NONE`) breaks under a forced `<windows.h>`.
   ninja) instead of `GetFileAttributesExW` per file (~17 µs each here). No-op of 500 edges × 400 shared discovered
   deps: ~4.5 ms in release (log parse ~2 ms for 0.9 MB, listings ~1 ms, dirty check ~1 ms); 27 ms with per-file
   stats.
-- Scheduling: ready edges start in graph order up to `-j` (≤ 64: one `WaitForMultipleObjects`); compile edges run as
-  `simpbuild cc --root=<root> <cmd>`, others as `simpbuild run -- <cmd>` (job slots are taken there); each child's
-  stdout + stderr go to one pipe drained by a reader thread; outputs are re-stat'ed when an edge finishes. Recorded
-  dependencies made by another edge (generated headers) are waited for too. Ctrl-C: the children share the console
-  and get it too; nothing new starts, running edges are waited for, the successful ones recorded.
-- Cost per edge: one extra process (`simpbuild run` / `cc`): ~11–14 ms of process start on this machine (a bare
-  `cmd.exe /c exit 0` costs ~13 ms here; slot + event log are noise). Spread over `-j` parallel edges.
+- Scheduling: ready edges start in graph order up to `-j` (≤ 256) on a persistent worker thread pool (`≤ 64` threads)
+  sharing one `CcShared` context (`Store`, toolchain fingerprint, thread-safe `IdCtx` file-identity table, and batched
+  `events.log` buffer). Cache hits copy `.obj` files and pass dependency lists directly in memory without spawning any
+  child process or writing/reading `.d` depfiles; misses and non-compile edges invoke `clang-cl` / `lld-link` /
+  `llvm-lib` / `llvm-rc` / custom commands directly under a job slot without a wrapper `simpbuild` process; outputs are
+  re-stat'ed and invalidated in `IdCtx` when an edge finishes. Recorded dependencies made by another edge (generated
+  headers) are waited for too. Console status updates are throttled (~40 Hz) to avoid ConPTY write stalls. Ctrl-C: the
+  children share the console and get it too; nothing new starts, running edges are waited for, the successful ones
+  recorded.
 
 ### 10.6 Migration
 
@@ -472,12 +477,19 @@ cost. No PCH where it doesn't pay: targets with 1–4 TUs (zc_fs measured: no ga
 | `edit-header` (wide header) | 3.08 s → 2.18 s (1.4×) | 9.20 s → 5.04 s (1.8×; quiet rep 1.0×) |
 | `edit-wait` (header + 8 s + `serve`) | 2.94 s → 0.55 s (5.3×) | 9.53 s → 1.74 s (5.5×; quiet rep 3.5×) |
 
+In-process executor + token-aware `__DATE__`/`__TIME__` scan + link-only binary `after` (`peregrine-decomp`, 756 edges,
+release, warm clean rebuild):
+- `-j 10`: 17.1 s → 4.9 s (3.5×)
+- `-j 16`: 11.7 s → 5.0–6.0 s (~2.1×)
+- `-j 20`: 12.7 s → 5.5 s (2.3×)
+- Average cache hit: 15 ms → 4 ms (~550 hits complete in ~0.2 s; remaining wall time is `pg-pack-data`, `fixtures`, 4 `/Yc` PCHs, `crash.cpp`, and `lld-link`).
+
 ## 11. Code map
 
 | dir | what |
 |---|---|
 | `src/sb` | shared base: digests, path helpers, stdout (`base.h`) |
-| `src/cc` | clang-cl command line: parse, classify, key args, run args, depfile / showIncludes parsing (`args.h`) |
+| `src/cc` | clang-cl command line: parse, classify, key args, run args, depfile parsing, shared `cc` driver (`args.h`) |
 | `src/cache` | store: manifests, results, event log, stats, trim, clear (`store.h`) |
 | `src/os` | root detection, file identity, toolchain fingerprint, job slots, running processes (`os.h`) |
 | `src/cmd` | the `simpbuild` exe: `cc`, `run`, `serve`, `build`, admin commands (`cmd.h`) |

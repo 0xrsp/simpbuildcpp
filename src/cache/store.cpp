@@ -121,7 +121,7 @@ HANDLE create_temp(const char* target8, wchar_t* wtmp, u32* code) {
             *code = ERROR_FILENAME_EXCED_RANGE;
             return INVALID_HANDLE_VALUE;
         }
-        HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        HANDLE h = CreateFileW(wtmp, GENERIC_WRITE | DELETE | SYNCHRONIZE, FILE_SHARE_DELETE, nullptr, CREATE_NEW,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         DWORD e = GetLastError();
@@ -153,6 +153,30 @@ bool delete_file_w(const wchar_t* w) {
     return false;
 }
 
+bool close_and_move_temp(HANDLE h, const wchar_t* wtmp, const wchar_t* wto, u32* code) {
+    if (!g_no_posix_rename) {
+        wchar_t to_full[WCAP];
+        if (full_path_w(wto, to_full)) {
+            if (rename_handle(h, to_full, true)) {
+                if (!CloseHandle(h)) {
+                    if (code) *code = GetLastError();
+                    return false;
+                }
+                return true;
+            }
+            DWORD e = GetLastError();
+            if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION) {
+                InterlockedExchange(&g_no_posix_rename, 1);
+            }
+        }
+    }
+    if (!CloseHandle(h)) {
+        if (code) *code = GetLastError();
+        return false;
+    }
+    return move_replace(wtmp, wto, code);
+}
+
 bool write_file_atomic(const char* target8, const void* data, u32 len, char* err, u32 cap) {
     wchar_t wtmp[WCAP], wto[WCAP];
     u32 code = 0;
@@ -166,12 +190,12 @@ bool write_file_atomic(const char* target8, const void* data, u32 len, char* err
         return false;
     }
     bool ok = file_write_all(h, data, len);
-    if (!ok) code = GetLastError();
-    if (!CloseHandle(h) && ok) {
-        ok = false;
+    if (!ok) {
         code = GetLastError();
+        CloseHandle(h);
+    } else {
+        ok = close_and_move_temp(h, wtmp, wto, &code);
     }
-    if (ok) ok = move_replace(wtmp, wto, &code);
     if (!ok) {
         DeleteFileW(wtmp);
         set_err(err, cap, target8, code);

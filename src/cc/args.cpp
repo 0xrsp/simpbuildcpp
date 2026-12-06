@@ -412,8 +412,7 @@ void set_obj(Parse* p, const char* v, u32 oi, u32 vi) {
 }
 
 bool has_time_macro_text(const char* s) {
-    return strstr(s, "__DATE__") != nullptr || strstr(s, "__TIME__") != nullptr ||
-           strstr(s, "__TIMESTAMP__") != nullptr;
+    return s && has_time_macro(s, (u32)strlen(s));
 }
 
 // Driver options (with one leading '/' or '-' stripped) that read untracked inputs, write sidecars, or conflict

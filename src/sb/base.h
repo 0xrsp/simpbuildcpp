@@ -56,6 +56,9 @@ bool path_has_ctrl(const char* s);                  // any byte < 0x20 or 0x7F
 bool path_is_reserved_name(const char* name);       // CON, PRN, AUX, NUL, COM1..9, LPT1..9 (ignoring ext / trailing dots)
 bool path_has_reserved_component(const char* p);    // any path segment is a reserved Windows device name
 bool vec_append_sanitized(Vec<char>* out, const char* s, u32 len); // replaces control bytes (<0x20 except \n/\t, 0x7F) with '?'
+// True when C/C++ source text [p, p + n) contains __DATE__, __TIME__, or __TIMESTAMP__ as an actual preprocessing
+// token (ignoring comments, string/character literals, and longer identifiers like TOK___DATE__).
+bool has_time_macro(const char* p, u32 n);
 
 // ---- output --------------------------------------------------------------------------------------------------
 // Raw bytes to our stdout / stderr handle (no CRT translation). Ninja captures these.
