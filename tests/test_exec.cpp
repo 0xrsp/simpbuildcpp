@@ -921,3 +921,114 @@ TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and ge
     CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 1);   // 20 + 32 != 42
     graph_free(&g);
 }
+
+TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->thin transition, and incremental relink") {
+    char clang[BUF];
+    if (!find_program("clang-cl", clang, sizeof(clang))) return;
+
+    Proj p("ex-thin-lib");
+    char bdir[BUF], mf_path[BUF], exe[BUF];
+    snprintf(bdir, sizeof(bdir), "%s\\build", p.dir);
+    snprintf(mf_path, sizeof(mf_path), "%s\\simpbuild.sb", p.dir);
+    snprintf(exe, sizeof(exe), "\"%s\\app.exe\"", bdir);
+
+    p.write(".git", "gitdir: .\n");
+    p.write("a b.cpp", "int foo() { return 41; }\n");
+    p.write("reg.cpp",
+            "extern int g_reg;\n"
+            "namespace {\n"
+            "struct Reg {\n"
+            "    Reg() { g_reg = 99; }\n"
+            "} s_reg;\n"
+            "}\n");
+    p.write("main.cpp",
+            "int foo();\n"
+            "int g_reg = 0;\n"
+            "int main() { return (foo() == 41 && g_reg == 99) ? 0 : 1; }\n");
+    p.write("simpbuild.sb",
+            "lib core fat\n"
+            "    src \"a b.cpp\" reg.cpp\n"
+            "    public ldflags /WHOLEARCHIVE:$(out:core)\n"
+            "lib empty\n"
+            "    src nope/*.cpp\n"
+            "exe app\n"
+            "    src main.cpp\n"
+            "    use core empty\n");
+
+    const u64 past = now_filetime() - 20000000ull;
+    p.set_mtime("a b.cpp", past);
+    p.set_mtime("reg.cpp", past);
+    p.set_mtime("main.cpp", past);
+
+    auto load_mf = [&]() -> bool {
+        graph_free(&p.g);
+        graph_init(&p.g);
+        ManifestOpts mo = {};
+        mo.file = mf_path;
+        mo.source_root = p.dir;
+        mo.build_dir = bdir;
+        mo.config = "debug";
+        mo.clang_cl = clang;
+        char err[1024] = "";
+        bool ok = manifest_load(&mo, &p.g, err, sizeof(err));
+        CHECKF(ok, "manifest_load: %s", err);
+        return ok;
+    };
+
+    // 1. Fat archive build: core.lib does NOT start with !<thin>\n, app.exe exits 0.
+    if (!load_mf()) return;
+    ExecResult r = {};
+    CHECKF(p.build(&r) && r.failed == 0 && r.ran == 6, "ran=%u failed=%u out=%s", r.ran, r.failed,
+           p.out.data ? p.out.data : "");
+    Vec<char> core_bytes = {};
+    CHECK(p.read("build\\core.lib", &core_bytes));
+    CHECKF(core_bytes.count > 8 && memcmp(core_bytes.data, "!<thin>\n", 8) != 0, "count=%u", core_bytes.count);
+    const u32 fat_size = core_bytes.count;
+    vec_free(&core_bytes);
+
+    i32 ec = -1;
+    char rerr[256] = "";
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 0);
+
+    // 2. Switch to default thin (`lib core`): LIB core.lib and LINK app.exe re-run (edge_hash changed).
+    p.write("simpbuild.sb",
+            "lib core\n"
+            "    src \"a b.cpp\" reg.cpp\n"
+            "    public ldflags /WHOLEARCHIVE:$(out:core)\n"
+            "lib empty\n"
+            "    src nope/*.cpp\n"
+            "exe app\n"
+            "    src main.cpp\n"
+            "    use core empty\n");
+    if (!load_mf()) return;
+    CHECKF(p.build(&r) && r.failed == 0 && r.total == 2 && r.ran == 2, "total=%u ran=%u failed=%u out=%s", r.total,
+           r.ran, r.failed, p.out.data ? p.out.data : "");
+    CHECK(p.said("LIB core.lib") && p.said("LINK app.exe"));
+
+    core_bytes = {};
+    CHECK(p.read("build\\core.lib", &core_bytes));
+    CHECKF(core_bytes.count >= 8 && memcmp(core_bytes.data, "!<thin>\n", 8) == 0, "count=%u", core_bytes.count);
+    CHECKF(core_bytes.count < fat_size, "thin=%u fat=%u", core_bytes.count, fat_size);
+    vec_free(&core_bytes);
+
+    Vec<char> empty_bytes = {};
+    CHECK(p.read("build\\empty.lib", &empty_bytes));
+    CHECKF(empty_bytes.count == 8 && memcmp(empty_bytes.data, "!<thin>\n", 8) == 0, "empty count=%u",
+           empty_bytes.count);
+    vec_free(&empty_bytes);
+
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 0);
+
+    // 3. Edit "a b.cpp" to return 77: incremental rebuild + /INCREMENTAL debug relink updates app.exe (exits 1).
+    p.write("a b.cpp", "int foo() { return 77; }\n");
+    p.set_mtime("a b.cpp", past + 10000000ull);
+    if (!load_mf()) return;
+    CHECKF(p.build(&r) && r.failed == 0 && r.total == 3 && r.ran == 3, "total=%u ran=%u failed=%u out=%s", r.total,
+           r.ran, r.failed, p.out.data ? p.out.data : "");
+    CHECK(p.said("CC a b.cpp") && p.said("LIB core.lib") && p.said("LINK app.exe"));
+    CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 1);
+
+    // Steady-state no-op afterwards.
+    if (!load_mf()) return;
+    CHECK(p.build(&r) && r.total == 0 && r.ran == 0);
+}

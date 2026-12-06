@@ -10,9 +10,10 @@ namespace sb {
 struct Store {
     char dir[PATH_CAP];         // absolute, no trailing separator
     u64 max_bytes;
+    u32 clone_cluster;          // ReFS cluster size in bytes for block cloning, or 0 when off / unsupported
 };
 // dir null / "" -> env SIMPBUILD_DIR, else %LOCALAPPDATA%\simpbuild. Creates it (and m\, r\, tc\, log\).
-// max_bytes from env SIMPBUILD_MAX_SIZE (parse_size), default 20 GiB.
+// max_bytes from env SIMPBUILD_MAX_SIZE (parse_size), default 20 GiB. Probes ReFS block-cloning unless SIMPBUILD_CLONE=0.
 bool store_open(Store* s, const char* dir, char* err, u32 cap);
 // out = dir\sub (sub may contain separators).
 void store_path(const Store* s, char* out, u32 cap, const char* sub);
@@ -41,13 +42,15 @@ bool store_manifest_add(Store* s, const Digest& key1, const ManifestEntry& e);
 void manifest_free(Manifest* m);
 
 // ---- results -------------------------------------------------------------------------------------------------
-// r\<hh>\<result hex>.out = `text` (opaque to the store), then r\<hh>\<result hex>.obj = copy of obj_path.
-// The object is written last: an existing .obj means the pair is complete.
+// r\<hh>\<result hex>.out = `text` (opaque to the store), then r\<hh>\<result hex>.obj = copy of obj_path (ReFS
+// block-cloned when clone_cluster > 0; SIMPBUILD_CLONE=0 disables cloning). The object is written last: an existing
+// .obj means the pair is complete.
 bool store_result_put(Store* s, const Digest& result, const char* obj_path, const void* text, u32 text_len, char* err,
                       u32 cap);
-// Miss (false, err empty) when the .obj or .out is absent. Otherwise copies the .obj to dest_obj (temp file in
-// dest_obj's directory + rename: Ninja / the linker never see half an object), reads the .out into *text
-// (NUL-terminated) and sets the cached .obj's last-write time to now (LRU for trim). I/O failure -> false, err set.
+// Miss (false, err empty) when the .obj or .out is absent. Otherwise copies (or ReFS block-clones) the .obj to
+// dest_obj (temp file in dest_obj's directory + fresh mtime + rename: Ninja / the linker never see half an object),
+// reads the .out into *text (NUL-terminated) and sets the cached .obj's last-write time to now (LRU for trim).
+// I/O failure -> false, err set.
 bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<char>* text, char* err, u32 cap);
 
 // ---- events / stats ------------------------------------------------------------------------------------------

@@ -491,12 +491,17 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
                    !strcmp(kw, "command")) {
             const u8 kind = kw[0] == 'f' ? TK_FLAGS : kw[0] == 'l' ? TK_LIB : kw[0] == 'e' ? TK_EXE
                           : kw[0] == 'd' ? TK_DLL : TK_CMD;
-            u8 windows = 0;
+            u8 windows = 0, fat = 0;
             if (kind == TK_EXE) {
-                if (nargs == 2 && !strcmp(a[1].s, "windows"))
+                if (nargs == 2 && !a[1].quoted && !strcmp(a[1].s, "windows"))
                     windows = 1;
-                else if (!(nargs == 1 || (nargs == 2 && !strcmp(a[1].s, "console"))))
+                else if (!(nargs == 1 || (nargs == 2 && !a[1].quoted && !strcmp(a[1].s, "console"))))
                     return mf_fail(m, li, "usage: exe <name> [console|windows]");
+            } else if (kind == TK_LIB) {
+                if (nargs == 2 && !a[1].quoted && !strcmp(a[1].s, "fat"))
+                    fat = 1;
+                else if (!(nargs == 1 || (nargs == 2 && !a[1].quoted && !strcmp(a[1].s, "thin"))))
+                    return mf_fail(m, li, "usage: lib <name> [thin|fat]");
             } else if (nargs != 1) {
                 return mf_fail(m, li, "usage: %s <name>", kw);
             }
@@ -518,6 +523,7 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             t->name = a[0].s;
             t->kind = kind;
             t->windows = windows;
+            t->fat = fat;
             t->pkg = m->files.data[l.file].pkg;
             t->decl = li;
             blk_idx = (i32)m->targets.count - 1;

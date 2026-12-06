@@ -4,6 +4,7 @@
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include "zc/test.h"
+#include <winioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -408,6 +409,168 @@ TEST(test_result_lru, "store: result get touches the cached object") {
     // The destination is new too (Ninja compares it with its inputs).
     CHECK(file_mtime_ms(dest, &t) && t + 60000 > now_unix);
     vec_free(&out);
+}
+
+static bool first_extent_lcn(const char* path8, LONGLONG* out_lcn) {
+    wchar_t w[WCAP];
+    if (!to_wide(path8, w)) return false;
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    STARTING_VCN_INPUT_BUFFER vcn = {};
+    alignas(RETRIEVAL_POINTERS_BUFFER) u8 buf[4096] = {};
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(h, FSCTL_GET_RETRIEVAL_POINTERS, &vcn, sizeof(vcn), buf, sizeof(buf), &ret, nullptr);
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok && err != ERROR_MORE_DATA) return false;
+    const RETRIEVAL_POINTERS_BUFFER* rp = (const RETRIEVAL_POINTERS_BUFFER*)buf;
+    if (rp->ExtentCount < 1 || rp->Extents[0].Lcn.QuadPart == -1) return false;
+    *out_lcn = rp->Extents[0].Lcn.QuadPart;
+    return true;
+}
+
+TEST(test_result_clone_boundaries, "store: result boundary sizes round trip and fresh mtime") {
+    Store s;
+    if (!open_temp(&s, "clonebnd")) return;
+    static const u32 sizes[] = {
+        0, 1, 511, 512, 4095, 4096, 4097, 65535, 65536, 65537, 3 * 1024 * 1024 + 17,
+    };
+    const u64 old_ms = 1000000000000ull;    // 2001
+    Vec<char> out = {};
+    for (u32 i = 0; i < ARRAY_COUNT(sizes); i++) {
+        u32 sz = sizes[i];
+        char name[64], src[sb::PATH_CAP], dest[sb::PATH_CAP], cached[sb::PATH_CAP], err[256];
+        snprintf(name, sizeof(name), "clonebnd-src-%u.obj", i);
+        test_temp_path8(name, src, sizeof(src));
+        snprintf(name, sizeof(name), "clonebnd-dest-%u.obj", i);
+        test_temp_path8(name, dest, sizeof(dest));
+        char* obj = make_obj(src, sz, 200 + i);
+        char text[64];
+        snprintf(text, sizeof(text), "size=%u\n", sz);
+        u32 text_len = (u32)strlen(text);
+        Digest r = dg(2000 + i);
+
+        CHECKF(store_result_put(&s, r, src, text, text_len, err, sizeof(err)), "sz=%u: %s", sz, err);
+        result_file(&s, r, ".obj", cached);
+        CHECK(file_set_mtime_ms(cached, old_ms));
+        u64 t = 0;
+        CHECK(file_mtime_ms(cached, &t) && t == old_ms);
+
+        CHECKF(store_result_get(&s, r, dest, &out, err, sizeof(err)), "sz=%u: %s", sz, err);
+        CHECKF(file_size(dest) == sz, "sz=%u got=%llu", sz, (unsigned long long)file_size(dest));
+        if (sz > 0) CHECKF(file_equals(dest, obj, sz), "sz=%u content mismatch", sz);
+        else CHECK(exists(dest));
+        CHECK(out.data && out.count == text_len && strcmp(out.data, text) == 0);
+
+        u64 now_unix = (now_filetime() - FT_UNIX_EPOCH) / FT_PER_MS;
+        u64 dest_ms = 0, cache_ms = 0;
+        CHECKF(file_mtime_ms(dest, &dest_ms) && dest_ms > old_ms && dest_ms + 60000 > now_unix,
+               "sz=%u dest_ms=%llu", sz, (unsigned long long)dest_ms);
+        CHECKF(file_mtime_ms(cached, &cache_ms) && cache_ms > old_ms && cache_ms + 60000 > now_unix,
+               "sz=%u cache_ms=%llu", sz, (unsigned long long)cache_ms);
+        free(obj);
+    }
+    vec_free(&out);
+}
+
+TEST(test_result_clone_cow_and_extents, "store: block clone extent sharing and copy-on-write isolation") {
+    Store s;
+    if (!open_temp(&s, "clonecow")) return;
+    char src[sb::PATH_CAP], dest1[sb::PATH_CAP], dest2[sb::PATH_CAP], cached[sb::PATH_CAP], err[256];
+    test_temp_path8("clonecow-src.obj", src, sizeof(src));
+    test_temp_path8("clonecow-dest1.obj", dest1, sizeof(dest1));
+    test_temp_path8("clonecow-dest2.obj", dest2, sizeof(dest2));
+    const u32 sz = 256 * 1024 + 123;
+    char* obj = make_obj(src, sz, 333);
+    Digest r = dg(3001);
+    Vec<char> out = {};
+
+    CHECKF(store_result_put(&s, r, src, "cow\n", 4, err, sizeof(err)), "%s", err);
+    result_file(&s, r, ".obj", cached);
+    CHECKF(store_result_get(&s, r, dest1, &out, err, sizeof(err)), "%s", err);
+    CHECK(file_equals(dest1, obj, sz));
+
+    LONGLONG src_lcn = 0, cache_lcn = 0, dest1_lcn = 0;
+    if (s.clone_cluster > 0) {
+        CHECK(first_extent_lcn(src, &src_lcn));
+        CHECK(first_extent_lcn(cached, &cache_lcn));
+        CHECK(first_extent_lcn(dest1, &dest1_lcn));
+        CHECKF(src_lcn == cache_lcn && cache_lcn == dest1_lcn, "%lld %lld %lld", (long long)src_lcn,
+               (long long)cache_lcn, (long long)dest1_lcn);
+    }
+
+    // Overwrite dest1's first 64 bytes in-place (OPEN_EXISTING, no delete/rename) to trigger CoW.
+    wchar_t wdest1[WCAP];
+    CHECK(to_wide(dest1, wdest1));
+    HANDLE h = CreateFileW(wdest1, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        char z64[64];
+        memset(z64, 'Z', sizeof(z64));
+        DWORD wr = 0;
+        CHECK(WriteFile(h, z64, sizeof(z64), &wr, nullptr) && wr == sizeof(z64));
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
+
+    // dest1 has the in-place mutation in [0..64) and original bytes in [64..sz).
+    u32 d1_len = 0;
+    char* d1 = test_read_file(dest1, &d1_len);
+    CHECK(d1 && d1_len == sz);
+    if (d1 && d1_len == sz) {
+        bool z_ok = true;
+        for (u32 i = 0; i < 64; i++) z_ok = z_ok && d1[i] == 'Z';
+        CHECK(z_ok);
+        CHECK(memcmp(d1 + 64, obj + 64, sz - 64) == 0);
+    }
+    free(d1);
+
+    // Cached object and a subsequent get into dest2 must remain completely uncorrupted.
+    CHECK(file_equals(cached, obj, sz));
+    CHECKF(store_result_get(&s, r, dest2, &out, err, sizeof(err)), "%s", err);
+    CHECK(file_equals(dest2, obj, sz));
+
+    if (s.clone_cluster > 0) {
+        LONGLONG dest1_after = 0, cache_after = 0, dest2_lcn = 0;
+        CHECK(first_extent_lcn(dest1, &dest1_after));
+        CHECK(first_extent_lcn(cached, &cache_after));
+        CHECK(first_extent_lcn(dest2, &dest2_lcn));
+        CHECKF(dest1_after != cache_lcn, "%lld vs %lld", (long long)dest1_after, (long long)cache_lcn);
+        CHECKF(cache_after == cache_lcn && dest2_lcn == cache_lcn, "%lld %lld %lld", (long long)cache_after,
+               (long long)dest2_lcn, (long long)cache_lcn);
+    }
+
+    vec_free(&out);
+    free(obj);
+}
+
+TEST(test_result_clone_env_disable, "store: SIMPBUILD_CLONE=0 disables block cloning") {
+    wchar_t saved[256] = {};
+    SetLastError(0);
+    DWORD n = GetEnvironmentVariableW(L"SIMPBUILD_CLONE", saved, ARRAY_COUNT(saved));
+    bool had_env = n > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+
+    CHECK(SetEnvironmentVariableW(L"SIMPBUILD_CLONE", L"0") != 0);
+    Store s = {};
+    if (open_temp(&s, "clonenv")) {
+        CHECKF(s.clone_cluster == 0, "%u", s.clone_cluster);
+        char src[sb::PATH_CAP], dest[sb::PATH_CAP], err[256];
+        test_temp_path8("clonenv-src.obj", src, sizeof(src));
+        test_temp_path8("clonenv-dest.obj", dest, sizeof(dest));
+        const u32 sz = 16 * 1024 + 333;
+        char* obj = make_obj(src, sz, 444);
+        Digest r = dg(4001);
+        Vec<char> out = {};
+        CHECKF(store_result_put(&s, r, src, "off\n", 4, err, sizeof(err)), "%s", err);
+        CHECKF(store_result_get(&s, r, dest, &out, err, sizeof(err)), "%s", err);
+        CHECK(file_equals(dest, obj, sz));
+        CHECK(out.data && strcmp(out.data, "off\n") == 0);
+        vec_free(&out);
+        free(obj);
+    }
+    SetEnvironmentVariableW(L"SIMPBUILD_CLONE", had_env ? saved : nullptr);
 }
 
 // ---- concurrency -------------------------------------------------------------------------------------------------

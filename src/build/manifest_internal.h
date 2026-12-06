@@ -80,6 +80,7 @@ struct Target {
     const char* name;
     u8 kind;                    // TargetKind
     u8 windows;                 // exe: /subsystem:windows
+    u8 fat;                     // lib: fat archive instead of /llvmlibthin
     u8 manual;                  // opt-in target: omitted from default build (explicit target name still builds it)
     u8 out_state;               // 0 = out path not computed, 1 = computing ($(out:) cycle check), 2 = done
     u8 resolved;

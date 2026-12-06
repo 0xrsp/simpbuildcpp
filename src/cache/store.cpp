@@ -3,6 +3,7 @@
 #include "zc/fileio.h"
 #include "zc/rand.h"
 #include "zc/str.h"
+#include <winioctl.h>
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,8 +122,8 @@ HANDLE create_temp(const char* target8, wchar_t* wtmp, u32* code) {
             *code = ERROR_FILENAME_EXCED_RANGE;
             return INVALID_HANDLE_VALUE;
         }
-        HANDLE h = CreateFileW(wtmp, GENERIC_WRITE | DELETE | SYNCHRONIZE, FILE_SHARE_DELETE, nullptr, CREATE_NEW,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        HANDLE h = CreateFileW(wtmp, GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE, FILE_SHARE_DELETE, nullptr,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         DWORD e = GetLastError();
         if (e == ERROR_PATH_NOT_FOUND && !made_dir) {
@@ -490,6 +491,25 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
         if (!sp[0] || !write_file_atomic(sp, CACHE_SENTINEL_MAGIC, (u32)(sizeof(CACHE_SENTINEL_MAGIC) - 1), err, cap)) {
             s->dir[0] = 0;
             return false;
+        }
+    }
+    char cl[64];
+    if (!env8(L"SIMPBUILD_CLONE", cl, sizeof(cl)) || strcmp(cl, "0") != 0) {
+        char sp[PATH_CAP];
+        wchar_t wsentinel[WCAP];
+        store_path(s, sp, sizeof(sp), CACHE_SENTINEL_NAME);
+        if (sp[0] && to_wide(sp, wsentinel)) {
+            HANDLE h = open_shared(wsentinel, FILE_READ_ATTRIBUTES, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                FSCTL_GET_INTEGRITY_INFORMATION_BUFFER integ = {};
+                DWORD ret = 0;
+                if (DeviceIoControl(h, FSCTL_GET_INTEGRITY_INFORMATION, nullptr, 0, &integ, sizeof(integ), &ret,
+                                    nullptr)) {
+                    u32 c = (u32)integ.ClusterSizeInBytes;
+                    if (c >= 512 && (c & (c - 1)) == 0) s->clone_cluster = c;
+                }
+                CloseHandle(h);
+            }
         }
     }
     s->max_bytes = 20 * GiB;

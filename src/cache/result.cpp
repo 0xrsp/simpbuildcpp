@@ -1,10 +1,13 @@
 // Results: r\<hh>\<result hex>.out + .obj. The .out starts with a store header line
 //     simpbuild-result 1 <obj size> <obj sha256 hex>
 // followed by the caller's text, so a get verifies the object it copies (a torn / mismatched / corrupted .obj is a
-// miss, never a wrong object). Objects are copied with our own read / hash / write loop: every share mode on the
-// cached file (a concurrent rename-over or trim works) and a fresh mtime on the destination (Ninja sees it as new).
+// miss, never a wrong object). On ReFS (clone_cluster > 0), objects are Copy-on-Write block-cloned via
+// FSCTL_DUPLICATE_EXTENTS_TO_FILE and SHA-256 verified from the cloned handle; otherwise (or cross-volume) copied with
+// our own read / hash / write loop. Every share mode is used on the cached file (a concurrent rename-over or trim
+// works) and a fresh mtime is set on the destination (Ninja sees it as new).
 #include "cache/store_impl.h"
 #include "zc/fileio.h"
+#include <winioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -28,13 +31,137 @@ static bool result_paths(const Store* s, const Digest& r, char* obj, char* out) 
     return obj[0] && out[0];
 }
 
-// Copies the rest of `src` into a new temp file next to target8, hashing it. When `keep_open` is non-null, returns
-// the open temp handle in *keep_open instead of closing it so the caller can rename without re-opening.
-static bool copy_to_temp(HANDLE src, u64 size_hint, const char* target8, wchar_t* wtmp, HANDLE* keep_open,
-                         Digest* digest, u64* size, u32* code) {
+static bool try_clone_handle(HANDLE src, u64 size, u32 cluster, HANDLE dst) {
+    constexpr u64 CLONE_CHUNK = 512ull * 1024 * 1024;
+    if (cluster < 512 || cluster > CLONE_CHUNK || (cluster & (cluster - 1)) != 0 || size == 0 || size > OBJ_MAX_BYTES)
+        return false;
+    BY_HANDLE_FILE_INFORMATION sbi = {}, dbi = {};
+    if (!GetFileInformationByHandle(src, &sbi) || !GetFileInformationByHandle(dst, &dbi) ||
+        sbi.dwVolumeSerialNumber != dbi.dwVolumeSerialNumber) {
+        return false;
+    }
+    if ((sbi.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0) {
+        DWORD ret = 0;
+        if (!DeviceIoControl(dst, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr)) return false;
+    }
+    auto dup_all = [&](u64 aligned_bytes) -> bool {
+        for (u64 off = 0; off < aligned_bytes;) {
+            u64 rem = aligned_bytes - off;
+            u64 chunk = rem < CLONE_CHUNK ? rem : CLONE_CHUNK;
+            DUPLICATE_EXTENTS_DATA dup = {};
+            dup.FileHandle = src;
+            dup.SourceFileOffset.QuadPart = (LONGLONG)off;
+            dup.TargetFileOffset.QuadPart = (LONGLONG)off;
+            dup.ByteCount.QuadPart = (LONGLONG)chunk;
+            DWORD ret = 0;
+            if (!DeviceIoControl(dst, FSCTL_DUPLICATE_EXTENTS_TO_FILE, &dup, sizeof(dup), nullptr, 0, &ret, nullptr))
+                return false;
+            off += chunk;
+        }
+        return true;
+    };
+    const u64 mask = (u64)cluster - 1;
+    const u64 aligned = (size + mask) & ~mask;
+    FILE_END_OF_FILE_INFO eof = {};
+    eof.EndOfFile.QuadPart = (LONGLONG)size;
+    if (!SetFileInformationByHandle(dst, FileEndOfFileInfo, &eof, sizeof(eof))) return false;
+    if (dup_all(aligned)) return true;
+    if (aligned != size && GetLastError() == ERROR_INVALID_PARAMETER) {
+        FILE_END_OF_FILE_INFO aeof = {};
+        aeof.EndOfFile.QuadPart = (LONGLONG)aligned;
+        if (SetFileInformationByHandle(dst, FileEndOfFileInfo, &aeof, sizeof(aeof)) && dup_all(aligned) &&
+            SetFileInformationByHandle(dst, FileEndOfFileInfo, &eof, sizeof(eof))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hash_handle(HANDLE h, u64 size_hint, Digest* digest, u64* size, u32* code) {
+    LARGE_INTEGER zero = {};
+    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN)) {
+        *code = GetLastError();
+        return false;
+    }
+    u8 stack_buf[STACK_COPY_BUF];
+    u32 chunk = STACK_COPY_BUF;
+    u8* heap_buf = nullptr;
+    u8* buf = stack_buf;
+    if (size_hint > STACK_COPY_BUF) {
+        chunk = size_hint < COPY_BUF ? (u32)size_hint : COPY_BUF;
+        heap_buf = (u8*)malloc(chunk);
+        if (heap_buf) {
+            buf = heap_buf;
+        } else {
+            chunk = STACK_COPY_BUF;
+        }
+    }
+    Hasher hs;
+    hasher_begin(&hs);
+    u64 total = 0;
+    bool ok = true;
+    while (ok) {
+        DWORD got = 0;
+        if (!ReadFile(h, buf, chunk, &got, nullptr)) {
+            *code = GetLastError();
+            ok = false;
+            break;
+        }
+        if (!got) break;
+        if (got > OBJ_MAX_BYTES - total) {
+            *code = ERROR_FILE_TOO_LARGE;
+            ok = false;
+            break;
+        }
+        hasher_bytes(&hs, buf, got);
+        total += got;
+    }
+    free(heap_buf);
+    Digest d = hasher_end(&hs);
+    if (ok && digest_is_zero(d)) {
+        *code = ERROR_INVALID_FUNCTION;     // BCrypt failed
+        ok = false;
+    }
+    if (!ok) return false;
+    *digest = d;
+    *size = total;
+    return true;
+}
+
+// Copies (or ReFS block-clones) `src` into a new temp file next to target8, hashing it. When `keep_open` is non-null,
+// returns the open temp handle in *keep_open instead of closing it so the caller can rename without re-opening.
+static bool copy_to_temp(HANDLE src, u64 size_hint, u32 clone_cluster, const char* target8, wchar_t* wtmp,
+                         HANDLE* keep_open, Digest* digest, u64* size, u32* code) {
     if (keep_open) *keep_open = INVALID_HANDLE_VALUE;
     HANDLE t = create_temp(target8, wtmp, code);
     if (t == INVALID_HANDLE_VALUE) return false;
+    if (clone_cluster > 0 && size_hint > 0 && size_hint <= OBJ_MAX_BYTES) {
+        LARGE_INTEGER actual_sz = {};
+        if (GetFileSizeEx(src, &actual_sz) && actual_sz.QuadPart > 0 && (u64)actual_sz.QuadPart <= OBJ_MAX_BYTES) {
+            u64 actual = (u64)actual_sz.QuadPart;
+            if (try_clone_handle(src, actual, clone_cluster, t) &&
+                hash_handle(t, actual, digest, size, code) && *size == actual) {
+                if (keep_open) {
+                    *keep_open = t;
+                } else if (!CloseHandle(t)) {
+                    *code = GetLastError();
+                    DeleteFileW(wtmp);
+                    return false;
+                }
+                return true;
+            }
+            LARGE_INTEGER zero = {};
+            FILE_END_OF_FILE_INFO eof0 = {};
+            if (!SetFilePointerEx(t, zero, nullptr, FILE_BEGIN) ||
+                !SetFileInformationByHandle(t, FileEndOfFileInfo, &eof0, sizeof(eof0)) ||
+                !SetFilePointerEx(src, zero, nullptr, FILE_BEGIN)) {
+                *code = GetLastError();
+                CloseHandle(t);
+                DeleteFileW(wtmp);
+                return false;
+            }
+        }
+    }
     u8 stack_buf[STACK_COPY_BUF];
     u32 chunk = STACK_COPY_BUF;
     u8* heap_buf = nullptr;
@@ -122,7 +249,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
     Digest d;
     u64 size = 0;
     HANDLE htmp = INVALID_HANDLE_VALUE;
-    bool ok = copy_to_temp(src, src_hint, obj8, wtmp, &htmp, &d, &size, &code);
+    bool ok = copy_to_temp(src, src_hint, s->clone_cluster, obj8, wtmp, &htmp, &d, &size, &code);
     CloseHandle(src);
     if (!ok) {
         set_err(err, cap, obj8, code);
@@ -220,7 +347,7 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     Digest got;
     u64 got_size = 0;
     HANDLE htmp = INVALID_HANDLE_VALUE;
-    if (!copy_to_temp(src, want_size, dest_obj, wtmp, &htmp, &got, &got_size, &code)) {
+    if (!copy_to_temp(src, want_size, s->clone_cluster, dest_obj, wtmp, &htmp, &got, &got_size, &code)) {
         free(out);
         CloseHandle(src);
         set_err(err, cap, dest_obj, code);
@@ -244,12 +371,13 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
         return false;
     }
     free(out);
+    u64 now_ft = now_filetime();
+    FILETIME ft = { (DWORD)now_ft, (DWORD)(now_ft >> 32) };
     if (can_touch) {
-        u64 now = now_filetime();
-        FILETIME ft = { (DWORD)now, (DWORD)(now >> 32) };
         SetFileTime(src, nullptr, nullptr, &ft);
     }
     CloseHandle(src);
+    SetFileTime(htmp, nullptr, nullptr, &ft);
     if (!close_and_move_temp(htmp, wtmp, wdest, &code)) {
         DeleteFileW(wtmp);
         text->count = 0;

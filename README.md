@@ -118,6 +118,7 @@ exe app windows
 | `SIMPBUILD_SLOT_NAME` | `simpbuild-slot` | Slot mutex prefix (different prefixes use separate pools) |
 | `SIMPBUILD_ROOT` | auto (`.git`) | Worktree root when `--root=` is omitted |
 | `SIMPBUILD_REMAP` | `1` | Set to `0` to disable root remapping (no cross-worktree sharing) |
+| `SIMPBUILD_CLONE` | `1` | Set to `0` to disable ReFS Copy-on-Write block cloning |
 | `SIMPBUILD_DISABLE` | `0` | Set to `1` to bypass cache, job slots and logging |
 
 ## What is cached

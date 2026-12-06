@@ -118,9 +118,12 @@ r\<2 hex>\<result hex>.out      "simpbuild-result 1 <obj size> <obj sha256>" (ch
 tc\<hex>                        toolchain fingerprints
 log\events.log                  one line per invocation (stats source; rotated at 8 MB)
 ```
-All writes are temp file + rename; the rename uses POSIX semantics (`FileRenameInfoEx`, NTFS, Windows 10 1809+) so it
+All writes are temp file + rename; the rename uses POSIX semantics (`FileRenameInfoEx`, NTFS/ReFS, Windows 10 1809+) so it
 replaces a target another process has open, falling back to retried `MoveFileExW`. Objects are copied with a fresh
-mtime (Ninja must see the output newer than its inputs). On a hit the depfile is rebuilt from the stored dependency
+mtime (Ninja must see the output newer than its inputs); when the cache and worktree live on the same ReFS volume,
+`store_result_put` and `store_result_get` clone extents via `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (`FSCTL_GET_INTEGRITY_INFORMATION`
+probed once in `store_open`; `SIMPBUILD_CLONE=0` disables it) and SHA-256 the cloned temp file from page cache before
+renaming, falling back to streaming read+write on NTFS or across volumes. On a hit the depfile is rebuilt from the stored dependency
 list with the caller's `-MT` target (Ninja rejects a depfile naming another target). A hit touches the object's mtime (LRU). Size limit
 `SIMPBUILD_MAX_SIZE` (default 20 GB): roughly every 200th store runs a trim to 90 % of it, oldest objects first.
 Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | help`.
@@ -247,7 +250,7 @@ config <name>                              # adds to a configuration (debug / re
     <property lines>                       # include / sysinclude / defines / cflags / ldflags / syslibs, applied to
                                            # every compile / link of that config (first, before the target's)
 flags <name>                               # a flag set (CMake INTERFACE library): all properties are public
-lib <name>                                 # static library
+lib <name> [thin|fat]                      # static library (default thin)
 exe <name> [console|windows]               # executable (default console)
 dll <name>                                 # DLL (+ import library)
 command <name>                             # custom command
@@ -303,7 +306,9 @@ are equal, debug and release):
   <config cflags> <use flags, then own cflags> [pch flags] -clang:-MD -clang:-MT<obj> -clang:-MF<obj>.d /Fo<obj> -c --
   <source>`; cwd = build dir, object paths relative to it: `obj\<target>\<source path relative to root>.obj` (`..`
   → `__`; another drive: `_<drive letter>\...`). `Edge.depfile` = `<obj>.d` (absolute), `Edge.source` = the source.
-- static lib: `llvm-lib /nologo /machine:x64 /out:<name>.lib @<rsp>` (ldflags don't apply); exe / dll: `lld-link
+- static lib: `llvm-lib /nologo /machine:x64 [/llvmlibthin /llvmlibempty] /out:<name>.lib @<rsp>` (thin by default so
+  `.lib` files index `obj\...` instead of duplicating object bytes; `lib <name> fat` omits `/llvmlibthin /llvmlibempty`;
+  ldflags don't apply); exe / dll: `lld-link
   /nologo @<rsp> /out:<name>.exe /pdb:<name>.pdb /subsystem:console|windows /PDBSOURCEPATH:<root> <config link flags>
   [/MANIFEST:EMBED] <ldflags> <libs> <syslibs>` (dll: `/dll /implib:<name>.lib` instead of `/subsystem`). The rsp
   (`<build>\rsp\<output file>.rsp`) lists the objects / .res files relative to the build dir, one per line, quoted

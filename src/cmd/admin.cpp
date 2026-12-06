@@ -154,10 +154,18 @@ int cmd_config(int argc, char** argv) {
     if (!no_args("config", argc)) return 2;
     Store s;
     if (!open_store(&s)) return 1;
-    char a[64];
+    char a[64], csz[64];
     format_size(s.max_bytes, a, sizeof(a));
     out_printf("cache dir        %s\n", s.dir);
     out_printf("max size         %s\n", a);
+    if (s.clone_cluster > 0) {
+        format_size(s.clone_cluster, csz, sizeof(csz));
+        out_printf("block clone      ReFS (%s clusters)\n", csz);
+    } else if (cmd_env("SIMPBUILD_CLONE", csz, sizeof(csz)) && strcmp(csz, "0") == 0) {
+        out_printf("block clone      off (SIMPBUILD_CLONE=0)\n");
+    } else {
+        out_printf("block clone      off (not ReFS)\n");
+    }
     out_printf("job slots        %u\n", slots_count());
 
     char cwd[PATH_CAP], root[PATH_CAP];

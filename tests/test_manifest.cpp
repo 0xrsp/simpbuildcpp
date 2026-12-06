@@ -388,11 +388,14 @@ TEST(test_mf_lower_link, "manifest: rc, lib, link, dll edges") {
     graph_free(&l.g);
 }
 
-TEST(test_mf_lower_lib, "manifest: static lib edge and response file") {
+TEST(test_mf_lower_lib, "manifest: static lib edge (thin default, explicit thin, fat) and response file") {
     char d[CAP];
     proj("mf-lib", d);
     put(d, "a b.cpp", "");
-    put(d, "simpbuild.sb", "lib core\n    src \"a b.cpp\"\n    name zcore\n");
+    put(d, "simpbuild.sb",
+        "lib core\n    src \"a b.cpp\"\n    name zcore\n"
+        "lib explicit_thin thin\n    src \"a b.cpp\"\n"
+        "lib archive fat\n    src \"a b.cpp\"\n");
     Loaded l;
     load(&l, d);
     LOAD_OK(l);
@@ -401,10 +404,29 @@ TEST(test_mf_lower_lib, "manifest: static lib edge and response file") {
     if (e) {
         char want[CAP * 2];
         snprintf(want, sizeof(want),
-                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /out:zcore.lib @%s\\build\\rsp\\zcore.lib.rsp", d);
+                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:zcore.lib "
+                 "@%s\\build\\rsp\\zcore.lib.rsp", d);
         CHECKF(!strcmp(e->cmdline, want), "%s", e->cmdline);
         CHECKF(!strcmp(e->rsp, "\"obj\\core\\a b.cpp.obj\"\n"), "%s", e->rsp);
         CHECK(lists(&l, &e->outs, "\\build\\zcore.lib"));
+    }
+    const Edge* ethin = edge(&l, "LIB explicit_thin.lib");
+    CHECK(ethin && ethin->kind == EDGE_LIB);
+    if (ethin) {
+        char want[CAP * 2];
+        snprintf(want, sizeof(want),
+                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:explicit_thin.lib "
+                 "@%s\\build\\rsp\\explicit_thin.lib.rsp", d);
+        CHECKF(!strcmp(ethin->cmdline, want), "%s", ethin->cmdline);
+    }
+    const Edge* efat = edge(&l, "LIB archive.lib");
+    CHECK(efat && efat->kind == EDGE_LIB);
+    if (efat) {
+        char want[CAP * 2];
+        snprintf(want, sizeof(want),
+                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /out:archive.lib "
+                 "@%s\\build\\rsp\\archive.lib.rsp", d);
+        CHECKF(!strcmp(efat->cmdline, want), "%s", efat->cmdline);
     }
     graph_free(&l.g);
 }
@@ -698,6 +720,10 @@ TEST(test_mf_errors, "manifest: errors name file:line") {
     expect_error("mf-e12", "lib x\n    defines D=$(out:x)\n    name $(out:x)\n", "3", "depends on itself");
     expect_error("mf-e13", "    src a.cpp\n", "1", "indented line without a statement");
     expect_error("mf-e14", "command c\n    run x\n", "1", "has no `out`");
+    expect_error("mf-e-lib1", "lib bad bogus\n    src a.cpp\n", "1", "usage: lib <name> [thin|fat]");
+    expect_error("mf-e-lib2", "lib bad thin extra\n    src a.cpp\n", "1", "usage: lib <name> [thin|fat]");
+    expect_error("mf-e-lib3", "lib bad \"fat\"\n    src a.cpp\n", "1", "usage: lib <name> [thin|fat]");
+    expect_error("mf-e-lib4", "lib\n", "1", "usage: lib <name> [thin|fat]");
     // In an imported file: its own path and line.
     char d[CAP];
     proj("mf-e-imp", d);

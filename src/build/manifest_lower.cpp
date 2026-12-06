@@ -651,6 +651,10 @@ static bool lower_target(Lower* L, u32 ti) {
         arg(&c, L->llvm_lib);
         arg(&c, "/nologo");
         arg(&c, "/machine:x64");
+        if (!t->fat) {
+            arg(&c, "/llvmlibthin");
+            arg(&c, "/llvmlibempty");
+        }
         argf(&c, "/out:%s", out_file);
         argf(&c, "@%s", rsp_path);
         snprintf(desc, sizeof(desc), "LIB %s", out_file);
