@@ -51,8 +51,8 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
 bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<char>* text, char* err, u32 cap);
 
 // ---- events / stats ------------------------------------------------------------------------------------------
-enum Event : u8 { EV_HIT, EV_MISS, EV_PASSTHROUGH, EV_ERROR, EV_NOSTORE, EV_RUN, EV_PREWARM, EV_COUNT };
-const char* event_name(u8 ev);  // "hit" "miss" "passthrough" "error" "nostore" "run" "prewarm"
+enum Event : u8 { EV_HIT, EV_MISS, EV_PASSTHROUGH, EV_ERROR, EV_NOSTORE, EV_RUN, EV_COUNT };
+const char* event_name(u8 ev);  // "hit" "miss" "passthrough" "error" "nostore" "run"
 // Appends "<unix ms> <event> <duration ms> <detail>\n" to log\events.log with one WriteFile on a FILE_APPEND_DATA
 // handle (concurrent writers don't interleave lines). detail: no newlines (replaced by spaces), at most 300 bytes.
 // Past 8 MB the log is renamed to events.1.log (replacing the old one) and a new one started.

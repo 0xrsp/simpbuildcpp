@@ -53,8 +53,6 @@ struct RunSpec {
     const char* depfile;        // always set: the caller's -MF path or a temp one
     const char* dep_target;     // -MT value
     const char* root;           // non-null: add the remap flags for this root (DESIGN.md §3)
-    const char* object_name;    // non-null: also -Xclang -object-file-name=<it> right after /Fo (the object is
-                                // written elsewhere but must name this path: cc --prewarm)
     bool dep_quote;             // true: emit -clang:-MQ instead of -clang:-MT
 };
 // Appends the command line actually run (Windows quoting, zc/proc.h cmdline_arg) to *cmdline: argv[0] and every
@@ -120,7 +118,6 @@ struct CcExecReq {
     const char* const* argv;
     const char* raw_cmdline;            // raw compiler command line (for passthrough)
     const char* caller_depfile_abs;     // optional: stale depfile to delete before a real compile / passthrough
-    bool prewarm;                       // --prewarm
     bool capture_io;                    // true: capture output into out->output instead of inheriting stdio
     bool skip_depfile_write;            // true: return parsed dependencies in out->deps instead of leaving a depfile
 };

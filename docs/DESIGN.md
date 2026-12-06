@@ -136,7 +136,7 @@ Commands: `simpbuild stats | clear | trim [--max-size N] | config | version | he
 21–88 ms (process start + header stats + object copy). PDBs of warm builds name only wt2's sources. The machine was
 shared with other work: single runs vary ±30 %.
 
-## 9. Phase 2: PCH caching, compile-on-save
+## 9. Phase 2: PCH caching
 
 ### 9.1 Key rules added after phase 1
 
@@ -185,70 +185,6 @@ Consequences: the PCH's inputs are in every `/Yu` key twice (sidecar + depfile),
 `cmake_pch.hxx` names project headers by absolute path, so CMake-PCH TUs are cached per worktree only) and must be
 rewritten only when their content changes (a fresh mtime invalidates the `.pch`, and a dependency < 100 ms old means no
 sidecar for that build).
-
-### 9.3 `simpbuild serve`: compile on save
-
-A per-user background process that warms the cache while you edit, so the next build is all hits. Code:
-`src/serve/` (`serve.h` contract, `proto.*` pipe protocol, `client.cpp`, `daemon.cpp`), `src/cmd/serve_cmd.cpp`,
-the `--prewarm` / recording parts of `src/cmd/cc.cpp`.
-
-- `simpbuild serve` (foreground, prints every prewarm; Ctrl-C stops it), `serve --detach` (starts `<self> serve` with
-  `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no inherited handles, leaving the caller's job when allowed; waits
-  until it answers; no-op if one already answers), `serve --stop` (a pipe message; waits until the process is gone),
-  `serve --status`. One daemon per user + cache dir: pipe `\\.\pipe\simpbuild-<user>-<16 hex of hash64(cache dir
-  lower-cased)>` (zc `pipe_server`: DACL = current user only, own integrity label, no remote clients, first instance;
-  clients check the owner), single instance by the named mutex `Local\simpbuild-serve-<same hex>`. Its cwd is the
-  cache dir.
-- **Protocol** (`proto.h`): one line per request, tab-separated fields with `%`-escapes for `% \t \n \r`. `rec` (cwd,
-  root, object as given, compiler argv, environment, absolute dependencies) → `ok`; `status` → length-prefixed text;
-  `stop`, `ping` → `ok`. Everything is untrusted: line ≤ 4 MiB, field ≤ 32 KiB, ≤ 4096 args / 64 env entries /
-  32768 dependencies, exact field counts, absolute paths < `PATH_CAP`, only the four escapes. Anything else gets no
-  reply and is counted as a bad message (tests send junk, binary, a 4 MiB+ line, 2000 bad lines in one write).
-- **Recording**: at the end of every cacheable `simpbuild cc` that succeeded (hit: the matched manifest entry's
-  dependencies, `<root>` expanded; miss: the depfile), the client sends one `rec` and waits for the ack (a client that
-  closes right after writing can lose its message: the server instance may not be connected yet). The record
-  carries the build's `PATH INCLUDE EXTERNAL_INCLUDE VCToolsInstallDir VCINSTALLDIR WindowsSdkDir WindowsSDKVersion
-  CL _CL_ CCC_OVERRIDE_OPTIONS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH SIMPBUILD_REMAP` (set / unset), so the prewarm
-  computes the same key whatever environment the daemon was started from. Measured (release): **~60 µs without a
-  daemon** (one failing `CreateFileW`; ~45 µs of it is `GetUserNameW` for the name), ~300 µs with one (connect,
-  owner check, a new server thread, ack).
-- **Records**: latest per (cwd, object), in memory, at most 20000 (least recently recorded evicted). An index maps
-  every dependency under a known root (lower-cased path) to its records; dependencies outside every root (SDK,
-  MSVC) aren't indexed (never watched anyway). Re-recording the same compile replaces it in place.
-- **Watching**: one overlapped recursive `ReadDirectoryChangesW` per root (file name, last write, size), handle
-  opened with `FILE_LIST_DIRECTORY`, `FILE_SHARE_READ|WRITE|DELETE`, `FILE_FLAG_BACKUP_SEMANTICS`, all on one I/O
-  completion port; closed when no record uses the root, retried every 10 s when it fails (root deleted). Ignored:
-  anything under a `build*` or `.git` directory, `.obj .d .pch .tmp .sbkey .res .lib .exe .pdb .ilk` files, removals.
-  Buffer overflow (64 KiB) = the root changed unseen: its 256 most recently recorded records are prewarmed (a prewarm
-  whose key still hits is one process start). Test: daemon threads suspended while 300 files are written.
-- **Scheduling**: a changed dependency marks its records pending. They are queued (newest change first, no
-  duplicates, a running record is not started twice) once there was no relevant change for 300 ms **and** the last
-  one is 400 ms old: `cc` stores nothing built from a file modified < 100 ms before it started (§2), so an earlier
-  prewarm would compile for nothing. At most max(1, `slots_count()`/2) run at once, each `"<self> cc --prewarm
-  [--root=<root>] <argv...>"` in the record's cwd with the record's environment + `SIMPBUILD_DIR`, in a job object
-  (below-normal priority class for the whole tree, killed with the daemon), and still under a machine-wide job slot.
-  Exit codes feed `--status` (done / failed / last 8 errors); a prewarm running > 15 min is killed.
-- **`cc --prewarm`**: compiles exactly like a miss (same key: the caller's object path) but `/Fo` is a temp file in
-  the object's directory and `-Xclang -object-file-name=<object path as a normal compile passes it>` keeps
-  `S_OBJNAME` the same: byte-identical object (test: the hit after a prewarm vs a fresh compile in an empty cache).
-  The depfile is a temp too; the result is stored, nothing printed, the caller's object / depfile never touched, temp
-  files deleted. Returns 0 without compiling when a manifest entry matches and its object is still in the cache. Not
-  cacheable, internal failure or `SIMPBUILD_DISABLE` → does nothing, exit 0 (never a passthrough). Logged as event
-  `prewarm` (`simpbuild stats`: "prewarms"; nostore reasons and "failed" go in its detail).
-- **Measured** (debug simpbuild built through `simpbuild cc` with the daemon, 68 records): save of `src/sb/base.h` →
-  first prewarmed object stored 2.4 s later, all 30 dependent TUs stored after 4.1 s (8 at a time); the rebuild that
-  followed was all hits for the cacheable ones (13 TUs of this repo include a header mentioning `__DATE__` and are
-  never stored). The e2e test (one small TU): save → stored in 2.2–2.3 s.
-- Nothing depends on the daemon: without it everything works as in phase 1.
-
-Limitations: a dependency in a root no record has (e.g. headers of another checkout not built through simpbuild) is
-never watched; renames of whole directories aren't followed (only file names); records are lost on restart (the
-next build records them again); a TU that is never stored (`__DATE__`, ...) is recompiled by every prewarm of it;
-the foreground daemon writes progress to stdout while holding its lock (a parent that never reads that pipe would
-stall it — `--detach` has no stdout).
-
-Not done (low value measured): an in-memory identity service. A cache hit's header stats cost ~8 ms and trusting
-a watcher instead of stat would allow stale identities (wrong objects) in the window before a change notification.
 
 ## 10. Phase 3: `simpbuild build`
 
@@ -475,7 +411,6 @@ cost. No PCH where it doesn't pay: targets with 1–4 TUs (zc_fs measured: no ga
 | `noop` | 0.09 s → 0.02 s | 0.06 s → 0.04 s |
 | `edit-cpp` (1 leaf `.cpp`) | 1.11 s → 0.64 s (1.7×) | 1.14 s → 0.67 s (1.7×; quiet rep 1.2×) |
 | `edit-header` (wide header) | 3.08 s → 2.18 s (1.4×) | 9.20 s → 5.04 s (1.8×; quiet rep 1.0×) |
-| `edit-wait` (header + 8 s + `serve`) | 2.94 s → 0.55 s (5.3×) | 9.53 s → 1.74 s (5.5×; quiet rep 3.5×) |
 
 In-process executor + token-aware `__DATE__`/`__TIME__` scan + link-only binary `after` (`peregrine-decomp`, 756 edges,
 release, warm clean rebuild):
@@ -492,8 +427,7 @@ release, warm clean rebuild):
 | `src/cc` | clang-cl command line: parse, classify, key args, run args, depfile parsing, shared `cc` driver (`args.h`) |
 | `src/cache` | store: manifests, results, event log, stats, trim, clear (`store.h`) |
 | `src/os` | root detection, file identity, toolchain fingerprint, job slots, running processes (`os.h`) |
-| `src/cmd` | the `simpbuild` exe: `cc`, `run`, `serve`, `build`, admin commands (`cmd.h`) |
-| `src/serve` | the compile-on-save daemon and its client (`serve.h`) |
+| `src/cmd` | the `simpbuild` exe: `cc`, `run`, `build`, admin commands (`cmd.h`) |
 | `src/build` | manifests (`manifest.h`), the graph (`graph.h`), the executor (`exec.h`) |
 | `projects` | manifests of the migrated projects |
 | `tests` | unit tests (zc_test); `tools/e2e.ps1` end-to-end on a scratch project |
@@ -505,11 +439,13 @@ release, warm clean rebuild):
 - SHA-256 via BCrypt (libzcomms `crypto.h`): no vendored hash; ~1–2 GB/s is far below compile cost.
 - Remap on by default (§3): identical objects across worktrees. `SIMPBUILD_REMAP=0` turns it off (then the key
   includes the absolute root and nothing is shared across worktrees).
+- No background daemon: `simpbuild serve` (compile-on-save watcher + `cc --prewarm`) was removed as unused; in-process
+  `simpbuild build` + the shared cache is fast enough without a resident process, and an in-memory file-identity
+  watcher would risk stale identities before change notifications arrive.
 - Security hardening (v0.2.0): `/guard:cf`, `/GUARD:CF`, `/CETCOMPAT`, `/DEPENDENTLOADFLAG:0x800`, `/Brepro`, and
   `harden_dll_search()` + `harden_process(HARDEN_DEFAULT)` in `wmain`; safe `lpApplicationName` resolution (no CWD
   exe hijacking or implicit `.bat`/`.cmd` execution) in `run_inherit`/`run_spawn`; `FILE_FLAG_OPEN_REPARSE_POINT` +
   `FileAttributeTagInfo` checks across cache reads, `events.log`, `.sb_log`, and `--clean`; `.simpbuild-cache`
   sentinel + drive-root/UNC rejection on cache dirs; owner-only DACLs on named mutexes; strict manifest `out`
   build-dir containment, `pch` header validation, variable-expansion & glob budgets, and sequential multi-`run`
-  without `cmd.exe`; strict `serve` IPC compiler allowlist (`clang-cl`), `--` option delimiter, per-prewarm nested
-  Job Object, SID-scoped pipe/mutex names, and server integrity-level verification.
+  without `cmd.exe`.

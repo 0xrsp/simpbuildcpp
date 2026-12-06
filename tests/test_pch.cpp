@@ -447,23 +447,6 @@ TEST(test_pch_e2e_no_key, "pch e2e: /Yu without a usable key passes through; fai
     if (!run_ok(&c, &yu)) return;
     CHECK(event_is(&c, "passthrough", "pch without simpbuild key"));
 
-    // --prewarm on /Yc must NOT delete an existing .sbkey!
-    if (!run_ok(&c, &yc)) return;
-    CHECK(path_is_file(yc.key));
-    const char* prewarm_args[25];
-    prewarm_args[0] = "cc";
-    prewarm_args[1] = "--prewarm";
-    for (u32 i = 1; i < yc.n; i++) prewarm_args[i + 1] = yc.args[i];
-    ProcResult pr;
-    if (sb_run(&c, yc.cwd, prewarm_args, yc.n + 1, &pr)) {
-        CHECK(pr.exit_code == 0);
-        proc_result_free(&pr);
-    }
-    CHECK(path_is_file(yc.key));
-    // And /Yu still hits using that intact .sbkey!
-    if (!run_ok(&c, &yu)) return;
-    CHECK(event_is(&c, "hit"));
-
     // A failing /Yc removes the old key: later /Yu compiles can't use it with whatever .pch is left.
     if (!run_ok(&c, &yc)) return;
     CHECK(path_is_file(yc.key));

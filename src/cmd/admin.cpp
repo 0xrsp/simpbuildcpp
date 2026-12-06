@@ -87,7 +87,6 @@ int cmd_stats(int argc, char** argv) {
     out_printf("passthrough      %llu\n", (unsigned long long)st.count[EV_PASSTHROUGH]);
     out_printf("errors           %llu\n", (unsigned long long)st.count[EV_ERROR]);
     out_printf("runs             %llu\n", (unsigned long long)st.count[EV_RUN]);
-    out_printf("prewarms         %llu  (simpbuild serve)\n", (unsigned long long)st.count[EV_PREWARM]);
 
     u64 avg_hit = hits ? st.ms[EV_HIT] / hits : 0;
     u64 miss_n = misses + nostore;

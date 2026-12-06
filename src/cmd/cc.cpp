@@ -9,7 +9,6 @@ namespace sb {
 
 int cmd_cc(int argc, char** argv) {
     const char* root_opt = nullptr;
-    bool prewarm = false;
     int i = 0;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
@@ -17,14 +16,12 @@ int cmd_cc(int argc, char** argv) {
             break;
         } else if (strncmp(argv[i], "--root=", 7) == 0) {
             root_opt = argv[i] + 7;
-        } else if (strcmp(argv[i], "--prewarm") == 0) {
-            prewarm = true;
         } else {
             break;
         }
     }
     if (i >= argc) {
-        err_printf("usage: simpbuild cc [--root=<dir>] [--prewarm] [--] <compiler> <args...>\n");
+        err_printf("usage: simpbuild cc [--root=<dir>] [--] <compiler> <args...>\n");
         return 2;
     }
 
@@ -37,7 +34,6 @@ int cmd_cc(int argc, char** argv) {
     req.argc = argc - i;
     req.argv = argv + i;
     req.raw_cmdline = raw.data;
-    req.prewarm = prewarm;
     int code = cc_exec(nullptr, &req, nullptr);
     vec_free(&raw);
     return code;

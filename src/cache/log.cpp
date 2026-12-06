@@ -12,7 +12,7 @@ u64 g_log_rotate_bytes = 8 * 1024 * 1024;
 namespace {
 constexpr u32 DETAIL_MAX = 300;
 constexpr u32 LOG_READ_MAX = 32 * 1024 * 1024;
-const char* const EVENT_NAMES[EV_COUNT] = { "hit", "miss", "passthrough", "error", "nostore", "run", "prewarm" };
+const char* const EVENT_NAMES[EV_COUNT] = { "hit", "miss", "passthrough", "error", "nostore", "run" };
 }   // namespace
 
 const char* event_name(u8 ev) { return ev < EV_COUNT ? EVENT_NAMES[ev] : "unknown"; }

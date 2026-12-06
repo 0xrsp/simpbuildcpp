@@ -10,8 +10,6 @@
 #   noop           build again, nothing changed
 #   edit-cpp       one leaf .cpp edited (content change)
 #   edit-header    a widely included project header edited
-#   edit-wait      header edited, 8 s pass (you're reading / typing), then build; with `simpbuild serve` running for
-#                  the simpbuild setups (it compiles on save), without it for cmake
 #   tools\compare.ps1 -Project K:\source\sane-win-term -Header src\term\term.h -Leaf src\ui\tabbar.cpp [-Reps 3]
 param(
     [Parameter(Mandatory)] [string] $Project,
@@ -70,7 +68,6 @@ function Use-Cache($dir) { $env:SIMPBUILD_DIR = $dir; New-Item -ItemType Directo
 
 $results = [ordered]@{}
 foreach ($setup in $Setups) { $results[$setup] = [ordered]@{} }
-$usesCache = @{ "cmake" = $false; "cmake+sb" = $true; "sb" = $true; "sb-nocache" = $false }
 
 "project $name ($Config), $Reps reps, scratch $scratch"
 for ($rep = 1; $rep -le $Reps; $rep++) {
@@ -85,20 +82,12 @@ for ($rep = 1; $rep -le $Reps; $rep++) {
         $r["noop"] += ,(Build $setup $wt2 $false)
         Edit-File (Join-Path $wt2 $Leaf); $r["edit-cpp"] += ,(Build $setup $wt2 $false)
         Edit-File (Join-Path $wt2 $Header); $r["edit-header"] += ,(Build $setup $wt2 $false)
-        $daemon = $null
-        if ($usesCache[$setup]) { $daemon = Start-Process -FilePath $sb -ArgumentList "serve" -WindowStyle Hidden -PassThru; Start-Sleep -Milliseconds 500 }
-        # The daemon learns commands from compiles: rebuild dependents of $Header with it running before the timed edit.
-        Edit-File (Join-Path $wt2 $Header); Build $setup $wt2 $false | Out-Null
-        if ($usesCache[$setup]) { Start-Sleep -Milliseconds 800 }
-        Edit-File (Join-Path $wt2 $Header); Start-Sleep -Seconds 8
-        $r["edit-wait"] += ,(Build $setup $wt2 $false)
-        if ($daemon) { & $sb serve --stop | Out-Null; Start-Sleep -Milliseconds 300; if (-not $daemon.HasExited) { $daemon.Kill() } }
         "  rep $rep $setup done"
     }
 }
 
 ""
-$scenarios = @("full-cold", "new-worktree", "noop", "edit-cpp", "edit-header", "edit-wait")
+$scenarios = @("full-cold", "new-worktree", "noop", "edit-cpp", "edit-header")
 $line = "| scenario | " + (($Setups) -join " | ") + " |"
 $line; "|---|" + ("---|" * $Setups.Count)
 foreach ($s in $scenarios) {

@@ -74,7 +74,6 @@ property, not a cache variable).
 | `simpbuild clear` | Delete all cached objects and manifests |
 | `simpbuild trim [--max-size <size>]` | Evict least-recently-used entries down to `<size>` (default: size limit) |
 | `simpbuild config` | Show cache dir, limits, detected root and toolchain fingerprint |
-| `simpbuild serve [--detach \| --stop \| --status]` | Run or control the compile-on-save daemon |
 | `simpbuild build [options] [targets]` | Build directly from a `.sb` manifest |
 | `simpbuild version`, `simpbuild help` | Print version or usage |
 
@@ -108,27 +107,6 @@ exe app windows
     syslibs d3d11 dxgi
     pch <windows.h> <atomic>
 ```
-
-## Compile on save (`simpbuild serve`)
-
-```
-simpbuild serve --detach      # start in the background (no-op if already running)
-simpbuild serve --status      # show records, watched roots, prewarm counts and recent errors
-simpbuild serve --stop
-simpbuild serve               # run in the foreground (Ctrl-C to stop; prints each prewarm)
-```
-
-While running, each cached `simpbuild cc` call reports its command and dependencies to the daemon. When you save a
-referenced file, the daemon prewarms affected objects in the background (`simpbuild cc --prewarm`, below-normal
-priority, at most half the job slots) directly into the cache without touching your build directory. Prewarms start
-about 400 ms after the last save, newest changes first, so the next build gets cache hits.
-
-- One daemon per user and cache directory; completely optional.
-- Watches known worktree roots recursively, ignoring `build*`, `.git`, and build output extensions
-  (`.obj`, `.d`, `.pch`, `.tmp`, `.sbkey`, `.res`, `.lib`, `.exe`, `.pdb`, `.ilk`). Only directory watch handles are
-  held open, so deletes/renames/writes are never blocked.
-- Replays the recording build's environment (`PATH`, `INCLUDE`, `CL`, etc.) so cache keys match.
-- Records are in-memory only (latest per object, up to 20,000) and repopulate on the next build after a restart.
 
 ## Environment variables
 

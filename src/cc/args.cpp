@@ -893,10 +893,6 @@ void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
     for (u32 i = 1; ok && i < a->argv.count; i++) {
         if ((i32)i == at) {
             ok = ok && arg_joined(cmdline, &tmp, "/Fo", rs->obj ? rs->obj : a->obj);
-            if (ok && rs->object_name) {
-                ok = push_cmd_arg(cmdline, "-Xclang") &&
-                     arg_joined(cmdline, &tmp, "-object-file-name=", rs->object_name);
-            }
             const char* dep = rs->depfile ? rs->depfile : a->depfile;
             if (ok && *dep) {
                 ok = push_cmd_arg(cmdline, "-clang:-MD") && arg_joined(cmdline, &tmp, "-clang:-MF", dep);

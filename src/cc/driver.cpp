@@ -3,7 +3,6 @@
 // Golden rules: never break a build (any internal failure runs the compiler as given) and never return a wrong object.
 #include "cc/args.h"
 #include "cmd/cmd_util.h"
-#include "serve/serve.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include <windows.h>
@@ -173,8 +172,7 @@ struct Cc {
 
     char pch_abs[PATH_CAP];         // /Yc /Yu (DESIGN.md §9.2): the .pch, absolute
     char pch_key[PATH_CAP];         // its sidecar "<pch>.sbkey"
-    bool prewarm;
-    Vec<char*> rec_deps;            // absolute dependencies of this compile, for serve_record and in-process exec
+    Vec<char*> rec_deps;            // absolute dependencies of this compile, for in-process exec
 };
 
 u32 elapsed_ms(const Cc* c) {
@@ -205,14 +203,6 @@ PRINTF_FMT(4, 5) bool fail(Cc* c, char* why, u32 cap, const char* fmt, ...) {
     va_end(ap);
     log_event(c, EV_ERROR, why);
     return false;
-}
-
-bool is_clang_cl_basename(const char* prog) {
-    if (!prog || !*prog) return false;
-    const char* base = prog;
-    for (const char* p = prog; *p; p++)
-        if (is_sep(*p) || (*p == ':' && p == prog + 1)) base = p + 1;
-    return str_ieq(base, "clang-cl") || str_ieq(base, "clang-cl.exe");
 }
 
 void hash_key_env(const Cc* c, Hasher* h) {
@@ -270,11 +260,6 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
 
     if (!resolve_compiler_path(c->argv[0], c->cwd, c->compiler, sizeof(c->compiler))) {
         snprintf(err, cap, "compiler not found: %s", c->argv[0]);
-        return false;
-    }
-    if (c->prewarm &&
-        (!is_clang_cl_basename(c->compiler) || path_is_network(c->compiler) || path_is_device(c->compiler))) {
-        snprintf(err, cap, "prewarm: refusing compiler path %s", c->compiler);
         return false;
     }
     char tc_err[512] = "";
@@ -363,19 +348,6 @@ bool rec_deps_from_entry(Cc* c, const ManifestEntry& e) {
     return e.deps.count > 0;
 }
 
-void send_record(Cc* c) {
-    if (!c->rec_deps.count || !c->store_ok) return;
-    CompileRecord r = {};
-    r.cwd = c->cwd;
-    r.root = c->has_root ? c->root : "";
-    r.obj = c->args.obj;
-    r.argc = c->argc;
-    r.argv = c->argv;
-    r.dep_count = c->rec_deps.count;
-    r.deps = c->rec_deps.data;
-    serve_record(c->store->dir, &r);
-}
-
 bool entry_matches(Cc* c, const ManifestEntry& e) {
     char path[PATH_CAP];
     for (u32 i = 0; i < e.deps.count; i++) {
@@ -432,10 +404,11 @@ bool try_hit(Cc* c) {
             Vec<char> text = {};
             char err[512] = "";
             if (store_result_get(c->store, e.result, c->obj_abs, &text, err, sizeof(err))) {
+                const bool want_deps = c->req->skip_depfile_write && c->out != nullptr;
                 str_list_free(&c->rec_deps);
                 c->rec_deps = {};
-                const bool deps_ok = rec_deps_from_entry(c, e);
-                hit = (!c->req->skip_depfile_write || deps_ok) && replay(c, text);
+                const bool deps_ok = !want_deps || rec_deps_from_entry(c, e);
+                hit = deps_ok && replay(c, text);
                 if (!hit) {
                     str_list_free(&c->rec_deps);
                     c->rec_deps = {};
@@ -506,24 +479,6 @@ bool pch_key_write(Cc* c, const Digest& d, char* why, u32 cap) {
         return why_false(why, cap, "/Yc: PCH key older than the PCH");
     }
     return true;
-}
-
-bool key_hits(Cc* c) {
-    Manifest m = {};
-    bool hit = false;
-    if (store_manifest_load(c->store, c->key1, &m)) {
-        for (u32 i = 0; i < m.entries.count && !hit; i++) {
-            const ManifestEntry& e = m.entries.data[i];
-            if (!entry_matches(c, e)) continue;
-            char hex[65], sub[160], obj[PATH_CAP];
-            digest_hex(e.result, hex);
-            snprintf(sub, sizeof(sub), "r\\%.2s\\%s.obj", hex, hex);
-            store_path(c->store, obj, sizeof(obj), sub);
-            hit = obj[0] && path_is_file(obj);
-        }
-    }
-    manifest_free(&m);
-    return hit;
 }
 
 // Stores a newly compiled result using the already-parsed depfile entries `deps` (`deps_ok` = depfile was valid).
@@ -617,22 +572,12 @@ bool store_result(Cc* c, const RunResult& rr, bool dep_written, bool deps_ok, co
 }
 
 bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
-    char prewarm_dir[PATH_CAP] = "";
-    if (c->prewarm) {
-        store_path(c->store, prewarm_dir, sizeof(prewarm_dir), "tmp");
-        if (!prewarm_dir[0] || !dir_create_all(prewarm_dir))
-            return fail(c, why, cap, "prewarm temp dir");
-    }
     char dep_abs[PATH_CAP];
     char dep_run[PATH_CAP];
-    bool temp_dep = !c->args.depfile[0] || c->prewarm;
+    bool temp_dep = !c->args.depfile[0];
     if (temp_dep) {
         char dir[PATH_CAP];
-        if (c->prewarm) {
-            str_copy(dir, sizeof(dir), prewarm_dir);
-        } else {
-            path_dir_of(dir, sizeof(dir), c->obj_abs);
-        }
+        path_dir_of(dir, sizeof(dir), c->obj_abs);
         if (!dir[0]) return fail(c, why, cap, "object directory of %s", c->obj_abs);
         temp_path(dep_abs, sizeof(dep_abs), dir, "simpbuild-dep");
         if (!dep_abs[0]) return fail(c, why, cap, "temp depfile path");
@@ -644,15 +589,8 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
         file_delete(dep_abs);
     }
 
-    char obj_tmp[PATH_CAP] = "";
-    if (c->prewarm) {
-        temp_path(obj_tmp, sizeof(obj_tmp), prewarm_dir, "simpbuild-prewarm");
-        if (!obj_tmp[0]) return fail(c, why, cap, "temp object path");
-    }
-
     RunSpec rs = {};
-    rs.obj = c->prewarm ? obj_tmp : c->obj_run;
-    rs.object_name = c->prewarm ? c->obj_run : nullptr;
+    rs.obj = c->obj_run;
     rs.depfile = dep_run;
     rs.dep_target = c->args.dep_target[0] ? c->args.dep_target : c->obj_run;
     rs.dep_quote = c->args.dep_target[0] ? c->args.dep_quote : false;
@@ -671,14 +609,12 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     if (!started) {
         run_result_free(&rr);
         if (temp_dep) file_delete(dep_abs);
-        if (obj_tmp[0]) file_delete(obj_tmp);
         return fail(c, why, cap, "can't start the compiler: %s", err);
     }
 
     *exit_code = rr.exit_code;
-    if (c->prewarm) str_copy(c->obj_abs, sizeof(c->obj_abs), obj_tmp);
     if (rr.exit_code != 0) {
-        log_event(c, c->prewarm ? EV_PREWARM : c->args.pch == PCH_CREATE ? EV_PASSTHROUGH : EV_MISS, "failed");
+        log_event(c, c->args.pch == PCH_CREATE ? EV_PASSTHROUGH : EV_MISS, "failed");
     } else {
         Vec<char> dtext = {};
         Vec<char*> deps = {};
@@ -691,14 +627,14 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
             if (c->args.pch == PCH_CREATE) {
                 log_event(c, EV_PASSTHROUGH, "/Yc: PCH key written");
             } else {
-                log_event(c, c->prewarm ? EV_PREWARM : EV_MISS, c->args.argv.data[c->args.src_index]);
+                log_event(c, EV_MISS, c->args.argv.data[c->args.src_index]);
                 store_maybe_trim(c->store);
             }
         } else {
-            log_event(c, c->prewarm ? EV_PREWARM : EV_NOSTORE, nostore);
+            log_event(c, EV_NOSTORE, nostore);
         }
 
-        if (!c->prewarm && deps_ok) {
+        if (c->req->skip_depfile_write && !temp_dep && deps_ok && c->out) {
             char abs[PATH_CAP];
             bool all_ok = true;
             for (u32 i = 0; i < deps.count; i++) {
@@ -711,25 +647,21 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
                     all_ok = false;
                 }
             }
-            if (c->req->skip_depfile_write && !temp_dep && all_ok && c->out) {
+            if (all_ok) {
                 file_delete(dep_abs);
                 c->out->have_deps = true;
             }
         }
         str_list_free(&deps);
     }
-    if (rr.output.count && !c->prewarm) emit_output(c, rr.output.data, rr.output.count);
+    if (rr.output.count) emit_output(c, rr.output.data, rr.output.count);
     if (temp_dep) file_delete(dep_abs);
-    if (obj_tmp[0]) file_delete(obj_tmp);
     run_result_free(&rr);
     return true;
 }
 
 bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     char err[512] = "";
-    if (c->prewarm &&
-        (!is_clang_cl_basename(c->argv[0]) || path_is_network(c->argv[0]) || path_is_device(c->argv[0])))
-        return why_false(why, cap, "prewarm: refusing non-compiler %s", c->argv[0]);
     if (c->req->cwd && c->req->cwd[0]) {
         if (str_copy(c->cwd, sizeof(c->cwd), c->req->cwd) != strlen(c->req->cwd))
             return why_false(why, cap, "cwd path too long");
@@ -756,7 +688,6 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     if ((!c->args.cacheable && !pch_create) || c->args.src_index < 0 ||
         (u32)c->args.src_index >= c->args.argv.count)
         return why_false(why, cap, "%s", c->args.why[0] ? c->args.why : "not cacheable");
-    if (pch_create && c->prewarm) return why_false(why, cap, "prewarm: /Yc writes build outputs");
     if (c->args.pch != PCH_NONE) {
         path_absolute(c->args.pch_path, c->cwd, c->pch_abs, sizeof(c->pch_abs));
         int n = snprintf(c->pch_key, sizeof(c->pch_key), "%s.sbkey", c->pch_abs);
@@ -792,7 +723,6 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     }
 
     if (!resolve_toolchain(c, err, sizeof(err))) {
-        if (c->prewarm && strncmp(err, "prewarm:", 8) == 0) return why_false(why, cap, "%s", err);
         return fail(c, why, cap, "%s", err);
     }
 
@@ -856,13 +786,6 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     if (pch_create) return compile(c, exit_code, why, cap);
 
     const bool has_tm = (c->src_flags & ID_TIME_MACRO) != 0 || c->args.has_time_macro_define;
-    if (c->prewarm) {
-        if (!has_tm && key_hits(c)) {
-            *exit_code = 0;
-            return true;
-        }
-        return compile(c, exit_code, why, cap);
-    }
     if (!has_tm && try_hit(c)) {
         log_event(c, EV_HIT, src);
         if (c->req->skip_depfile_write && c->out && c->rec_deps.count > 0) c->out->have_deps = true;
@@ -1003,22 +926,16 @@ int cc_exec(CcShared* shared, const CcExecReq* req, CcExecOut* out) {
     c->root_opt = req->root_opt;
     c->argc = argc;
     c->argv = argv;
-    c->prewarm = req->prewarm;
 
     const bool disabled = shared ? shared->disabled : read_env_flag("SIMPBUILD_DISABLE");
     int code = 0;
-    if (c->prewarm) {
-        i32 ec = 0;
-        char why[PATH_CAP + 64] = "";
-        code = !disabled && cc_cached(c, &ec, why, sizeof(why)) ? ec : 0;
-    } else if (disabled) {
+    if (disabled) {
         code = run_passthrough_cmd(c, req->raw_cmdline, "", false, false);
     } else {
         i32 ec = 0;
         char why[PATH_CAP + 64] = "";
         if (cc_cached(c, &ec, why, sizeof(why))) {
             code = ec;
-            if (ec == 0 && c->args.pch != PCH_CREATE) send_record(c);
             if (out && out->have_deps) {
                 out->deps = c->rec_deps;
                 c->rec_deps = {};
