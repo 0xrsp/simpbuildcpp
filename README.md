@@ -24,7 +24,7 @@ cmake --build --preset release
 build\release\simpbuild-tests.exe
 ```
 
-Copy `build\release\simpbuild.exe` to a directory on `PATH`. `simpbuild version` should print `simpbuild 0.2.0`.
+Copy `build\release\simpbuild.exe` to a directory on `PATH`. `simpbuild version` should print `simpbuild 0.3.0`.
 
 ## Using with CMake
 

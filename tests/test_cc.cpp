@@ -630,7 +630,7 @@ TEST(test_run_raw_tail, "run e2e: the command runs verbatim under a slot") {
 
     const char* version[] = {"version"};
     if (sb_run(&c, c.base, version, 1, &r)) {
-        CHECKF(r.exit_code == 0 && r.out.data && strstr(r.out.data, "simpbuild 0.2.0"), "%s", r.out.data);
+        CHECKF(r.exit_code == 0 && r.out.data && strstr(r.out.data, "simpbuild 0.3.0"), "%s", r.out.data);
         proc_result_free(&r);
     }
 }
