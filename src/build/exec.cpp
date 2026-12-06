@@ -1544,7 +1544,7 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
         free(x);
         return false;
     }
-    x->jobs = o->jobs ? o->jobs : slots_count() + 2;
+    x->jobs = o->jobs ? o->jobs : slots_count();
     if (x->jobs > MAX_JOBS) x->jobs = MAX_JOBS;
     g_stop = false;
 

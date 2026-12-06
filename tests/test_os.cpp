@@ -441,9 +441,14 @@ TEST(test_os_slots, "os: job slots") {
     CHECK(slot_acquire(&s, 1000));
     slot_release(&s);
 
+    DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    u32 want = cores > 2 ? (u32)(cores - 2) : 1u;
+    if (want > 64) want = 64;
+    env_set("SIMPBUILD_JOBS", nullptr);
+    CHECK(slots_count() == want);
     env_set("SIMPBUILD_JOBS", "0");
     u32 n = slots_count();
-    CHECK(n >= 1 && n <= 64);
+    CHECK(n == want);
     env_set("SIMPBUILD_JOBS", "65");
     CHECK(slots_count() == n);
     env_set("SIMPBUILD_JOBS", "64");

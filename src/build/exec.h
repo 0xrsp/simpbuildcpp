@@ -7,7 +7,7 @@ namespace sb {
 struct ExecOpts {
     const char* self_exe;       // simpbuild.exe (compile edges run as `<self> cc --root=<root> ...`, others as
                                 // `<self> run -- ...`)
-    u32 jobs;                   // parallel commands (0 = slots_count() + 2)
+    u32 jobs;                   // parallel commands (0 = slots_count())
     bool keep_going;            // -k: don't stop at the first failure
     bool no_cache;              // compile edges run `<self> run -- <cmdline>` instead of `<self> cc ...`
     bool verbose;               // print every command line

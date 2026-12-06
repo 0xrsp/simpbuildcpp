@@ -101,7 +101,7 @@ measured, that alone made a cold sane-win-term build ~60 % slower than plain.
 
 ## 6. Job slots
 
-N named mutexes `Local\simpbuild-slot-<i>` (N = `SIMPBUILD_JOBS`, default = logical cores; the name prefix is
+N named mutexes `Local\simpbuild-slot-<i>` (N = `SIMPBUILD_JOBS`, default = max(1, logical cores − 2); the name prefix is
 `SIMPBUILD_SLOT_NAME`, default `simpbuild-slot`, so tests never share slots with real builds). A compile (miss or
 passthrough) waits on all of them with `WaitForMultipleObjects` (any); an abandoned mutex (crashed holder) counts as
 acquired. Every build of every worktree / agent on the machine shares the same N slots, whatever `-j` Ninja uses.
@@ -266,7 +266,7 @@ simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|re
 - `--clean` deletes every edge output (+ depfiles, rsp files) and the log, then stops.
 - `-f` default `simpbuild.sb` in the cwd. `-S` default: the manifest's directory (lets manifests live outside the
   project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`.
-- `-j` default `slots_count() + 2` (the machine-wide slots are the real limit). `-k` keep going after failures.
+- `-j` default `slots_count()` (max(1, logical cores − 2) unless `SIMPBUILD_JOBS` is set). `-k` keep going after failures.
 - `--no-cache`: compile edges run clang-cl directly (still through `simpbuild run` for slots) — for benchmarks.
 - Always writes `<build dir>\compile_commands.json` (when changed). `--compdb` writes it and stops.
 - Output: `[done/total] <description>` lines (overwritten in place on a console, one per line when piped), the

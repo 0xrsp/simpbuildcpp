@@ -5,7 +5,7 @@ compiler launcher under CMake + Ninja, or build directly from a small manifest w
 
 - **Shared cache across git worktrees.** Objects are compiled worktree-independently (the root is remapped out of the
   object), so a fresh worktree reuses objects already built anywhere else on the machine.
-- **Machine-wide job limit.** Every compile and link acquires one of N shared slots (logical core count by default),
+- **Machine-wide job limit.** Every compile and link acquires one of N shared slots (`max(1, cores - 2)` by default),
   regardless of each Ninja's `-j`. Concurrent builds share the CPU instead of thrashing.
 - **Safe by default.** On any internal error (unreadable cache, full disk, unrecognized flag), the compiler runs
   untouched. Cached objects are reused only when every input file matches.
@@ -136,7 +136,7 @@ about 400 ms after the last save, newest changes first, so the next build gets c
 |---|---|---|
 | `SIMPBUILD_DIR` | `%LOCALAPPDATA%\simpbuild` | Cache directory |
 | `SIMPBUILD_MAX_SIZE` | `20G` | Cache size limit (`512M`, `20G`, ...); auto-trims to 90% when exceeded |
-| `SIMPBUILD_JOBS` | logical cores | Machine-wide job slots (`1..64`) |
+| `SIMPBUILD_JOBS` | `max(1, cores - 2)` | Machine-wide job slots (`1..64`) |
 | `SIMPBUILD_SLOT_NAME` | `simpbuild-slot` | Slot mutex prefix (different prefixes use separate pools) |
 | `SIMPBUILD_ROOT` | auto (`.git`) | Worktree root when `--root=` is omitted |
 | `SIMPBUILD_REMAP` | `1` | Set to `0` to disable root remapping (no cross-worktree sharing) |

@@ -65,7 +65,7 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
 struct Slot {
     void* h;                    // the owned mutex; null = none held
 };
-u32 slots_count();              // env SIMPBUILD_JOBS (1..64) else the logical processor count (capped at 64)
+u32 slots_count();              // env SIMPBUILD_JOBS (1..64) else max(1, logical processor count - 2) (capped at 64)
 // Waits for any of the slots_count() mutexes Local\<prefix>-<i>, prefix = env SIMPBUILD_SLOT_NAME else
 // "simpbuild-slot" (WAIT_ABANDONED counts as acquired).
 // timeout_ms = 0xFFFFFFFF waits forever. False on timeout or a system error (the caller then runs without a slot).

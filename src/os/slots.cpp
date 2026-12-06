@@ -15,7 +15,7 @@ u32 slots_count() {
         if (end && !*end && n >= 1 && n <= MAXIMUM_WAIT_OBJECTS) return (u32)n;
     }
     DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (n < 1) n = 1;
+    n = n > 2 ? n - 2 : 1;
     return n > MAXIMUM_WAIT_OBJECTS ? (u32)MAXIMUM_WAIT_OBJECTS : (u32)n;
 }
 

@@ -18,7 +18,7 @@ static const char BUILD_USAGE[] =
     "  -S <source root>   default: the manifest's directory\n"
     "  -B <build dir>     default <source root>\\build\\sb-<config>\n"
     "  -c <config>        debug (default), release or a manifest config\n"
-    "  -j <N>             parallel commands (default: job slots + 2)\n"
+    "  -j <N>             parallel commands (default: job slots)\n"
     "  -k                 keep going after failures\n"
     "  -v                 print command lines\n"
     "  -n                 dry run: print what would run\n"
