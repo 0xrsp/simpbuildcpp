@@ -31,8 +31,9 @@ Conventions follow `K:\source\sane-win-term`.
 
 ## Build
 
-- `cmake --preset debug` then `cmake --build --preset debug` (or `release`). Warning-free in both.
-- Tests: `build/debug/simpbuild-tests.exe [filter...] [-v]`. Tests use temp dirs only (`test_temp_path8`) and an
+- `simpbuild build` (debug) or `simpbuild build -c release`, from `simpbuild.sb`, with the `simpbuild` on `PATH`
+  (CMake + Ninja build: `bootstrap` branch only). Warning-free in both.
+- Tests: `build/sb-debug/simpbuild-tests.exe [filter...] [-v]`. Tests use temp dirs only (`test_temp_path8`) and an
   explicit cache dir (never the user's `%LOCALAPPDATA%\simpbuild`).
 - Areas also include `src/build` (`graph.h`, `manifest.h`, `exec.h`).
-- A worktree without the submodule checked out: `cmake --preset debug -DSB_ZCOMMS_DIR=K:/source/simpbuildcpp/third_party/libzcomms`.
+- A new worktree needs the submodule: `git submodule update --init`.

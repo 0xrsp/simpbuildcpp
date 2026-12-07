@@ -1,0 +1,39 @@
+# simpbuild, built by simpbuild (simpbuild.exe, simpbuild-tests.exe):
+#     simpbuild build [-c debug|release]
+# Needs a simpbuild.exe to start from: an installed one on PATH, or one built from the `bootstrap` branch (CMake).
+project simpbuild
+
+# Compile flags for all our code (baseline x86-64-v2, no exceptions / RTTI, UTF-8, CFG, reproducible output).
+flags sb_flags
+    cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf /Brepro
+    defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    include src
+
+flags sb_warnings
+    cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+
+# Hardening of our exes: CFG, CET shadow-stack compatible, static imports from System32 only, reproducible output.
+flags sb_exe_flags
+    ldflags /GUARD:CF /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /DEPENDENTLOADFLAG:0x800 /Brepro
+
+# libzcomms (git submodule; in a new worktree: `git submodule update --init`). Only the areas used here are built.
+require libzcomms third_party/libzcomms
+
+# Core: everything but the exe's entry points, one directory per area (no PCH yet, as in the CMake build).
+lib sb_core
+    src src/sb/*.cpp src/cc/*.cpp src/cache/*.cpp src/os/*.cpp src/build/*.cpp
+    public use sb_flags zc_core zc_text zc_fs zc_os
+    use sb_warnings
+
+exe simpbuild
+    src src/cmd/*.cpp
+    use sb_core sb_flags sb_warnings sb_exe_flags
+    ldflags /MANIFEST:NO
+
+# Unit + end-to-end tests: they run the simpbuild.exe built next to them.
+exe simpbuild-tests
+    src tests/*.cpp
+    include tests
+    use sb_core zc_test_main sb_flags sb_warnings sb_exe_flags
+    defines SB_EXE="$(out:simpbuild)"
+    after simpbuild

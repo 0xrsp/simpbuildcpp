@@ -14,17 +14,21 @@ Architecture and design details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Build and install
 
-Requires Windows x64, [LLVM](https://github.com/llvm/llvm-project/releases) (`clang-cl`, `lld-link` on `PATH`),
-CMake >= 3.29, Ninja, and MSVC headers/libraries + Windows SDK. [libzcomms](https://github.com/0xrsp/libzcomms) is a
-git submodule — clone with `--recursive` or run `git submodule update --init`.
+Requires Windows x64, [LLVM](https://github.com/llvm/llvm-project/releases) (`clang-cl`, `lld-link` on `PATH`), and
+MSVC headers/libraries + Windows SDK. [libzcomms](https://github.com/0xrsp/libzcomms) is a git submodule — clone with
+`--recursive` or run `git submodule update --init`.
+
+simpbuild builds itself from [simpbuild.sb](simpbuild.sb), so it needs a `simpbuild.exe` to start from: a release
+binary on `PATH`, or one built with CMake + Ninja from the `bootstrap` branch (`cmake --preset release`,
+`cmake --build --preset release`, then use `build\release\simpbuild.exe`).
 
 ```
-cmake --preset release
-cmake --build --preset release
-build\release\simpbuild-tests.exe
+simpbuild build -c release
+build\sb-release\simpbuild-tests.exe
 ```
 
-Copy `build\release\simpbuild.exe` to a directory on `PATH`. `simpbuild version` should print `simpbuild 0.3.0`.
+Copy `build\sb-release\simpbuild.exe` to a directory on `PATH` (it can't overwrite itself while running: rename the old
+one first if the build runs from it). `simpbuild version` should print `simpbuild 0.3.0`.
 
 ## Using with CMake
 

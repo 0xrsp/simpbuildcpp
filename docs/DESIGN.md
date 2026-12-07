@@ -394,6 +394,12 @@ dependency order with plain clang-cl (a test-exe helper, removed once the execut
 `lw-gh-tests.exe` 221 / 221 pass from those builds. CMake's `zc_test_main` OBJECT library is a static lib here (lld-link
 finds `wmain` in the archive). multi-acc-ade (CEF packaging) and peregrine-decomp (fixture custom commands) come later.
 
+simpbuild itself builds from `simpbuild.sb` at the root (since 0.3.0; `require libzcomms third_party/libzcomms`,
+same flags and targets as the former CMakeLists.txt, warning-free debug and release, tests pass). Starting it needs a
+`simpbuild.exe` already: an installed one, or a CMake + Ninja build of the `bootstrap` branch (the last CMake
+version, kept for that). A build can't replace the `simpbuild.exe` it runs from (the image is locked), so it builds
+into `build\sb-<config>` and installing is a copy.
+
 PCH per target (§10.4), measured as the sum of compile times of a sequential debug build, back to back on the same
 (shared) machine, plain clang-cl:
 
@@ -434,6 +440,7 @@ release, warm clean rebuild):
 | `src/os` | root detection, file identity, toolchain fingerprint, job slots, running processes (`os.h`) |
 | `src/cmd` | the `simpbuild` exe: `cc`, `run`, `build`, admin commands (`cmd.h`) |
 | `src/build` | manifests (`manifest.h`), the graph (`graph.h`), the executor (`exec.h`) |
+| `simpbuild.sb` | this project's own build (§10.6) |
 | `projects` | manifests of the migrated projects |
 | `tests` | unit tests (zc_test); `tools/e2e.ps1` end-to-end on a scratch project |
 
