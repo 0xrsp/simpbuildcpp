@@ -28,7 +28,7 @@ build\sb-release\simpbuild-tests.exe
 ```
 
 Copy `build\sb-release\simpbuild.exe` to a directory on `PATH` (it can't overwrite itself while running: rename the old
-one first if the build runs from it). `simpbuild version` should print `simpbuild 0.3.0`.
+one first if the build runs from it). `simpbuild version` should print `simpbuild 0.3.1`.
 
 ## Using with CMake
 
