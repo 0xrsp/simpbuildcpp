@@ -343,7 +343,7 @@ TEST(test_linux_manifest_lowering, "manifest: Linux target, sysroot, when condit
     CHECK(eshl != nullptr);
     CHECK(edge_has(eshl, "clang++.exe"));
     CHECK(edge_has(eshl, "-fuse-ld=lld"));
-    CHECK(edge_has(eshl, "-shared -o libplugin.so"));
+    CHECK(edge_has(eshl, "-shared -Wl,-soname,libplugin.so -o libplugin.so"));
 
     // Pure-C exe links with clang.exe (not clang++.exe), no .exe suffix, no kernel32.lib.
     const Edge* ecapp = find_edge(&g, "LINK capp");
@@ -352,13 +352,13 @@ TEST(test_linux_manifest_lowering, "manifest: Linux target, sysroot, when condit
     CHECK(!edge_has(ecapp, "clang++.exe"));
     CHECK(!edge_has(ecapp, "kernel32"));
 
-    // C++ exe links with clang++.exe, links .\libcore.a and .\libplugin.so, adds -rpath,$ORIGIN and -lpthread -ldl.
+    // C++ exe links with clang++.exe, links ./libcore.a and ./libplugin.so, adds -rpath,$ORIGIN and -lpthread -ldl.
     const Edge* eapp = find_edge(&g, "LINK app");
     CHECK(eapp != nullptr);
     CHECK(edge_has(eapp, "clang++.exe"));
     CHECK(edge_has(eapp, "-Wl,-rpath,$ORIGIN"));
-    CHECK(edge_has(eapp, ".\\libcore.a"));
-    CHECK(edge_has(eapp, ".\\libplugin.so"));
+    CHECK(edge_has(eapp, "./libcore.a"));
+    CHECK(edge_has(eapp, "./libplugin.so"));
     CHECK(edge_has(eapp, "-lpthread"));
     CHECK(edge_has(eapp, "-ldl"));
     CHECK(!edge_has(eapp, "kernel32"));

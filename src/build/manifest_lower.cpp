@@ -787,7 +787,10 @@ static bool lower_target(Lower* L, u32 ti) {
                 if (m->sysroot[0]) argf(&c, "--sysroot=%s", m->sysroot);
                 arg(&c, "-fuse-ld=lld");
                 arg(&c, "--rsp-quoting=windows");
-                if (t->kind == TK_DLL) arg(&c, "-shared");
+                if (t->kind == TK_DLL) {
+                    arg(&c, "-shared");
+                    argf(&c, "-Wl,-soname,%s", out_file);
+                }
                 arg(&c, "-o");
                 arg(&c, out_file);
                 argf(&c, "@%s", rsp_path);
@@ -804,9 +807,10 @@ static bool lower_target(Lower* L, u32 ti) {
                     char lib_rel[PATH_CAP];
                     if (!rel_path(lib->out_path, m->build, lib_rel, sizeof(lib_rel)))
                         str_copy(lib_rel, sizeof(lib_rel), lib->out_path);
-                    if (!path_is_absolute(lib_rel) && !str_starts_with(lib_rel, ".\\") &&
-                        !str_starts_with(lib_rel, "..\\"))
-                        argf(&c, ".\\%s", lib_rel);
+                    fwd(lib_rel);
+                    if (!path_is_absolute(lib_rel) && !str_starts_with(lib_rel, "./") &&
+                        !str_starts_with(lib_rel, "../"))
+                        argf(&c, "./%s", lib_rel);
                     else
                         arg(&c, lib_rel);
                     const u32 ln = graph_node(g, lib->out_path);
