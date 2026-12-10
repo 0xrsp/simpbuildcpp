@@ -16,8 +16,11 @@ static const char BUILD_USAGE[] =
     "\n"
     "  -f <manifest>      default simpbuild.sb in the current directory\n"
     "  -S <source root>   default: the manifest's directory\n"
-    "  -B <build dir>     default <source root>\\build\\sb-<config>\n"
+    "  -B <build dir>     default <source root>\\build\\sb-[<target>-]<config>\n"
     "  -c <config>        debug (default), release or a manifest config\n"
+    "  -t, --target <t>   target (default: windows-x64; e.g. linux-x64, linux-x64-musl,\n"
+    "                     linux-arm64, x86_64-linux-gnu)\n"
+    "  --sysroot <dir>    Linux sysroot directory (or env SIMPBUILD_SYSROOT)\n"
     "  -j <N>             parallel commands (default: job slots)\n"
     "  -k                 keep going after failures\n"
     "  -v                 print command lines\n"
@@ -46,6 +49,8 @@ int cmd_build(int argc, char** argv) {
     const char* src = nullptr;
     const char* bdir = nullptr;
     const char* config = "debug";
+    const char* target = nullptr;
+    const char* sysroot = nullptr;
     u32 jobs = 0;
     bool keep_going = false, verbose = false, dry_run = false, no_cache = false, clean = false, compdb = false;
     Vec<const char*> names = {};
@@ -72,11 +77,35 @@ int cmd_build(int argc, char** argv) {
             clean = true;
         } else if (strcmp(a, "--compdb") == 0) {
             compdb = true;
+        } else if (strcmp(a, "--target") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                vec_free(&names);
+                return usage_error("simpbuild: %s needs a value\n", a);
+            }
+            target = argv[++i];
+        } else if (str_starts_with(a, "--target=")) {
+            target = a + 9;
+            if (!target[0]) {
+                vec_free(&names);
+                return usage_error("simpbuild: %s needs a value\n", "--target");
+            }
+        } else if (strcmp(a, "--sysroot") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                vec_free(&names);
+                return usage_error("simpbuild: %s needs a value\n", a);
+            }
+            sysroot = argv[++i];
+        } else if (str_starts_with(a, "--sysroot=")) {
+            sysroot = a + 10;
+            if (!sysroot[0]) {
+                vec_free(&names);
+                return usage_error("simpbuild: %s needs a value\n", "--sysroot");
+            }
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             out_write(BUILD_USAGE, (u32)strlen(BUILD_USAGE));
             vec_free(&names);
             return 0;
-        } else if (a[1] == 'f' || a[1] == 'S' || a[1] == 'B' || a[1] == 'c' || a[1] == 'j') {
+        } else if (a[1] == 'f' || a[1] == 'S' || a[1] == 'B' || a[1] == 'c' || a[1] == 'j' || a[1] == 't') {
             v = opt_value(argc, argv, &i, 2);
             if (!v || !v[0]) {
                 vec_free(&names);
@@ -86,6 +115,7 @@ int cmd_build(int argc, char** argv) {
             if (a[1] == 'S') src = v;
             if (a[1] == 'B') bdir = v;
             if (a[1] == 'c') config = v;
+            if (a[1] == 't') target = v;
             if (a[1] == 'j') {
                 char* end = nullptr;
                 unsigned long n = strtoul(v, &end, 10);
@@ -101,16 +131,28 @@ int cmd_build(int argc, char** argv) {
         }
     }
 
-    char cwd[PATH_CAP], file_abs[PATH_CAP], src_abs[PATH_CAP] = "", bdir_abs[PATH_CAP] = "", clang[PATH_CAP];
+    char cwd[PATH_CAP], file_abs[PATH_CAP], src_abs[PATH_CAP] = "", bdir_abs[PATH_CAP] = "",
+         sysroot_abs[PATH_CAP] = "", env_sysroot[PATH_CAP] = "", clang[PATH_CAP];
     if (!cwd_get(cwd, sizeof(cwd))) {
         err_printf("simpbuild: can't read the current directory\n");
         vec_free(&names);
         return 1;
     }
+    const bool wants_linux = target && target[0] && !str_ieq(target, "windows") && !str_ieq(target, "windows-x64") &&
+                             !str_ieq(target, "win64") && !str_ieq(target, "x86_64-pc-windows-msvc") &&
+                             !str_ieq(target, "x86_64-windows-msvc");
+    if (!sysroot && wants_linux) {
+        wchar_t wenv[PATH_CAP];
+        DWORD en = GetEnvironmentVariableW(L"SIMPBUILD_SYSROOT", wenv, ARRAY_COUNT(wenv));
+        if (en > 0 && en < ARRAY_COUNT(wenv) && utf8_from_wide(env_sysroot, sizeof(env_sysroot), wenv) &&
+            env_sysroot[0])
+            sysroot = env_sysroot;
+    }
     path_absolute(file, cwd, file_abs, sizeof(file_abs));
     if (src) path_absolute(src, cwd, src_abs, sizeof(src_abs));
     if (bdir) path_absolute(bdir, cwd, bdir_abs, sizeof(bdir_abs));
-    if (!file_abs[0] || (src && !src_abs[0]) || (bdir && !bdir_abs[0])) {
+    if (sysroot) path_absolute(sysroot, cwd, sysroot_abs, sizeof(sysroot_abs));
+    if (!file_abs[0] || (src && !src_abs[0]) || (bdir && !bdir_abs[0]) || (sysroot && !sysroot_abs[0])) {
         err_printf("simpbuild: path too long\n");
         vec_free(&names);
         return 1;
@@ -128,7 +170,13 @@ int cmd_build(int argc, char** argv) {
             return 1;
         }
     }
-    if (!find_program("clang-cl", clang, sizeof(clang))) {
+    if (wants_linux) {
+        if (!find_program("clang", clang, sizeof(clang))) {
+            err_printf("simpbuild: clang not found on PATH\n");
+            vec_free(&names);
+            return 1;
+        }
+    } else if (!find_program("clang-cl", clang, sizeof(clang))) {
         err_printf("simpbuild: clang-cl not found on PATH\n");
         vec_free(&names);
         return 1;
@@ -142,6 +190,8 @@ int cmd_build(int argc, char** argv) {
     mo.build_dir = bdir ? bdir_abs : nullptr;
     mo.config = config;
     mo.clang_cl = clang;
+    mo.target = target;
+    mo.sysroot = sysroot ? sysroot_abs : nullptr;
     char err[2048] = "";
     int code = 0;
     Vec<u32> targets = {};

@@ -360,9 +360,48 @@ const SepOpt* find_sep(const char* o, bool dash) {
     return nullptr;
 }
 
+// GNU clang/clang++ options taking a separate next argument (after stripping one leading '-').
+const char* const SEP_OPTS_GNU[] = {
+    "D", "U", "I", "isystem", "iquote", "idirafter", "iprefix", "iwithprefix", "iwithprefixbefore",
+    "isysroot", "-sysroot", "include", "imacros", "include-pch", "o", "x",
+    "MF", "MT", "MQ", "Xclang", "Xpreprocessor", "Xassembler", "Xlinker", "mllvm",
+    "target", "-target", "resource-dir", "gcc-toolchain", "-gcc-toolchain", "stdlib",
+    "B", "L", "l", "F", "iframework", "G", "meabi", "mthread-model", "darwin-target-variant",
+    "-config", "vfsoverlay", "ivfsoverlay", "serialize-diagnostics", "-serialize-diagnostics",
+    "MJ", "fplugin", "fpass-plugin", "fsanitize-ignorelist", "fsanitize-blacklist",
+};
+
+bool is_sep_gnu(const char* o) {
+    for (const char* s : SEP_OPTS_GNU)
+        if (strcmp(o, s) == 0) return true;
+    return false;
+}
+
+// File name part of a path (after the last separator or drive colon).
+const char* file_part(const char* path) {
+    const char* f = path;
+    for (const char* s = path; *s; s++)
+        if (is_sep(*s) || (*s == ':' && s == path + 1)) f = s + 1;
+    return f;
+}
+
+u8 detect_flavor(const char* argv0) {
+    if (!argv0 || !*argv0) return CC_CL;
+    const char* base = file_part(argv0);
+    size_t len = strlen(base);
+    if (len > 4 && _stricmp(base + len - 4, ".exe") == 0) len -= 4;
+    if ((len == 5 && _strnicmp(base, "clang", 5) == 0) ||
+        (len == 7 && _strnicmp(base, "clang++", 7) == 0))
+        return CC_GNU;
+    if ((len > 6 && _strnicmp(base + len - 6, "-clang", 6) == 0) ||
+        (len > 8 && _strnicmp(base + len - 8, "-clang++", 8) == 0))
+        return CC_GNU;
+    return CC_CL;
+}
+
 bool is_wrapped(const char* s) { return (s[0] == '/' || s[0] == '-') && strncmp(s + 1, "clang:", 6) == 0; }
 
-enum : i8 { NO_LANG = -1 };
+enum : i8 { NO_LANG = -1, LANG_C_HDR = 2, LANG_CXX_HDR = 3 };
 
 struct Parse {
     CcArgs* a;
@@ -467,6 +506,145 @@ void check_xclang(Parse* p, const char* v) {
         if (starts(v, b)) return nc(p, "-Xclang %s", v);
     if (!strcmp(v, "-E") || !strcmp(v, "-S")) return nc(p, "-Xclang %s", v);
     if (has_time_macro_text(v)) p->a->has_time_macro_define = true;
+}
+
+// GNU driver options (after one leading '-') that read untracked inputs, write sidecars, or conflict with remap.
+bool is_disallowed_opt_gnu(const char* o) {
+    static const char* const bad[] = {
+        "grecord-gcc-switches",
+        "fdebug-compilation-dir",
+        "ffile-prefix-map",
+        "fmacro-prefix-map",
+        "fdebug-prefix-map",
+        "fcoverage-prefix-map",
+        "vfsoverlay",
+        "ivfsoverlay",
+        "-config",
+        "fprofile-use",
+        "fprofile-instr-use",
+        "fprofile-sample-use",
+        "fsanitize-ignorelist",
+        "fsanitize-blacklist",
+        "-coverage",
+        "ftest-coverage",
+        "gsplit-dwarf",
+        "fsave-optimization-record",
+        "foptimization-record-file",
+        "MJ",
+        "-serialize-diagnostics",
+        "serialize-diagnostics",
+        "fplugin",
+        "fpass-plugin",
+        "ftime-trace",
+        "fmodule",
+        "save-temps",
+        "fcrash-diagnostics-dir",
+        "emit-ast",
+        "emit-llvm",
+        "-analyze",
+    };
+    for (const char* b : bad)
+        if (starts(o, b)) return true;
+    return false;
+}
+
+void copy_tc_field(Parse* p, char* dst, u32 cap, const char* v, const char* opt) {
+    if (strlen(v) >= cap) return nc(p, "%s value too long", opt);
+    str_copy(dst, cap, v);
+}
+
+void set_x_gnu(Parse* p, const char* v) {
+    if (!strcmp(v, "c")) p->cur_x = LANG_C;
+    else if (!strcmp(v, "c++")) p->cur_x = LANG_CXX;
+    else if (!strcmp(v, "c-header")) p->cur_x = LANG_C_HDR;
+    else if (!strcmp(v, "c++-header")) p->cur_x = LANG_CXX_HDR;
+    else if (!strcmp(v, "none")) p->cur_x = NO_LANG;
+    else nc(p, "-x %s", v);
+}
+
+void option_value_gnu(Parse* p, const char* o, const char* v, u32 oi, u32 vi) {
+    if (!strcmp(v, "--")) return nc(p, "-%s --", o);
+    if (!strcmp(o, "D")) {
+        if (has_time_macro_text(v)) p->a->has_time_macro_define = true;
+        return;
+    }
+    if (!strcmp(o, "o")) return set_obj(p, v, oi, vi);
+    if (!strcmp(o, "x")) return set_x_gnu(p, v);
+    if (!strcmp(o, "MF")) {
+        p->mf = v;
+        skip(p, oi);
+        skip(p, vi);
+        return;
+    }
+    if (!strcmp(o, "MT") || !strcmp(o, "MQ")) {
+        p->mt = v;
+        p->mq = (o[1] == 'Q');
+        p->n_mt++;
+        skip(p, oi);
+        skip(p, vi);
+        return;
+    }
+    if (!strcmp(o, "target") || !strcmp(o, "-target"))
+        return copy_tc_field(p, p->a->target, sizeof(p->a->target), v, o);
+    if (!strcmp(o, "-sysroot") || !strcmp(o, "isysroot"))
+        return copy_tc_field(p, p->a->sysroot, sizeof(p->a->sysroot), v, o);
+    if (!strcmp(o, "stdlib"))
+        return copy_tc_field(p, p->a->stdlib, sizeof(p->a->stdlib), v, o);
+    if (!strcmp(o, "gcc-toolchain") || !strcmp(o, "-gcc-toolchain"))
+        return copy_tc_field(p, p->a->gcc_toolchain, sizeof(p->a->gcc_toolchain), v, o);
+    if (!strcmp(o, "include-pch")) {
+        p->n_yu++;
+        p->fp = v;
+        return;
+    }
+    if (!strcmp(o, "Xclang")) return check_xclang(p, v);
+    if (!strcmp(o, "Xpreprocessor")) return nc(p, "-Xpreprocessor");
+    if (is_disallowed_opt_gnu(o)) return nc(p, "-%s", o);
+}
+
+void option_joined_gnu(Parse* p, const char* o, u32 i) {
+    if (is_disallowed_opt_gnu(o)) {
+        nc(p, "-%s", o);
+        return;
+    }
+    if (!strcmp(o, "c")) {
+        p->compile = true;
+    } else if (!strcmp(o, "MD") || !strcmp(o, "MMD")) {
+        p->md = true;
+        skip(p, i);
+    } else if (starts(o, "MF")) {
+        p->mf = o + 2;
+        skip(p, i);
+    } else if (starts(o, "MT") || starts(o, "MQ")) {
+        p->mt = o + 2;
+        p->mq = (o[1] == 'Q');
+        p->n_mt++;
+        skip(p, i);
+    } else if (!strcmp(o, "M") || !strcmp(o, "MM") || !strcmp(o, "MG")) {
+        nc(p, "-%s (dependencies only)", o);
+    } else if (!strcmp(o, "E") || !strcmp(o, "S") || !strcmp(o, "fsyntax-only") || !strcmp(o, "###") ||
+               !strcmp(o, "fdriver-only")) {
+        nc(p, "-%s", o);
+    } else if (o[0] == 'o' && o[1] && !starts(o, "objcmt")) {
+        set_obj(p, o + 1, i, i);
+    } else if (o[0] == 'x' && o[1]) {
+        set_x_gnu(p, o + 1);
+    } else if (starts(o, "-target=")) {
+        copy_tc_field(p, p->a->target, sizeof(p->a->target), o + 8, "--target");
+    } else if (starts(o, "-sysroot=")) {
+        copy_tc_field(p, p->a->sysroot, sizeof(p->a->sysroot), o + 9, "--sysroot");
+    } else if (starts(o, "isysroot") && o[8]) {
+        copy_tc_field(p, p->a->sysroot, sizeof(p->a->sysroot), o + 8, "-isysroot");
+    } else if (starts(o, "stdlib=")) {
+        copy_tc_field(p, p->a->stdlib, sizeof(p->a->stdlib), o + 7, "-stdlib");
+    } else if (starts(o, "-gcc-toolchain=")) {
+        copy_tc_field(p, p->a->gcc_toolchain, sizeof(p->a->gcc_toolchain), o + 15, "--gcc-toolchain");
+    } else if (starts(o, "include-pch") && o[11]) {
+        p->n_yu++;
+        p->fp = o + 11;
+    } else if (o[0] == 'D' && o[1]) {
+        if (has_time_macro_text(o + 1)) p->a->has_time_macro_define = true;
+    }
 }
 
 void set_x(Parse* p, const char* v) {
@@ -616,14 +794,6 @@ u32 option_wrapped(Parse* p, const char* w, u32 i) {
     return i;
 }
 
-// File name part of a path (after the last separator or drive colon).
-const char* file_part(const char* path) {
-    const char* f = path;
-    for (const char* s = path; *s; s++)
-        if (is_sep(*s) || (*s == ':' && s == path + 1)) f = s + 1;
-    return f;
-}
-
 bool ext_is(const char* ext, const char* const* list, u32 n) {
     for (u32 i = 0; i < n; i++)
         if (!strcmp(ext, list[i])) return true;
@@ -722,6 +892,95 @@ void finish(Parse* p) {
     if (a->cacheable || a->pch == PCH_CREATE) a->src_index = p->src;
 }
 
+void finish_gnu(Parse* p) {
+    CcArgs* a = p->a;
+    const bool is_hdr = p->src_x == LANG_C_HDR || p->src_x == LANG_CXX_HDR;
+    if (!p->compile && !is_hdr) nc(p, "no -c");
+    if (p->nsrc == 0) return nc(p, "no source");
+    if (p->nsrc > 1) return nc(p, "%u sources", p->nsrc);
+    const char* src = a->argv.data[p->src];
+    if (!strcmp(src, "-")) return nc(p, "source from stdin");
+    if (strlen(src) >= PATH_CAP) return nc(p, "source path too long");
+    if (path_has_reserved_component(src) || path_is_device(src) || path_has_ctrl(src))
+        return nc(p, "reserved source path: %s", src);
+
+    const char* name = file_part(src);
+    const char* dot = strrchr(name, '.');
+    const char* ext = dot ? dot + 1 : "";
+    static const char* const c_ext[] = {"c"};
+    static const char* const cxx_ext[] = {"C", "cc", "CC", "cp", "cpp", "CPP", "cxx", "CXX", "c++", "C++"};
+    static const char* const forced_ext[] = {"h", "H", "hh", "hpp", "hxx", "inl", "ipp", "inc"};
+    const bool known_c = dot && ext_is(ext, c_ext, ARRAY_COUNT(c_ext));
+    const bool known_cxx = dot && ext_is(ext, cxx_ext, ARRAY_COUNT(cxx_ext));
+    if (is_hdr) {
+        a->lang = p->src_x == LANG_C_HDR ? LANG_C : LANG_CXX;
+    } else if (p->src_x != NO_LANG) {
+        if (!known_c && !known_cxx && dot && !ext_is(ext, forced_ext, ARRAY_COUNT(forced_ext)))
+            return nc(p, "source extension .%s", ext);
+        a->lang = (u8)p->src_x;
+    } else if (known_c) {
+        a->lang = LANG_C;
+    } else if (known_cxx) {
+        a->lang = LANG_CXX;
+    } else {
+        return dot ? nc(p, "source extension .%s", ext) : nc(p, "source without extension");
+    }
+
+    // Object: "-o <file>" verbatim (GNU clang does not append an extension), else "<stem>.o".
+    const u32 stem_len = dot ? (u32)(dot - name) : (u32)strlen(name);
+    int n;
+    if (!p->obj_set) {
+        if (is_hdr) return nc(p, "-x header without -o");
+        n = snprintf(a->obj, sizeof(a->obj), "%.*s.o", (int)stem_len, name);
+    } else {
+        const char* o = p->obj ? p->obj : "";
+        if (!*o || !strcmp(o, "-") || is_sep(o[strlen(o) - 1])) return nc(p, "-o %s", o);
+        const char* of = file_part(o);
+        if (!*of || !strcmp(of, ".") || !strcmp(of, "..")) return nc(p, "-o %s", o);
+        n = snprintf(a->obj, sizeof(a->obj), "%s", o);
+    }
+    if (n < 0 || (u32)n >= sizeof(a->obj)) return nc(p, "object path too long");
+    if (path_has_reserved_component(a->obj) || path_is_device(a->obj) || path_has_ctrl(a->obj))
+        return nc(p, "reserved object path: %s", a->obj);
+
+    if (p->md) {
+        if (!p->mf) return nc(p, "-MD without -MF");
+        if (p->n_mt > 1) return nc(p, "%u -MT / -MQ", p->n_mt);
+        if (strlen(p->mf) >= sizeof(a->depfile) || (p->mt && strlen(p->mt) >= sizeof(a->dep_target)))
+            return nc(p, "depfile path too long");
+        if (!*p->mf) return nc(p, "empty -MF");
+        if (path_has_reserved_component(p->mf) || path_is_device(p->mf) || path_has_ctrl(p->mf))
+            return nc(p, "reserved depfile path: %s", p->mf);
+        strcpy_s(a->depfile, p->mf);
+        if (p->mt) {
+            strcpy_s(a->dep_target, p->mt);
+            a->dep_quote = p->mq;
+        }
+    }
+
+    if (is_hdr) {
+        if (p->n_yu > 0) return nc(p, "-x header with -include-pch");
+        if (a->cacheable) {
+            strcpy_s(a->pch_path, a->obj);
+            a->pch = PCH_CREATE;
+            nc(p, "-x header (PCH create)");
+        }
+    } else if (p->n_yu > 0) {
+        if (p->n_yu > 1) return nc(p, "%u -include-pch", p->n_yu);
+        const char* fp = p->fp ? p->fp : "";
+        const char* fn = file_part(fp);
+        if (!*fn || !strcmp(fn, ".") || !strcmp(fn, "..")) return nc(p, "-include-pch %s", fp);
+        if (strlen(fp) >= sizeof(a->pch_path)) return nc(p, "PCH path too long");
+        if (path_has_reserved_component(fp) || path_is_device(fp) || path_has_ctrl(fp))
+            return nc(p, "reserved PCH path: %s", fp);
+        if (a->cacheable) {
+            strcpy_s(a->pch_path, fp);
+            a->pch = PCH_USE;
+        }
+    }
+    if (a->cacheable || a->pch == PCH_CREATE) a->src_index = p->src;
+}
+
 // The "--" right before the source, if any (after "--" everything is an input, so with exactly one source the
 // separator can only be there).
 i32 separator_index(const CcArgs* a) {
@@ -769,6 +1028,7 @@ bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, cha
     a->skip.count = a->argv.count;
     memset(a->skip.data, 0, a->skip.count);
 
+    a->flavor = detect_flavor(argv[0]);
     a->cacheable = true;
     Parse p = {};
     p.a = a;
@@ -776,37 +1036,67 @@ bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, cha
     p.src_x = p.cur_x = p.force = NO_LANG;
     bool inputs_only = false;
     const u32 n = a->argv.count;
-    for (u32 i = 1; i < n && !p.stop; i++) {
-        const char* s = a->argv.data[i];
-        if (inputs_only) {
-            add_input(&p, i);
-            continue;
-        }
-        if (!strcmp(s, "--")) {
-            inputs_only = true;
-            continue;
-        }
-        if ((s[0] != '-' && s[0] != '/') || !s[1]) {
-            add_input(&p, i);
-            continue;
-        }
-        const char* o = s + 1;
-        if (starts(o, "clang:")) {
-            i = option_wrapped(&p, o + 6, i);
-            continue;
-        }
-        if (find_sep(o, s[0] == '-')) {
-            if (i + 1 >= n) {
-                nc(&p, "%s without a value", s);
+    if (a->flavor == CC_GNU) {
+        for (u32 i = 1; i < n; i++) {
+            const char* s = a->argv.data[i];
+            if (inputs_only) {
+                add_input(&p, i);
                 continue;
             }
-            option_value(&p, o, a->argv.data[i + 1], i, i + 1);
-            i++;
-            continue;
+            if (!strcmp(s, "--")) {
+                inputs_only = true;
+                continue;
+            }
+            if (s[0] != '-' || !s[1]) {
+                add_input(&p, i);
+                continue;
+            }
+            const char* o = s + 1;
+            if (is_sep_gnu(o)) {
+                if (i + 1 >= n) {
+                    nc(&p, "%s without a value", s);
+                    continue;
+                }
+                option_value_gnu(&p, o, a->argv.data[i + 1], i, i + 1);
+                i++;
+                continue;
+            }
+            option_joined_gnu(&p, o, i);
         }
-        option_joined(&p, o, i);
+        finish_gnu(&p);
+    } else {
+        for (u32 i = 1; i < n && !p.stop; i++) {
+            const char* s = a->argv.data[i];
+            if (inputs_only) {
+                add_input(&p, i);
+                continue;
+            }
+            if (!strcmp(s, "--")) {
+                inputs_only = true;
+                continue;
+            }
+            if ((s[0] != '-' && s[0] != '/') || !s[1]) {
+                add_input(&p, i);
+                continue;
+            }
+            const char* o = s + 1;
+            if (starts(o, "clang:")) {
+                i = option_wrapped(&p, o + 6, i);
+                continue;
+            }
+            if (find_sep(o, s[0] == '-')) {
+                if (i + 1 >= n) {
+                    nc(&p, "%s without a value", s);
+                    continue;
+                }
+                option_value(&p, o, a->argv.data[i + 1], i, i + 1);
+                i++;
+                continue;
+            }
+            option_joined(&p, o, i);
+        }
+        finish(&p);
     }
-    finish(&p);
     if (!a->cacheable && a->pch != PCH_CREATE) a->src_index = -1;
     return true;
 }
@@ -826,8 +1116,8 @@ struct PathOpt {
     bool takes_sep;
 };
 
-static bool match_path_option(const char* s, u32 len, bool* next_is_path) {
-    static const PathOpt OPTS[] = {
+static bool match_path_option(u8 flavor, const char* s, u32 len, bool* next_is_path) {
+    static const PathOpt OPTS_CL[] = {
         {"/external:I", true},     {"-external:I", true},
         {"-clang:-isystem", true}, {"/clang:-isystem", true},
         {"-clang:-I", true},       {"/clang:-I", true},
@@ -839,7 +1129,15 @@ static bool match_path_option(const char* s, u32 len, bool* next_is_path) {
         {"/Yu", false},            {"-Yu", false},
         {"/Yc", false},            {"-Yc", false},
     };
-    for (const PathOpt& o : OPTS) {
+    static const PathOpt OPTS_GNU[] = {
+        {"--sysroot=", false},     {"--sysroot", true},    {"-isysroot", true},
+        {"-include-pch", true},    {"-include", true},     {"-isystem", true},
+        {"-iquote", true},         {"-idirafter", true},   {"-I", true},
+    };
+    const PathOpt* opts = flavor == CC_GNU ? OPTS_GNU : OPTS_CL;
+    const u32 count = flavor == CC_GNU ? (u32)ARRAY_COUNT(OPTS_GNU) : (u32)ARRAY_COUNT(OPTS_CL);
+    for (u32 i = 0; i < count; i++) {
+        const PathOpt& o = opts[i];
         const u32 n = (u32)strlen(o.prefix);
         if (strncmp(s, o.prefix, n) == 0) {
             *next_is_path = o.takes_sep && n == len;
@@ -859,7 +1157,7 @@ void cc_hash_args(const CcArgs* a, const char* root, Hasher* h) {
         const char* s = a->argv.data[i];
         const u32 len = (u32)strlen(s);
         bool next_is_path = false;
-        const bool opt_is_path = !value_is_path && match_path_option(s, len, &next_is_path);
+        const bool opt_is_path = !value_is_path && match_path_option(a->flavor, s, len, &next_is_path);
         const bool is_path = value_is_path || opt_is_path;
         value_is_path = next_is_path;
         if ((i < a->skip.count && a->skip.data[i]) || (i32)i == a->src_index || (i32)i == sep) continue;
@@ -892,42 +1190,80 @@ void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
     Vec<char> tmp = {};
     for (u32 i = 1; ok && i < a->argv.count; i++) {
         if ((i32)i == at) {
-            ok = ok && arg_joined(cmdline, &tmp, "/Fo", rs->obj ? rs->obj : a->obj);
+            const char* obj = rs->obj ? rs->obj : a->obj;
             const char* dep = rs->depfile ? rs->depfile : a->depfile;
-            if (ok && *dep) {
-                ok = push_cmd_arg(cmdline, "-clang:-MD") && arg_joined(cmdline, &tmp, "-clang:-MF", dep);
-                const char* target = rs->dep_target ? rs->dep_target : a->dep_target;
-                if (ok && *target) {
-                    const bool quote = rs->dep_target ? rs->dep_quote : a->dep_quote;
-                    ok = arg_joined(cmdline, &tmp, quote ? "-clang:-MQ" : "-clang:-MT", target);
-                }
-            }
-            if (ok && rs->root && *rs->root && !strchr(rs->root, '=')) {
-                char root[PATH_CAP];
-                str_copy(root, sizeof(root), rs->root);
-                u32 rl = (u32)strlen(root);
-                while (rl > 0 && is_sep(root[rl - 1])) root[--rl] = 0;
-                if (rl > 0) {
-                    ok = push_cmd_arg(cmdline, "/Brepro");
-                    const bool has_bs = strchr(root, '\\') != nullptr;
-                    const bool has_fs = strchr(root, '/') != nullptr;
-                    if (has_fs && !has_bs) {
-                        ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "/=");
-                        char root_bs[PATH_CAP];
-                        str_copy(root_bs, sizeof(root_bs), root);
-                        for (u32 k = 0; k < rl; k++)
-                            if (root_bs[k] == '/') root_bs[k] = '\\';
-                        ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_bs, "\\=");
-                    } else {
-                        ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "\\=");
-                        char root_fwd[PATH_CAP];
-                        str_copy(root_fwd, sizeof(root_fwd), root);
-                        for (u32 k = 0; k < rl; k++)
-                            if (root_fwd[k] == '\\') root_fwd[k] = '/';
-                        ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_fwd, "/=");
+            const char* target = rs->dep_target ? rs->dep_target : a->dep_target;
+            const bool quote = rs->dep_target ? rs->dep_quote : a->dep_quote;
+            if (a->flavor == CC_GNU) {
+                ok = ok && push_cmd_arg(cmdline, "-o") && push_cmd_arg(cmdline, obj);
+                if (ok && *dep) {
+                    ok = push_cmd_arg(cmdline, "-MD") && push_cmd_arg(cmdline, "-MF") && push_cmd_arg(cmdline, dep);
+                    if (ok && *target) {
+                        ok = push_cmd_arg(cmdline, quote ? "-MQ" : "-MT") && push_cmd_arg(cmdline, target);
                     }
-                    ok = ok && push_cmd_arg(cmdline, "-clang:-gno-codeview-command-line") &&
-                         push_cmd_arg(cmdline, "-clang:-fdebug-compilation-dir=.");
+                }
+                if (ok && rs->root && *rs->root && !strchr(rs->root, '=')) {
+                    char root[PATH_CAP];
+                    str_copy(root, sizeof(root), rs->root);
+                    u32 rl = (u32)strlen(root);
+                    while (rl > 0 && is_sep(root[rl - 1])) root[--rl] = 0;
+                    if (rl > 0) {
+                        const bool has_bs = strchr(root, '\\') != nullptr;
+                        const bool has_fs = strchr(root, '/') != nullptr;
+                        if (has_fs && !has_bs) {
+                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root, "/=");
+                            char root_bs[PATH_CAP];
+                            str_copy(root_bs, sizeof(root_bs), root);
+                            for (u32 k = 0; k < rl; k++)
+                                if (root_bs[k] == '/') root_bs[k] = '\\';
+                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root_bs, "\\=");
+                        } else {
+                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root, "\\=");
+                            char root_fwd[PATH_CAP];
+                            str_copy(root_fwd, sizeof(root_fwd), root);
+                            for (u32 k = 0; k < rl; k++)
+                                if (root_fwd[k] == '\\') root_fwd[k] = '/';
+                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root_fwd, "/=");
+                        }
+                        ok = ok && push_cmd_arg(cmdline, "-fdebug-compilation-dir=.") &&
+                             push_cmd_arg(cmdline, "-gno-record-gcc-switches");
+                    }
+                }
+            } else {
+                ok = ok && arg_joined(cmdline, &tmp, "/Fo", obj);
+                if (ok && *dep) {
+                    ok = push_cmd_arg(cmdline, "-clang:-MD") && arg_joined(cmdline, &tmp, "-clang:-MF", dep);
+                    if (ok && *target) {
+                        ok = arg_joined(cmdline, &tmp, quote ? "-clang:-MQ" : "-clang:-MT", target);
+                    }
+                }
+                if (ok && rs->root && *rs->root && !strchr(rs->root, '=')) {
+                    char root[PATH_CAP];
+                    str_copy(root, sizeof(root), rs->root);
+                    u32 rl = (u32)strlen(root);
+                    while (rl > 0 && is_sep(root[rl - 1])) root[--rl] = 0;
+                    if (rl > 0) {
+                        ok = push_cmd_arg(cmdline, "/Brepro");
+                        const bool has_bs = strchr(root, '\\') != nullptr;
+                        const bool has_fs = strchr(root, '/') != nullptr;
+                        if (has_fs && !has_bs) {
+                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "/=");
+                            char root_bs[PATH_CAP];
+                            str_copy(root_bs, sizeof(root_bs), root);
+                            for (u32 k = 0; k < rl; k++)
+                                if (root_bs[k] == '/') root_bs[k] = '\\';
+                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_bs, "\\=");
+                        } else {
+                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "\\=");
+                            char root_fwd[PATH_CAP];
+                            str_copy(root_fwd, sizeof(root_fwd), root);
+                            for (u32 k = 0; k < rl; k++)
+                                if (root_fwd[k] == '\\') root_fwd[k] = '/';
+                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_fwd, "/=");
+                        }
+                        ok = ok && push_cmd_arg(cmdline, "-clang:-gno-codeview-command-line") &&
+                             push_cmd_arg(cmdline, "-clang:-fdebug-compilation-dir=.");
+                    }
                 }
             }
         }

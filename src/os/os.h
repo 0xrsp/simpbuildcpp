@@ -55,11 +55,24 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
 // (path_long). False when not found.
 bool find_program(const char* name, char* out, u32 cap);
 // DESIGN.md §5. compiler: absolute path. The fingerprint is cached in <store_dir>\tc\<H(compiler path, size, mtime,
-// env)> (text: digest line, then "<mtime> <dir>" lines for the parents and grandparents of the reported include dirs:
-// a new SDK / MSVC version appears next to the used one) and recomputed when one of those mtimes changed. The -### run:
-// "<compiler> -### /c /TP NUL" (the input must exist, -### doesn't read it), parsing the "-internal-isystem" "<dir>"
-// pairs (+ -triple, -resource-dir, -fms-compatibility-version) from stderr. g_tc_runs (toolchain.cpp) counts the runs.
+// env, spec)> (text: digest line, then "<mtime> <dir>" lines for the parents and grandparents of the reported include
+// dirs: a new SDK / MSVC version appears next to the used one) and recomputed when one of those mtimes changed.
+// For clang-cl (gnu == false): "<compiler> -### /c /TP NUL".
+// For GNU-driver clang/clang++ (gnu == true): "<compiler> -### [--target=...] [--sysroot=...] [-stdlib=...]
+// [--gcc-toolchain=...] -x <c|c++> -c NUL".
+// Parses "-internal-isystem" / "-internal-externc-isystem" (+ -triple, -resource-dir, -isysroot,
+// -fms-compatibility-version) from stderr. g_tc_runs (toolchain.cpp) counts the runs.
+struct ToolchainSpec {
+    bool gnu;                   // false = clang-cl; true = GNU-driver clang / clang++
+    u8 lang;                    // 0 = C, 1 = C++ (used when gnu == true)
+    const char* target;         // optional --target value
+    const char* sysroot;        // optional --sysroot / -isysroot value
+    const char* stdlib;         // optional -stdlib value
+    const char* gcc_toolchain;  // optional --gcc-toolchain value
+};
 bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* out, char* err, u32 cap);
+bool toolchain_fingerprint_ex(const char* store_dir, const char* compiler, const ToolchainSpec* spec, Digest* out,
+                              char* err, u32 cap);
 
 // ---- job slots (DESIGN.md §6) ------------------------------------------------------------------------------------
 struct Slot {

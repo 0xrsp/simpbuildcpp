@@ -118,7 +118,14 @@ struct Mf {
     char root[PATH_CAP];
     char build[PATH_CAP];
     char config[32];
-    char tools[PATH_CAP];       // directory of clang-cl
+    char tools[PATH_CAP];       // directory of clang-cl / clang
+    char target_slug[128];      // target option as normalized (used in default build dir: sb-<slug>-<config>)
+    char target_triple[128];    // resolved LLVM triple ("x86_64-pc-windows-msvc", "x86_64-linux-gnu", ...)
+    char target_os[32];         // "windows" or "linux"
+    char target_arch[32];       // "x64", "arm64", ...
+    char target_abi[32];        // "msvc", "gnu", "musl", ...
+    char sysroot[PATH_CAP];     // normalized absolute sysroot dir ("" = none)
+    bool target_is_linux;
     Vec<MFile> files;
     Vec<MLine> lines;
     Vec<MTok> toks;
@@ -137,6 +144,10 @@ struct Mf {
 
 // ---- helpers (manifest_parse.cpp) --------------------------------------------------------------------------------
 bool mf_valid_name(const char* s);
+// Resolves target spec (null / "" = native windows-x64, aliases like "linux-x64", or a *-linux-* triple) into m.
+bool mf_init_target(Mf* m, const char* raw_target);
+// Evaluates a `when <cond>` predicate against m's active target (supports OS, arch, abi, triple, aliases, and '!').
+bool mf_eval_when(const Mf* m, const char* cond, bool* valid);
 const char* mf_strdup(Mf* m, const char* s);
 const char* mf_strndup(Mf* m, const char* s, u32 n);
 // "<file>:<line>: <message>" into m->err; returns false.

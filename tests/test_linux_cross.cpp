@@ -1,0 +1,554 @@
+// Linux ELF cross-compilation from Windows: GNU clang arg parsing, toolchain fingerprinting, manifest target /
+// sysroot / `when` conditionals / ELF lowering, and real end-to-end ELF compilation + cross-worktree caching.
+#include "build/exec.h"
+#include "build/manifest.h"
+#include "cache/store.h"
+#include "cc/args.h"
+#include "os/os.h"
+#include "zc/fileio.h"
+#include "zc/proc.h"
+#include "zc/str.h"
+#include "zc/test.h"
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+using namespace sb;
+namespace sb { extern u32 g_tc_runs; }
+
+namespace {
+
+constexpr u32 CAP = sb::PATH_CAP;
+const char* const FAKE_CLANG = "C:\\llvm\\bin\\clang.exe";
+
+void put_file(const char* dir, const char* rel, const char* text) {
+    char p[CAP];
+    snprintf(p, sizeof(p), "%s\\%s", dir, rel);
+    path_normalize(p);
+    CHECKF(file_write_atomic_ex(p, text, (u32)strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0), "write %s", p);
+}
+
+void mk_temp_long(const char* tag, char* out, u32 cap) {
+    char tmp[CAP];
+    test_temp_path8(tag, tmp, sizeof(tmp));
+    dir_create_all(tmp);
+    if (!path_long(tmp, out, cap)) str_copy(out, cap, tmp);
+    path_normalize(out);
+}
+
+void env_set(const char* name, const char* value) {
+    wchar_t n[128], v[CAP];
+    wide_from_utf8(n, 128, name);
+    if (value) wide_from_utf8(v, CAP, value);
+    SetEnvironmentVariableW(n, value ? v : nullptr);
+}
+
+struct EnvKeep {
+    wchar_t name[128];
+    wchar_t* value;
+    explicit EnvKeep(const char* n) {
+        wide_from_utf8(name, 128, n);
+        DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
+        value = len ? (wchar_t*)calloc(len, sizeof(wchar_t)) : nullptr;
+        if (value) GetEnvironmentVariableW(name, value, len);
+    }
+    ~EnvKeep() {
+        SetEnvironmentVariableW(name, value);
+        free(value);
+    }
+};
+
+bool parse_line(CcArgs* a, const char* line, const char* cwd = "K:\\proj") {
+    char buf[4096];
+    str_copy(buf, sizeof(buf), line);
+    const char* argv[128];
+    int argc = 0;
+    for (char* p = buf; *p;) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = 0;
+    }
+    char err[256] = "";
+    return cc_parse(a, argc, argv, cwd, err, sizeof(err));
+}
+
+Digest key_of(const char* line, const char* root) {
+    CcArgs a;
+    parse_line(&a, line);
+    Hasher h;
+    hasher_begin(&h);
+    cc_hash_args(&a, root, &h);
+    cc_free(&a);
+    return hasher_end(&h);
+}
+
+const Edge* find_edge(const Graph* g, const char* desc) {
+    for (u32 i = 0; i < g->edges.count; i++)
+        if (g->edges.data[i].desc && strcmp(g->edges.data[i].desc, desc) == 0) return &g->edges.data[i];
+    return nullptr;
+}
+
+bool edge_has(const Edge* e, const char* needle) { return e && e->cmdline && strstr(e->cmdline, needle) != nullptr; }
+
+bool has_elf_magic(const char* path) {
+    Vec<char> b = {};
+    const bool ok = file_read(path, &b) && b.count >= 64 && (u8)b.data[0] == 0x7F && b.data[1] == 'E' &&
+                    b.data[2] == 'L' && b.data[3] == 'F' && (u8)b.data[4] == 2 && (u8)b.data[5] == 1;
+    vec_free(&b);
+    return ok;
+}
+
+bool files_identical(const char* a, const char* b) {
+    Vec<char> va = {}, vb = {};
+    const bool ok = file_read(a, &va) && file_read(b, &vb) && va.count > 0 && va.count == vb.count &&
+                    memcmp(va.data, vb.data, va.count) == 0;
+    vec_free(&va);
+    vec_free(&vb);
+    return ok;
+}
+
+}   // namespace
+
+// ---- GNU clang argument parsing ------------------------------------------------------------------------------------
+
+TEST(test_linux_cc_args_basic, "cc args: GNU clang / clang++ detection, options, run cmdline") {
+    CcArgs a;
+    CHECK(parse_line(&a,
+                     "C:\\llvm\\bin\\clang++.exe --target=x86_64-linux-gnu --sysroot=C:\\sr "
+                     "-stdlib=libc++ -O2 -g -Isrc -isystem C:\\sr\\usr\\include "
+                     "-MD -MT obj\\a.o -MF obj\\a.o.d -o obj\\a.o -c -- src\\a.cpp"));
+    CHECK(a.flavor == CC_GNU);
+    CHECK(a.cacheable);
+    CHECK(a.lang == LANG_CXX);
+    CHECK(strcmp(a.target, "x86_64-linux-gnu") == 0);
+    CHECK(strcmp(a.sysroot, "C:\\sr") == 0);
+    CHECK(strcmp(a.stdlib, "libc++") == 0);
+    CHECK(strcmp(a.obj, "obj\\a.o") == 0);
+    CHECK(strcmp(a.depfile, "obj\\a.o.d") == 0);
+    CHECK(strcmp(a.dep_target, "obj\\a.o") == 0);
+    CHECK(!a.dep_quote);
+
+    Vec<char> cmd = {};
+    RunSpec rs = {"obj\\a.o", "obj\\a.o.d", "obj\\a.o", "K:\\wt1", false};
+    cc_run_cmdline(&a, &rs, &cmd);
+    CHECK(cmd.data != nullptr);
+    CHECK(strstr(cmd.data, "-o obj\\a.o") != nullptr);
+    CHECK(strstr(cmd.data, "-MD -MF obj\\a.o.d -MT obj\\a.o") != nullptr);
+    CHECK(strstr(cmd.data, "-ffile-prefix-map=K:\\wt1\\=") != nullptr);
+    CHECK(strstr(cmd.data, "-ffile-prefix-map=K:/wt1/=") != nullptr);
+    CHECK(strstr(cmd.data, "-fdebug-compilation-dir=.") != nullptr);
+    CHECK(strstr(cmd.data, "-gno-record-gcc-switches") != nullptr);
+    CHECK(strstr(cmd.data, "/Fo") == nullptr);
+    CHECK(strstr(cmd.data, "/Brepro") == nullptr);
+    CHECK(strstr(cmd.data, "-clang:") == nullptr);
+    vec_free(&cmd);
+    cc_free(&a);
+
+    // Default object name without -o is <stem>.o; -o without extension stays verbatim.
+    CHECK(parse_line(&a, "clang -c foo.c"));
+    CHECK(a.flavor == CC_GNU && a.cacheable && a.lang == LANG_C);
+    CHECK(strcmp(a.obj, "foo.o") == 0);
+    cc_free(&a);
+
+    CHECK(parse_line(&a, "x86_64-linux-gnu-clang++ -c -o outbin foo.cpp"));
+    CHECK(a.flavor == CC_GNU && a.cacheable && a.lang == LANG_CXX);
+    CHECK(strcmp(a.obj, "outbin") == 0);
+    cc_free(&a);
+
+    // clang-cl remains CC_CL.
+    CHECK(parse_line(&a, "C:\\llvm\\bin\\clang-cl.exe /c foo.cpp"));
+    CHECK(a.flavor == CC_CL && a.cacheable);
+    CHECK(strcmp(a.obj, "foo.obj") == 0);
+    cc_free(&a);
+}
+
+TEST(test_linux_cc_args_passthrough_and_pch, "cc args: GNU passthrough flags, PCH, root normalization") {
+    static const char* const NC[] = {
+        "clang++ -E foo.cpp",
+        "clang++ -S -c foo.cpp",
+        "clang++ -fsyntax-only -c foo.cpp",
+        "clang++ -c -MD foo.cpp",
+        "clang++ -c -M foo.cpp",
+        "clang++ -c -MM foo.cpp",
+        "clang++ -c -save-temps foo.cpp",
+        "clang++ -c -ftime-trace foo.cpp",
+        "clang++ -c -ffile-prefix-map=a=b foo.cpp",
+        "clang++ -c -grecord-gcc-switches foo.cpp",
+        "clang++ -c -Xpreprocessor -Dfoo foo.cpp",
+        "clang++ -x c++-header pch.h",
+    };
+    for (const char* line : NC) {
+        CcArgs a;
+        CHECK(parse_line(&a, line));
+        CHECKF(!a.cacheable && a.pch == PCH_NONE, "expected passthrough: %s", line);
+        cc_free(&a);
+    }
+
+    // GNU PCH create (-x c++-header -o <pch>) and use (-include-pch <pch>).
+    CcArgs a;
+    CHECK(parse_line(&a, "clang++ --target=x86_64-linux-gnu -x c++-header -MD -MT t.pch -MF t.pch.d -o t.pch pch.h"));
+    CHECK(a.flavor == CC_GNU);
+    CHECK(!a.cacheable);
+    CHECK(a.pch == PCH_CREATE);
+    CHECK(a.src_index >= 0);
+    CHECK(strcmp(a.pch_path, "t.pch") == 0);
+    cc_free(&a);
+
+    CHECK(parse_line(&a, "clang++ --target=x86_64-linux-gnu -include-pch t.pch -c -o a.o a.cpp"));
+    CHECK(a.flavor == CC_GNU);
+    CHECK(a.cacheable);
+    CHECK(a.pch == PCH_USE);
+    CHECK(strcmp(a.pch_path, "t.pch") == 0);
+    cc_free(&a);
+
+    // Path options normalize <root>; -D does not.
+    const Digest k1 = key_of("clang++ -IK:\\wt1\\inc -isystem K:\\wt1\\sys -include-pch K:\\wt1\\b\\t.pch -c a.cpp",
+                             "K:\\wt1");
+    const Digest k2 = key_of("clang++ -IK:\\wt2\\inc -isystem K:\\wt2\\sys -include-pch K:\\wt2\\b\\t.pch -c a.cpp",
+                             "K:\\wt2");
+    CHECK(digest_eq(k1, k2));
+
+    const Digest d1 = key_of("clang++ -DPATH=\"K:\\wt1\\x\" -c a.cpp", "K:\\wt1");
+    const Digest d2 = key_of("clang++ -DPATH=\"K:\\wt2\\x\" -c a.cpp", "K:\\wt2");
+    CHECK(!digest_eq(d1, d2));
+}
+
+// ---- toolchain fingerprinting --------------------------------------------------------------------------------------
+
+TEST(test_linux_toolchain_fingerprint, "os: GNU cross-target toolchain fingerprint and cache") {
+    char clangxx[CAP], clangcl[CAP];
+    if (!find_program("clang++", clangxx, sizeof(clangxx)) || !find_program("clang-cl", clangcl, sizeof(clangcl)))
+        return;
+    char dir[CAP];
+    mk_temp_long("tc-linux", dir, sizeof(dir));
+    char err[512] = "";
+
+    ToolchainSpec sx64 = {true, LANG_CXX, "x86_64-linux-gnu", "", "", ""};
+    ToolchainSpec sarm = {true, LANG_CXX, "aarch64-linux-gnu", "", "", ""};
+    ToolchainSpec ssr = {true, LANG_CXX, "x86_64-linux-gnu", "C:\\fake-linux-sysroot", "", ""};
+
+    Digest dx64 = {}, dx64_2 = {}, darm = {}, dsr = {}, dcl = {};
+    const u32 before = g_tc_runs;
+    CHECKF(toolchain_fingerprint_ex(dir, clangxx, &sx64, &dx64, err, sizeof(err)), "%s", err);
+    CHECK(!digest_is_zero(dx64));
+    CHECK(g_tc_runs == before + 1);
+
+    // Second call hits the disk cache without running -### again.
+    CHECKF(toolchain_fingerprint_ex(dir, clangxx, &sx64, &dx64_2, err, sizeof(err)), "%s", err);
+    CHECK(digest_eq(dx64, dx64_2));
+    CHECK(g_tc_runs == before + 1);
+
+    // Different target, sysroot, and clang-cl all produce distinct fingerprints.
+    CHECKF(toolchain_fingerprint_ex(dir, clangxx, &sarm, &darm, err, sizeof(err)), "%s", err);
+    CHECKF(toolchain_fingerprint_ex(dir, clangxx, &ssr, &dsr, err, sizeof(err)), "%s", err);
+    CHECKF(toolchain_fingerprint(dir, clangcl, &dcl, err, sizeof(err)), "%s", err);
+    CHECK(!digest_eq(dx64, darm));
+    CHECK(!digest_eq(dx64, dsr));
+    CHECK(!digest_eq(dx64, dcl));
+}
+
+// ---- manifest target, sysroot, `when`, and ELF lowering ------------------------------------------------------------
+
+TEST(test_linux_manifest_lowering, "manifest: Linux target, sysroot, when conditionals, ELF lowering") {
+    char d[CAP];
+    mk_temp_long("mf-linux", d, sizeof(d));
+    put_file(d, "common.c", "int c_fn(void) { return 1; }\n");
+    put_file(d, "win.cpp", "int plat(void) { return 2; }\n");
+    put_file(d, "lin.cpp", "int plat(void) { return 3; }\n");
+    put_file(d, "sh.cpp", "int sh_fn(void) { return 4; }\n");
+    put_file(d, "capp.c", "int main(void) { return 0; }\n");
+    put_file(d, "app.rc", "");
+    put_file(d, "simpbuild.sb",
+             "project crossdemo\n"
+             "cstd 17\n"
+             "cxxstd 20\n"
+             "when windows flags plat_flags\n"
+             "    cflags /W4\n"
+             "    defines PLAT_WIN=1\n"
+             "when linux flags plat_flags\n"
+             "    cflags -Wall -Wextra\n"
+             "    defines PLAT_LINUX=1 OS_NAME=$(os) ARCH_NAME=$(arch) TRIPLE=$(target) SR=$(sysroot)\n"
+             "    syslibs pthread dl\n"
+             "lib core\n"
+             "    src common.c\n"
+             "    when windows src win.cpp\n"
+             "    when linux src lin.cpp\n"
+             "    when !windows defines NOT_WIN=1\n"
+             "    public use plat_flags\n"
+             "lib fatcore fat\n"
+             "    src common.c\n"
+             "dll plugin\n"
+             "    src sh.cpp\n"
+             "exe capp\n"
+             "    src capp.c\n"
+             "exe app\n"
+             "    when windows src app.rc\n"
+             "    src lin.cpp\n"
+             "    use core plugin\n");
+
+    char mf[CAP];
+    snprintf(mf, sizeof(mf), "%s\\simpbuild.sb", d);
+
+    // Load for linux-x64 with explicit sysroot and default build dir.
+    Graph g;
+    graph_init(&g);
+    ManifestOpts mo = {mf, d, nullptr, "release", FAKE_CLANG, "linux-x64", "C:\\sysroots\\linux-x64"};
+    char err[1024] = "";
+    CHECKF(manifest_load(&mo, &g, err, sizeof(err)), "load failed: %s", err);
+
+    // Default build dir separates target and config.
+    CHECKF(strstr(g.build_dir, "\\build\\sb-linux-x64-release") != nullptr, "%s", g.build_dir);
+
+    // C compile edge uses clang.exe, --target, --sysroot, -O2 -DNDEBUG, -std=c17, .o output.
+    const Edge* ec = find_edge(&g, "CC common.c");
+    CHECK(ec != nullptr);
+    CHECK(edge_has(ec, "clang.exe"));
+    CHECK(!edge_has(ec, "clang++.exe"));
+    CHECK(edge_has(ec, "--target=x86_64-linux-gnu"));
+    CHECK(edge_has(ec, "--sysroot=C:\\sysroots\\linux-x64"));
+    CHECK(edge_has(ec, "-x c "));
+    CHECK(edge_has(ec, "-std=c17"));
+    CHECK(edge_has(ec, "-O2 -DNDEBUG"));
+    CHECK(edge_has(ec, "-DPLAT_LINUX=1"));
+    CHECK(edge_has(ec, "-DOS_NAME=linux"));
+    CHECK(edge_has(ec, "-DARCH_NAME=x64"));
+    CHECK(edge_has(ec, "-DTRIPLE=x86_64-linux-gnu"));
+    CHECK(edge_has(ec, "-DSR=C:/sysroots/linux-x64"));
+    CHECK(edge_has(ec, "-DNOT_WIN=1"));
+    CHECK(!edge_has(ec, "PLAT_WIN"));
+    CHECK(edge_has(ec, "-o obj\\core\\common.c.o -c"));
+
+    // Windows-only source and .rc were excluded by `when windows`.
+    CHECK(find_edge(&g, "CC win.cpp") == nullptr);
+    CHECK(find_edge(&g, "RC app.rc") == nullptr);
+
+    // Static libs: thin (default) vs fat, lib<name>.a, llvm-ar.
+    const Edge* elib = find_edge(&g, "LIB libcore.a");
+    CHECK(elib != nullptr);
+    CHECK(edge_has(elib, "llvm-ar.exe"));
+    CHECK(edge_has(elib, "rcsD --thin --rsp-quoting=windows libcore.a"));
+
+    const Edge* efat = find_edge(&g, "LIB libfatcore.a");
+    CHECK(efat != nullptr);
+    CHECK(edge_has(efat, "rcsD --rsp-quoting=windows libfatcore.a"));
+    CHECK(!edge_has(efat, "--thin"));
+
+    // Shared library: -fPIC on compile, -shared on link, libplugin.so.
+    const Edge* eshc = find_edge(&g, "CC sh.cpp");
+    CHECK(edge_has(eshc, "-fPIC"));
+    const Edge* eshl = find_edge(&g, "LINK libplugin.so");
+    CHECK(eshl != nullptr);
+    CHECK(edge_has(eshl, "clang++.exe"));
+    CHECK(edge_has(eshl, "-fuse-ld=lld"));
+    CHECK(edge_has(eshl, "-shared -o libplugin.so"));
+
+    // Pure-C exe links with clang.exe (not clang++.exe), no .exe suffix, no kernel32.lib.
+    const Edge* ecapp = find_edge(&g, "LINK capp");
+    CHECK(ecapp != nullptr);
+    CHECK(edge_has(ecapp, "clang.exe"));
+    CHECK(!edge_has(ecapp, "clang++.exe"));
+    CHECK(!edge_has(ecapp, "kernel32"));
+
+    // C++ exe links with clang++.exe, links .\libcore.a and .\libplugin.so, adds -rpath,$ORIGIN and -lpthread -ldl.
+    const Edge* eapp = find_edge(&g, "LINK app");
+    CHECK(eapp != nullptr);
+    CHECK(edge_has(eapp, "clang++.exe"));
+    CHECK(edge_has(eapp, "-Wl,-rpath,$ORIGIN"));
+    CHECK(edge_has(eapp, ".\\libcore.a"));
+    CHECK(edge_has(eapp, ".\\libplugin.so"));
+    CHECK(edge_has(eapp, "-lpthread"));
+    CHECK(edge_has(eapp, "-ldl"));
+    CHECK(!edge_has(eapp, "kernel32"));
+    graph_free(&g);
+
+    // Loading the same manifest for native Windows builds win.cpp and app.rc, and rejects nothing.
+    graph_init(&g);
+    ManifestOpts mow = {mf, d, nullptr, "debug", "C:\\llvm\\bin\\clang-cl.exe", nullptr, nullptr};
+    CHECKF(manifest_load(&mow, &g, err, sizeof(err)), "win load failed: %s", err);
+    CHECKF(strstr(g.build_dir, "\\build\\sb-debug") != nullptr, "%s", g.build_dir);
+    CHECK(find_edge(&g, "CC win.cpp") != nullptr);
+    CHECK(find_edge(&g, "RC app.rc") != nullptr);
+    CHECK(find_edge(&g, "LIB core.lib") != nullptr);
+    CHECK(find_edge(&g, "LINK app.exe") != nullptr);
+    graph_free(&g);
+
+    // Unsupported target is rejected clearly.
+    graph_init(&g);
+    ManifestOpts mobad = {mf, d, nullptr, "debug", FAKE_CLANG, "plan9-vax", nullptr};
+    CHECK(!manifest_load(&mobad, &g, err, sizeof(err)));
+    CHECK(strstr(err, "unsupported target") != nullptr);
+    graph_free(&g);
+}
+
+TEST(test_linux_manifest_rc_rejected, "manifest: unguarded .rc fails on Linux target") {
+    char d[CAP];
+    mk_temp_long("mf-lin-rc", d, sizeof(d));
+    put_file(d, "a.cpp", "");
+    put_file(d, "r.rc", "");
+    put_file(d, "simpbuild.sb", "exe app\n    src a.cpp r.rc\n");
+    char mf[CAP], err[1024] = "";
+    snprintf(mf, sizeof(mf), "%s\\simpbuild.sb", d);
+    Graph g;
+    graph_init(&g);
+    ManifestOpts mo = {mf, d, nullptr, "debug", FAKE_CLANG, "linux-x64", nullptr};
+    CHECK(!manifest_load(&mo, &g, err, sizeof(err)));
+    CHECK(strstr(err, "not supported on Linux") != nullptr);
+    graph_free(&g);
+}
+
+// ---- end-to-end real ELF cross-compilation, PCH, and cross-worktree cache sharing ----------------------------------
+
+TEST(test_linux_e2e_elf_and_cache, "e2e: real Linux ELF build, PCH, byte-identical cross-worktree cache hits") {
+    char clang[CAP];
+    if (!find_program("clang", clang, sizeof(clang))) return;
+
+    EnvKeep k1("SIMPBUILD_DIR"), k2("SIMPBUILD_SLOT_NAME"), k3("SIMPBUILD_JOBS"), k4("SIMPBUILD_DISABLE"),
+        k5("SIMPBUILD_REMAP");
+
+    char root[CAP], cache[CAP], wt1[CAP], wt2[CAP];
+    mk_temp_long("e2e-linux", root, sizeof(root));
+    snprintf(cache, sizeof(cache), "%s\\cache", root);
+    snprintf(wt1, sizeof(wt1), "%s\\wt1", root);
+    snprintf(wt2, sizeof(wt2), "%s\\wt2", root);
+    dir_create_all(wt1);
+    dir_create_all(wt2);
+
+    env_set("SIMPBUILD_DIR", cache);
+    char slot[64];
+    snprintf(slot, sizeof(slot), "sblin-%lu", GetCurrentProcessId());
+    env_set("SIMPBUILD_SLOT_NAME", slot);
+    env_set("SIMPBUILD_JOBS", "4");
+    env_set("SIMPBUILD_DISABLE", nullptr);
+    env_set("SIMPBUILD_REMAP", nullptr);
+
+    const char* sb =
+        "project elftest\n"
+        "lib mathlib\n"
+        "    include inc\n"
+        "    pch common.h\n"
+        "    src src/add.c src/mul.cpp src/use_pch.cpp\n"
+        "    cflags -ffreestanding -fno-exceptions -fno-rtti\n"
+        "exe elfapp\n"
+        "    src src/start.c\n"
+        "    cflags -ffreestanding\n"
+        "    ldflags -nostdlib -static -Wl,-e,_start\n"
+        "    use mathlib\n";
+    const char* hdr = "#pragma once\ninline int helper_val(int x) { return x + 7; }\n";
+    const char* add_c = "int add_i(int a, int b) { return a + b; }\n";
+    const char* mul_cpp = "extern \"C\" int mul_i(int a, int b) { return a * b + helper_val(a); }\n";
+    const char* use_cpp = "extern \"C\" int use_i(int x) { return helper_val(x) * 3; }\n";
+    const char* start_c =
+        "int add_i(int, int);\n"
+        "int mul_i(int, int);\n"
+        "int use_i(int);\n"
+        "void _start(void) {\n"
+        "    volatile int r = add_i(1, 2) + mul_i(3, 4) + use_i(5);\n"
+        "    (void)r;\n"
+        "    for (;;) {}\n"
+        "}\n";
+
+    const char* wts[2] = {wt1, wt2};
+    for (u32 wi = 0; wi < 2; wi++) {
+        const char* wt = wts[wi];
+        put_file(wt, ".git", "gitdir: fake\n");
+        put_file(wt, "simpbuild.sb", sb);
+        put_file(wt, "inc/common.h", hdr);
+        put_file(wt, "src/add.c", add_c);
+        put_file(wt, "src/mul.cpp", mul_cpp);
+        put_file(wt, "src/use_pch.cpp", use_cpp);
+        put_file(wt, "src/start.c", start_c);
+    }
+
+    // Wait >100 ms so files are not flagged ID_TOO_NEW (DESIGN.md §2).
+    Sleep(150);
+
+    // Build wt1 via simpbuild.exe CLI (`simpbuild build -t linux-x64`).
+    auto run_sb = [&](const char* cwd, const char* extra_args) -> i32 {
+        Vec<char> cmd = {};
+        cmdline_arg(&cmd, SB_EXE);
+        vec_append_str(&cmd, " ");
+        vec_append_str(&cmd, extra_args);
+        RunResult rr = {};
+        char err[512] = "";
+        const bool started = run_capture(cmd.data, cwd, &rr, err, sizeof(err));
+        vec_free(&cmd);
+        CHECKF(started, "spawn failed: %s", err);
+        const i32 ec = rr.exit_code;
+        if (ec != 0 && rr.output.count) CHECKF(false, "sb failed (%d): %s", ec, rr.output.data);
+        run_result_free(&rr);
+        return ec;
+    };
+
+    CHECK(run_sb(wt1, "build -t linux-x64") == 0);
+
+    // Check ELF magic on compiled .o files, thin archive header on libmathlib.a, and linked ELF64 exe elfapp.
+    char o1_c[CAP], o1_cpp[CAP], o1_use[CAP], a1[CAP], exe1[CAP];
+    snprintf(o1_c, sizeof(o1_c), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\add.c.o", wt1);
+    snprintf(o1_cpp, sizeof(o1_cpp), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\mul.cpp.o", wt1);
+    snprintf(o1_use, sizeof(o1_use), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\use_pch.cpp.o", wt1);
+    snprintf(a1, sizeof(a1), "%s\\build\\sb-linux-x64-debug\\libmathlib.a", wt1);
+    snprintf(exe1, sizeof(exe1), "%s\\build\\sb-linux-x64-debug\\elfapp", wt1);
+    CHECK(has_elf_magic(o1_c));
+    CHECK(has_elf_magic(o1_cpp));
+    CHECK(has_elf_magic(o1_use));
+    CHECK(has_elf_magic(exe1));
+    Vec<char> ar = {};
+    CHECK(file_read(a1, &ar) && ar.count >= 8 && memcmp(ar.data, "!<thin>\n", 8) == 0);
+    vec_free(&ar);
+    // Verify ELF e_type == ET_EXEC (2) and e_machine == EM_X86_64 (62).
+    Vec<char> exeb = {};
+    CHECK(file_read(exe1, &exeb) && exeb.count >= 64 && (u8)exeb.data[16] == 2 && (u8)exeb.data[17] == 0 &&
+          (u8)exeb.data[18] == 62 && (u8)exeb.data[19] == 0);
+    vec_free(&exeb);
+
+    // Verify cache stats after wt1: 4 misses (add.c, mul.cpp, use_pch.cpp, start.c), 0 hits (PCH create is passthrough).
+    Store st;
+    char st_err[256] = "";
+    CHECKF(store_open(&st, cache, st_err, sizeof(st_err)), "%s", st_err);
+    Stats s1 = {};
+    CHECK(store_stats(&st, &s1));
+    CHECKF(s1.count[EV_MISS] == 4 && s1.count[EV_HIT] == 0, "wt1 stats: hits=%llu misses=%llu",
+           (unsigned long long)s1.count[EV_HIT], (unsigned long long)s1.count[EV_MISS]);
+
+    // Build wt2: every C and PCH-using C++ TU must hit the cache populated by wt1, and link elfapp!
+    CHECK(run_sb(wt2, "build -t linux-x64") == 0);
+    Stats s2 = {};
+    CHECK(store_stats(&st, &s2));
+    CHECKF(s2.count[EV_HIT] == 4 && s2.count[EV_MISS] == 4, "wt2 stats: hits=%llu misses=%llu",
+           (unsigned long long)s2.count[EV_HIT], (unsigned long long)s2.count[EV_MISS]);
+
+    // ELF .o files from wt1 and wt2 must be byte-identical; wt2 elfapp is also valid ELF64.
+    char o2_c[CAP], o2_cpp[CAP], o2_use[CAP], exe2[CAP];
+    snprintf(o2_c, sizeof(o2_c), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\add.c.o", wt2);
+    snprintf(o2_cpp, sizeof(o2_cpp), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\mul.cpp.o", wt2);
+    snprintf(o2_use, sizeof(o2_use), "%s\\build\\sb-linux-x64-debug\\obj\\mathlib\\src\\use_pch.cpp.o", wt2);
+    snprintf(exe2, sizeof(exe2), "%s\\build\\sb-linux-x64-debug\\elfapp", wt2);
+    CHECK(files_identical(o1_c, o2_c));
+    CHECK(files_identical(o1_cpp, o2_cpp));
+    CHECK(files_identical(o1_use, o2_use));
+    CHECK(has_elf_magic(exe2));
+
+    // Incremental no-op rebuild succeeds without extra compiles.
+    CHECK(run_sb(wt2, "build -t linux-x64") == 0);
+    Stats s_noop = {};
+    CHECK(store_stats(&st, &s_noop));
+    CHECK(s_noop.count[EV_HIT] == 4 && s_noop.count[EV_MISS] == 4);
+
+    // Standalone `simpbuild cc clang --target=x86_64-linux-gnu ...` miss then hit.
+    char cc_args[CAP * 2];
+    snprintf(cc_args, sizeof(cc_args),
+             "cc \"%s\" --target=x86_64-linux-gnu -ffreestanding -O2 -g -c -o cc_test.o src/add.c", clang);
+    CHECK(run_sb(wt1, cc_args) == 0);
+    Stats s3 = {};
+    CHECK(store_stats(&st, &s3));
+    CHECKF(s3.count[EV_MISS] == 5 && s3.count[EV_HIT] == 4, "cc miss stats: hits=%llu misses=%llu",
+           (unsigned long long)s3.count[EV_HIT], (unsigned long long)s3.count[EV_MISS]);
+    CHECK(run_sb(wt2, cc_args) == 0);
+    Stats s4 = {};
+    CHECK(store_stats(&st, &s4));
+    CHECKF(s4.count[EV_HIT] == 5 && s4.count[EV_MISS] == 5, "cc hit stats: hits=%llu misses=%llu",
+           (unsigned long long)s4.count[EV_HIT], (unsigned long long)s4.count[EV_MISS]);
+}

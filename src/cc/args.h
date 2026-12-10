@@ -8,30 +8,38 @@
 namespace sb {
 
 enum CcLang : u8 { LANG_C, LANG_CXX };
+enum CcFlavor : u8 {
+    CC_CL,                      // clang-cl (MSVC-style driver)
+    CC_GNU,                     // clang / clang++ (GNU-style driver, e.g. Linux cross-compilation)
+};
 enum CcPch : u8 {
     PCH_NONE,
-    PCH_CREATE,                 // /Yc[hdr] + /Fp: not cacheable, but src_index / obj / depfile are filled like a
-                                // cacheable command's (the driver compiles it and writes the PCH key, DESIGN.md §9.2)
-    PCH_USE,                    // /Yu[hdr] + /Fp: cacheable (the driver adds the PCH key to key1)
+    PCH_CREATE,                 // /Yc[hdr] + /Fp (or GNU -x c++-header -o <pch>): not cacheable, but src_index /
+                                // obj / depfile are filled like a cacheable command's (compiles and writes .sbkey)
+    PCH_USE,                    // /Yu[hdr] + /Fp (or GNU -include-pch <pch>): cacheable (adds PCH key to key1)
 };
 
 struct CcArgs {
     Vec<char*> argv;            // expanded (response files inlined); argv[0] = the compiler as given. Owned (malloc).
     Vec<u8> skip;               // per argv index: 1 = output / dependency argument (see cc_hash_args, cc_run_cmdline)
+    u8 flavor;                  // CcFlavor
     bool cacheable;
     char why[160];              // passthrough reason when !cacheable ("no -c", "/Y- (PCH)", "2 sources", ...)
     i32 src_index;              // argv index of the one source; -1 when !cacheable (unless PCH_CREATE)
     u8 lang;                    // CcLang: /Tc /TC -x c / .c = C; /Tp /TP -x c++ / anything else = C++
-    char obj[PATH_CAP];         // object output as given: /Fo<x>, /Fo: <x>, -o <x>, else derived "<stem>.obj";
-                                // a /Fo naming a directory (trailing separator) gets "<stem>.obj" appended
+    char obj[PATH_CAP];         // object output as given: /Fo<x>, /Fo: <x>, -o <x>, else derived "<stem>.obj" / ".o";
+                                // CL /Fo naming a directory (trailing separator) gets "<stem>.obj" appended
     char depfile[PATH_CAP];     // -MF value ("" = the caller asked for no depfile)
     char dep_target[PATH_CAP];  // -MT / -MQ value ("" = none given)
     bool dep_quote;             // true when -MQ was given (escape $, #, spaces in depfile target)
     bool show_includes;         // /showIncludes given (left in the run command; its output is replayed verbatim)
     bool has_time_macro_define; // a -D / /D define mentions __DATE__ / __TIME__ / __TIMESTAMP__
-    u8 pch;                     // CcPch. /Yc /Yu /Fp stay in the run command and in the key (as path options)
-    char pch_path[PATH_CAP];    // PCH_CREATE / PCH_USE: the .pch as clang-cl names it: the last /Fp<x> / /Fp:<x> /
-                                // /Fp: <x> value, ".pch" appended when its file name has no extension; else ""
+    u8 pch;                     // CcPch. /Yc /Yu /Fp or -include-pch stay in the run command and in the key
+    char pch_path[PATH_CAP];    // PCH_CREATE / PCH_USE: the .pch path as named by the compiler
+    char target[128];           // CC_GNU: --target / -target value (for toolchain fingerprint)
+    char sysroot[PATH_CAP];     // CC_GNU: --sysroot / -isysroot value (for toolchain fingerprint)
+    char stdlib[64];            // CC_GNU: -stdlib value (for toolchain fingerprint)
+    char gcc_toolchain[PATH_CAP]; // CC_GNU: --gcc-toolchain / -gcc-toolchain value
 };
 
 // Parses argv[0..argc) (argv[0] = compiler). `@file` response files are expanded (path relative to cwd; UTF-8 or
@@ -80,6 +88,19 @@ struct CcKeyEnv {
     Vec<char> val;
 };
 
+struct TcCacheEntry {
+    char arg0[PATH_CAP];
+    char cwd[PATH_CAP];
+    u8 gnu;
+    u8 lang;
+    char target[128];
+    char sysroot[PATH_CAP];
+    char stdlib[64];
+    char gcc_toolchain[PATH_CAP];
+    char compiler[PATH_CAP];
+    Digest digest;
+};
+
 struct CcShared {
     Store store;
     bool store_ok;
@@ -96,11 +117,7 @@ struct CcShared {
     IdCtx ids;                          // thread-safe shared file identities
 
     void* tc_lock;                      // SRWLOCK protecting cached toolchain lookup
-    char tc_arg0[PATH_CAP];
-    char tc_cwd[PATH_CAP];
-    char tc_compiler[PATH_CAP];
-    Digest tc_digest;
-    bool tc_cached;
+    Vec<TcCacheEntry> tc_cache;
 
     void* log_lock;                     // SRWLOCK protecting batched event log lines
     Vec<char> log_buf;

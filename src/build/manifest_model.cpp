@@ -75,6 +75,14 @@ static bool expand_str(Mf* m, u32 line, const char* s, Vec<char>* b, u32 depth) 
             if (!append_fwd(m, line, b, m->config)) return false;
         } else if (is("dir")) {
             if (!append_fwd(m, line, b, m->files.data[m->lines.data[line].file].dir)) return false;
+        } else if (is("target")) {
+            if (!append_fwd(m, line, b, m->target_triple)) return false;
+        } else if (is("os")) {
+            if (!append_fwd(m, line, b, m->target_os)) return false;
+        } else if (is("arch")) {
+            if (!append_fwd(m, line, b, m->target_arch)) return false;
+        } else if (is("sysroot")) {
+            if (!append_fwd(m, line, b, m->sysroot)) return false;
         } else if (n > 4 && memcmp(name, "out:", 4) == 0) {
             char tn[256];
             if (n - 4 >= sizeof(tn)) return mf_fail(m, line, "unknown target in $(%.*s)", (int)n, name);
@@ -225,9 +233,16 @@ static bool out_path(Mf* m, u32 ti, u32 line) {
         }
         t = &m->targets.data[ti];
         t->out_name = name;
-        const char* ext = t->kind == TK_LIB ? ".lib" : t->kind == TK_EXE ? ".exe" : ".dll";
-        if (snprintf(path, sizeof(path), "%s\\%s%s", m->build, name, ext) >= (int)sizeof(path))
-            return mf_fail(m, t->decl, "path too long: %s", name);
+        if (m->target_is_linux) {
+            const int kn = t->kind == TK_LIB ? snprintf(path, sizeof(path), "%s\\lib%s.a", m->build, name)
+                         : t->kind == TK_DLL ? snprintf(path, sizeof(path), "%s\\lib%s.so", m->build, name)
+                                             : snprintf(path, sizeof(path), "%s\\%s", m->build, name);
+            if (kn < 0 || (u32)kn >= sizeof(path)) return mf_fail(m, t->decl, "path too long: %s", name);
+        } else {
+            const char* ext = t->kind == TK_LIB ? ".lib" : t->kind == TK_EXE ? ".exe" : ".dll";
+            if (snprintf(path, sizeof(path), "%s\\%s%s", m->build, name, ext) >= (int)sizeof(path))
+                return mf_fail(m, t->decl, "path too long: %s", name);
+        }
     }
     t->out_path = mf_strdup(m, path);
     if (!t->out_path) return mf_fail(m, line, "out of memory");
@@ -354,7 +369,7 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
                     ok = mf_fail(m, p.line, "empty syslib name");
                     break;
                 }
-                if (!(n > 4 && str_ieq(s + n - 4, ".lib"))) {
+                if (!m->target_is_linux && !(n > 4 && str_ieq(s + n - 4, ".lib"))) {
                     char lib[256];
                     if (snprintf(lib, sizeof(lib), "%s.lib", s) >= (int)sizeof(lib)) {
                         ok = mf_fail(m, p.line, "syslib name too long: %s", s);

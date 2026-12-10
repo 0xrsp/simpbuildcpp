@@ -198,13 +198,17 @@ files), lowered to a graph of commands, executed with its own dependency log. Co
 ### 10.1 Command line
 
 ```
-simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|release] [-j N] [-k] [-v] [-n]
-                [--no-cache] [--clean] [--compdb] [targets...]
+simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|release] [-t|--target <target>]
+                [--sysroot <dir>] [-j N] [-k] [-v] [-n] [--no-cache] [--clean] [--compdb] [targets...]
 ```
 - Targets: manifest target names, or output paths (relative to the cwd). `-n` prints what would run.
 - `--clean` deletes every edge output (+ depfiles, rsp files) and the log, then stops.
 - `-f` default `simpbuild.sb` in the cwd. `-S` default: the manifest's directory (lets manifests live outside the
-  project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`.
+  project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`
+  for native Windows, or `<source>\build\sb-<target>-<config>` when cross-compiling.
+- `-t` / `--target`: target platform (default `windows-x64`; Linux aliases `linux`, `linux-x64`, `linux-x64-musl`,
+  `linux-arm64`, `linux-arm64-musl`, or any `*-linux-*` LLVM triple). `--sysroot` (or env `SIMPBUILD_SYSROOT`):
+  Linux sysroot directory passed as `--sysroot=<dir>` to `clang` / `clang++`.
 - `-j` default `slots_count()` (max(1, logical cores − 2) unless `SIMPBUILD_JOBS` is set). `-k` keep going after failures.
 - `--no-cache`: compile edges run clang-cl directly (still through `simpbuild run` for slots) — for benchmarks.
 - Always writes `<build dir>\compile_commands.json` (when changed). `--compdb` writes it and stops.
@@ -224,11 +228,16 @@ Blank and comment lines don't end a block.
 
 `$(...)` is expanded in every token (paths come out with forward slashes): `$(root)` source root, `$(build)` build
 dir, `$(config)`, `$(dir)` directory of the manifest file holding the token (for a variable: holding its `set` /
-`default`), `$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a
+`default`), `$(target)` resolved LLVM target triple, `$(os)` (`windows` / `linux`), `$(arch)` (`x64` / `arm64` / ...),
+`$(sysroot)` sysroot directory (or empty), `$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a
 variable, `$$` a `$`. A whole unquoted `$(var)` token gives one value per value of the variable; inside a longer token
 the values are joined with spaces. Expansion happens after every manifest is read, so the last `set` of a name wins
 everywhere, falling back to the last `default` when no `set` exists (`import` and `require` lines are expanded when
 read: variables set so far, no `$(out:...)`).
+
+Conditional prefix: `when <cond>` (optional `!` negation; matches `windows`, `linux`, `x64`, `arm64`, `msvc`, `gnu`,
+`musl`, target aliases like `linux-x64`, or the full triple) may prefix any top-level statement (including a block,
+skipping its body when inactive) or any property line inside a block (`when <cond> [public] <prop> ...`).
 
 Top-level statements:
 ```
@@ -327,7 +336,25 @@ are equal, debug and release):
 - Descriptions: `CC src/app/main.cpp`, `PCH <target>`, `RC src/app/gui.rc`, `LIB imgui.lib`, `LINK sane-term.exe`
   (paths relative to the root, forward slashes). `g->defaults` = every exe / dll / lib output and every command
   output; `target_names` / `target_nodes` = every target but flag sets, with its output (a command: its first `out`).
-- Tools are found next to clang-cl (PATH): clang-cl, lld-link, llvm-lib, llvm-rc.
+- Tools are found next to clang-cl (PATH): clang-cl, lld-link, llvm-lib, llvm-rc (and clang, clang++, llvm-ar, ld.lld
+  for Linux cross-compilation).
+- Linux ELF cross-compilation (`-t linux-x64` / `x86_64-linux-gnu` / `aarch64-linux-gnu` / `*-linux-musl` + optional
+  `--sysroot <dir>`):
+  - Outputs: `lib<name>.a` (static lib), `lib<name>.so` (shared lib, compiled with `-fPIC` and linked with `-shared`),
+    `<name>` (no extension for `exe`), `obj\<target>\<rel>.o` objects. `.rc` files are rejected unless guarded with
+    `when windows`.
+  - Compile: `clang.exe` (C) / `clang++.exe` (C++) with `--target=<triple>`, optional `--sysroot=<dir>`, `-x c|c++`,
+    `-O0 -g` (debug) / `-O2 -DNDEBUG` (release), `-std=c<N>|c++<N>`, `-isystem`, `-MD -MT <obj> -MF <obj>.d -o <obj> -c`.
+    PCH: `gen\<target>\pch.h` compiled with `-x c++-header -o obj\<target>\<target>.pch`, consumed via `-include-pch`.
+  - Archive: `llvm-ar rcsD [--thin] --rsp-quoting=windows <out> @<rsp>` (prior archive deleted before running so removed
+    objects never linger).
+  - Link: `clang.exe` (pure-C) or `clang++.exe` (any C++ TU in target or linked static libs) with `--target=<triple>`,
+    optional `--sysroot=<dir>`, `-fuse-ld=lld --rsp-quoting=windows [-shared] -o <out> @<rsp> [-Wl,-rpath,$ORIGIN]
+    <ldflags> <libs> <-l<syslib>>` (no Windows default syslibs).
+  - `simpbuild cc` detects GNU-driver `clang` / `clang++` from `argv[0]`, parses unwrapped `-MD`/`-MF`/`-MT`/`-MQ`,
+    `-o`, `-x`, `-isystem`, `-include-pch`, `--target`, `--sysroot`, `-stdlib`, `--gcc-toolchain`, fingerprints the
+    target-specific `-###` include search dirs, and emits `-ffile-prefix-map` + `-fdebug-compilation-dir=.` +
+    `-gno-record-gcc-switches` for byte-identical ELF `.o` files across worktrees.
 - Not reproduced from CMake (no effect): `/Fd` (clang-cl ignores it), `/version:0.0` (the default), `/implib:` on
   exes (nothing exported), rc preprocessing depfiles (`rcdeps` instead). Added: `/PDBSOURCEPATH` (§3).
 

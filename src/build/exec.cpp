@@ -1203,6 +1203,10 @@ void run_job(Exec* x, Job* j) {
     } else if (ed->depfile) {
         delete_path(ed->depfile, nullptr);      // a stale one must never be read as this run's
     }
+    // llvm-ar updates an existing archive in place; delete any prior archive so removed objects never linger.
+    if (ed->kind == EDGE_LIB && ed->outs.count > 0) {
+        delete_path(x->g->nodes.data[ed->outs.data[0]].path, nullptr);
+    }
 
     const u32 total_steps = 1 + ed->extra_cmds.count;
     for (u32 step = first_run_step; step < total_steps; step++) {

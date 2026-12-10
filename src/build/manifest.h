@@ -8,9 +8,11 @@ namespace sb {
 struct ManifestOpts {
     const char* file;           // the top manifest (absolute)
     const char* source_root;    // -S (absolute); null = the manifest's directory
-    const char* build_dir;      // -B (absolute); null = <source root>\build\sb-<config>
+    const char* build_dir;      // -B (absolute); null = <source root>\build\sb-[<target>-]<config>
     const char* config;         // "debug" / "release" / a manifest-defined one
-    const char* clang_cl;       // absolute path of clang-cl.exe; lld-link / llvm-lib / llvm-rc are taken next to it
+    const char* clang_cl;       // absolute path of clang-cl.exe (or clang.exe); sibling LLVM tools come from its dir
+    const char* target;         // null / "" = native windows-x64; else e.g. "linux-x64", "x86_64-linux-gnu"
+    const char* sysroot;        // optional Linux sysroot dir (absolute); null = none
 };
 
 // Reads the manifest and builds the whole graph into *g (graph_init'ed by the caller). False with a message

@@ -179,7 +179,10 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
             if (!l) return fail_phys(m, file, lineno, "out of memory");
             *l = {file, lineno, first, n, 0};
             cur = (i32)m->lines.count - 1;
-            in_block = is_block_keyword(m->toks.data[first].s) && !m->toks.data[first].quoted;
+            const bool kw0 = !m->toks.data[first].quoted && is_block_keyword(m->toks.data[first].s);
+            const bool kw_when = !m->toks.data[first].quoted && !strcmp(m->toks.data[first].s, "when") && n >= 3 &&
+                                 !m->toks.data[first + 2].quoted && is_block_keyword(m->toks.data[first + 2].s);
+            in_block = kw0 || kw_when;
             prop_indent = 0;
             continue;
         }
@@ -199,6 +202,156 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
 }
 
 // ---- statements ----------------------------------------------------------------------------------------------------
+
+static bool resolve_target_fields(const char* raw, char* slug, u32 scap, char* triple, u32 tcap, char* os, u32 ocap,
+                                  char* arch, u32 acap, char* abi, u32 abicap, bool* is_linux) {
+    if (!raw || !*raw) {
+        str_copy(slug, scap, "windows-x64");
+        str_copy(triple, tcap, "x86_64-pc-windows-msvc");
+        str_copy(os, ocap, "windows");
+        str_copy(arch, acap, "x64");
+        str_copy(abi, abicap, "msvc");
+        *is_linux = false;
+        return true;
+    }
+    const u32 len = (u32)strlen(raw);
+    if (len >= 120 || raw[0] == '.' || raw[0] == '-' || raw[len - 1] == '.' || raw[len - 1] == '-') return false;
+    char low[128];
+    for (u32 i = 0; i < len; i++) {
+        char c = raw[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.'))
+            return false;
+        if (c == '.' && i + 1 < len && raw[i + 1] == '.') return false;
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    low[len] = 0;
+    if (path_is_reserved_name(low)) return false;
+
+    if (!strcmp(low, "windows") || !strcmp(low, "windows-x64") || !strcmp(low, "win64") ||
+        !strcmp(low, "x86_64-pc-windows-msvc") || !strcmp(low, "x86_64-windows-msvc")) {
+        str_copy(slug, scap, "windows-x64");
+        str_copy(triple, tcap, "x86_64-pc-windows-msvc");
+        str_copy(os, ocap, "windows");
+        str_copy(arch, acap, "x64");
+        str_copy(abi, abicap, "msvc");
+        *is_linux = false;
+        return true;
+    }
+    if (!strcmp(low, "linux") || !strcmp(low, "linux-x64") || !strcmp(low, "x86_64-linux-gnu")) {
+        str_copy(slug, scap, low);
+        str_copy(triple, tcap, "x86_64-linux-gnu");
+        str_copy(os, ocap, "linux");
+        str_copy(arch, acap, "x64");
+        str_copy(abi, abicap, "gnu");
+        *is_linux = true;
+        return true;
+    }
+    if (!strcmp(low, "linux-x64-musl") || !strcmp(low, "x86_64-linux-musl")) {
+        str_copy(slug, scap, low);
+        str_copy(triple, tcap, "x86_64-linux-musl");
+        str_copy(os, ocap, "linux");
+        str_copy(arch, acap, "x64");
+        str_copy(abi, abicap, "musl");
+        *is_linux = true;
+        return true;
+    }
+    if (!strcmp(low, "linux-arm64") || !strcmp(low, "aarch64-linux-gnu")) {
+        str_copy(slug, scap, low);
+        str_copy(triple, tcap, "aarch64-linux-gnu");
+        str_copy(os, ocap, "linux");
+        str_copy(arch, acap, "arm64");
+        str_copy(abi, abicap, "gnu");
+        *is_linux = true;
+        return true;
+    }
+    if (!strcmp(low, "linux-arm64-musl") || !strcmp(low, "aarch64-linux-musl")) {
+        str_copy(slug, scap, low);
+        str_copy(triple, tcap, "aarch64-linux-musl");
+        str_copy(os, ocap, "linux");
+        str_copy(arch, acap, "arm64");
+        str_copy(abi, abicap, "musl");
+        *is_linux = true;
+        return true;
+    }
+    const char* lin = strstr(low, "-linux");
+    if (lin && lin > low && (lin[6] == 0 || lin[6] == '-')) {
+        const char* dash = strchr(low, '-');
+        char raw_arch[32] = "";
+        if (dash && (u32)(dash - low) < sizeof(raw_arch)) {
+            memcpy(raw_arch, low, (size_t)(dash - low));
+            raw_arch[dash - low] = 0;
+        }
+        const char* mapped_arch = raw_arch;
+        if (!strcmp(raw_arch, "x86_64") || !strcmp(raw_arch, "amd64")) mapped_arch = "x64";
+        else if (!strcmp(raw_arch, "aarch64") || !strcmp(raw_arch, "arm64")) mapped_arch = "arm64";
+        const char* mapped_abi = "";
+        if (strstr(lin, "musl")) mapped_abi = "musl";
+        else if (strstr(lin, "gnu")) mapped_abi = "gnu";
+        str_copy(slug, scap, low);
+        str_copy(triple, tcap, low);
+        str_copy(os, ocap, "linux");
+        str_copy(arch, acap, mapped_arch);
+        str_copy(abi, abicap, mapped_abi);
+        *is_linux = true;
+        return true;
+    }
+    return false;
+}
+
+bool mf_init_target(Mf* m, const char* raw_target) {
+    if (!resolve_target_fields(raw_target, m->target_slug, sizeof(m->target_slug), m->target_triple,
+                               sizeof(m->target_triple), m->target_os, sizeof(m->target_os), m->target_arch,
+                               sizeof(m->target_arch), m->target_abi, sizeof(m->target_abi), &m->target_is_linux)) {
+        return mf_fail_plain(m,
+                             "unsupported target '%s' (expected windows-x64, linux-x64, linux-x64-musl, linux-arm64, "
+                             "linux-arm64-musl, or a *-linux-* triple)",
+                             raw_target ? raw_target : "");
+    }
+    return true;
+}
+
+bool mf_eval_when(const Mf* m, const char* cond, bool* valid) {
+    *valid = false;
+    if (!cond || !*cond) return false;
+    bool neg = false;
+    if (cond[0] == '!') {
+        neg = true;
+        cond++;
+        if (!*cond) return false;
+    }
+    const u32 len = (u32)strlen(cond);
+    if (len >= 120) return false;
+    char low[128];
+    for (u32 i = 0; i < len; i++) {
+        char c = cond[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.'))
+            return false;
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    low[len] = 0;
+    *valid = true;
+
+    bool match = false;
+    if (!strcmp(low, m->target_os) || !strcmp(low, m->target_arch) ||
+        (m->target_abi[0] && !strcmp(low, m->target_abi)) || !strcmp(low, m->target_triple) ||
+        !strcmp(low, m->target_slug)) {
+        match = true;
+    } else if ((!strcmp(low, "x86_64") || !strcmp(low, "amd64")) && !strcmp(m->target_arch, "x64")) {
+        match = true;
+    } else if (!strcmp(low, "aarch64") && !strcmp(m->target_arch, "arm64")) {
+        match = true;
+    } else {
+        char sl[128], tr[128], os[32], ar[32], ab[32];
+        bool is_lin = false;
+        if (resolve_target_fields(low, sl, sizeof(sl), tr, sizeof(tr), os, sizeof(os), ar, sizeof(ar), ab, sizeof(ab),
+                                  &is_lin)) {
+            match = !strcmp(tr, m->target_triple);
+        }
+    }
+    return neg ? !match : match;
+}
 
 bool mf_valid_name(const char* s) {
     if (!s || !*s) return false;
@@ -259,11 +412,11 @@ static const char* kind_text(u8 k) {
     }
 }
 
-static bool parse_import(Mf* m, u32 li) {
+static bool parse_import(Mf* m, u32 li, u32 stmt_tok, u32 stmt_ntok) {
     const MLine* l = &m->lines.data[li];
     Vec<const char*> v = {};
     m->in_import = true;
-    bool ok = mf_expand(m, li, l->tok + 1, l->ntok - 1, &v);
+    bool ok = mf_expand(m, li, stmt_tok + 1, stmt_ntok - 1, &v);
     m->in_import = false;
     if (!ok) {
         vec_free(&v);
@@ -315,14 +468,14 @@ static i32 find_pkg(const Mf* m, const char* name) {
 }
 
 // `require <name> <dir>`: the name (a literal) and the package's absolute dir (relative to the file's base dir).
-static bool require_args(Mf* m, u32 li, const char** name, char* dir) {
+static bool require_args(Mf* m, u32 li, u32 stmt_tok, u32 stmt_ntok, const char** name, char* dir) {
     const MLine* l = &m->lines.data[li];
-    if (l->ntok != 3 || m->toks.data[l->tok + 1].quoted || !mf_valid_name(m->toks.data[l->tok + 1].s))
+    if (stmt_ntok != 3 || m->toks.data[stmt_tok + 1].quoted || !mf_valid_name(m->toks.data[stmt_tok + 1].s))
         return mf_fail(m, li, "usage: require <name> <dir>   (loads <dir>/<name>.sb)");
-    *name = m->toks.data[l->tok + 1].s;
+    *name = m->toks.data[stmt_tok + 1].s;
     Vec<const char*> v = {};
     m->in_import = true;
-    bool ok = mf_expand(m, li, l->tok + 2, 1, &v);
+    bool ok = mf_expand(m, li, stmt_tok + 2, 1, &v);
     m->in_import = false;
     if (ok && v.count != 1) ok = mf_fail(m, li, "require: one dir expected");
     if (ok) {
@@ -347,10 +500,21 @@ static bool require_args(Mf* m, u32 li, const char** name, char* dir) {
 static bool register_requires(Mf* m, u32 file, u32 from, u32 to) {
     for (u32 li = from; li < to; li++) {
         const MLine* l = &m->lines.data[li];
-        if (l->is_prop || strcmp(m->toks.data[l->tok].s, "require") || m->toks.data[l->tok].quoted) continue;
+        if (l->is_prop) continue;
+        u32 stmt_tok = l->tok;
+        u32 stmt_ntok = l->ntok;
+        if (!m->toks.data[stmt_tok].quoted && !strcmp(m->toks.data[stmt_tok].s, "when")) {
+            if (stmt_ntok < 3 || m->toks.data[stmt_tok + 1].quoted) continue;
+            bool valid = false;
+            const bool active = mf_eval_when(m, m->toks.data[stmt_tok + 1].s, &valid);
+            if (!valid || !active) continue;
+            stmt_tok += 2;
+            stmt_ntok -= 2;
+        }
+        if (strcmp(m->toks.data[stmt_tok].s, "require") || m->toks.data[stmt_tok].quoted) continue;
         const char* name;
         char dir[PATH_CAP];
-        if (!require_args(m, li, &name, dir)) return false;
+        if (!require_args(m, li, stmt_tok, stmt_ntok, &name, dir)) return false;
         const i32 k = find_pkg(m, name);
         if (k >= 0) {
             const Pkg* p = &m->pkgs.data[k];
@@ -373,10 +537,10 @@ static bool register_requires(Mf* m, u32 file, u32 from, u32 to) {
 }
 
 // A `require` statement: loads the package (once, from its registered dir).
-static bool parse_require(Mf* m, u32 li) {
+static bool parse_require(Mf* m, u32 li, u32 stmt_tok, u32 stmt_ntok) {
     const char* name;
     char dir[PATH_CAP];
-    if (!require_args(m, li, &name, dir)) return false;
+    if (!require_args(m, li, stmt_tok, stmt_ntok, &name, dir)) return false;
     const i32 k = find_pkg(m, name);
     if (k < 0) return mf_fail(m, li, "package '%s' isn't registered", name);     // can't happen
     if (m->pkgs.data[k].loaded) return true;
@@ -410,13 +574,25 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
     Target* blk = nullptr;      // re-fetched by index: imports grow m->targets
     i32 blk_idx = -1;
     bool blk_is_config = false;
+    bool blk_skip = false;
     for (u32 li = from; li < to; li++) {
         const MLine l = m->lines.data[li];
         const char* kw = m->toks.data[l.tok].s;
         if (l.is_prop) {
+            if (blk_skip) continue;
             if (blk_idx < 0) return mf_fail(m, li, "property line outside a block");
             blk = blk_is_config ? &m->configs.data[blk_idx] : &m->targets.data[blk_idx];
             u32 at = l.tok;
+            if (!strcmp(kw, "when") && !m->toks.data[at].quoted) {
+                if (at + 2 >= l.tok + l.ntok || m->toks.data[at + 1].quoted)
+                    return mf_fail(m, li, "usage: when <target|os|arch> [public] <property> ...");
+                bool valid = false;
+                const bool active = mf_eval_when(m, m->toks.data[at + 1].s, &valid);
+                if (!valid) return mf_fail(m, li, "bad `when` condition '%s'", m->toks.data[at + 1].s);
+                if (!active) continue;
+                at += 2;
+                kw = m->toks.data[at].s;
+            }
             u8 pub = 0;
             if (!strcmp(kw, "public") && !m->toks.data[at].quoted) {
                 pub = 1;
@@ -442,9 +618,28 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             continue;
         }
         blk_idx = -1;
-        if (m->toks.data[l.tok].quoted) return mf_fail(m, li, "unknown statement '%s'", kw);
-        const u32 nargs = l.ntok - 1;
-        const MTok* a = &m->toks.data[l.tok + 1];
+        blk_skip = false;
+        u32 stmt_tok = l.tok;
+        u32 stmt_ntok = l.ntok;
+        if (m->toks.data[stmt_tok].quoted) return mf_fail(m, li, "unknown statement '%s'", kw);
+        if (!strcmp(kw, "when")) {
+            if (stmt_ntok < 3 || m->toks.data[stmt_tok + 1].quoted)
+                return mf_fail(m, li, "usage: when <target|os|arch> <statement ...>");
+            bool valid = false;
+            const bool active = mf_eval_when(m, m->toks.data[stmt_tok + 1].s, &valid);
+            if (!valid) return mf_fail(m, li, "bad `when` condition '%s'", m->toks.data[stmt_tok + 1].s);
+            if (!active) {
+                if (!m->toks.data[stmt_tok + 2].quoted && is_block_keyword(m->toks.data[stmt_tok + 2].s))
+                    blk_skip = true;
+                continue;
+            }
+            stmt_tok += 2;
+            stmt_ntok -= 2;
+            kw = m->toks.data[stmt_tok].s;
+            if (m->toks.data[stmt_tok].quoted) return mf_fail(m, li, "unknown statement '%s'", kw);
+        }
+        const u32 nargs = stmt_ntok - 1;
+        const MTok* a = &m->toks.data[stmt_tok + 1];
         if (!strcmp(kw, "project")) {
             if (nargs != 1) return mf_fail(m, li, "usage: project <name>");
         } else if (!strcmp(kw, "set") || !strcmp(kw, "default")) {
@@ -452,11 +647,12 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             const char* name = a[0].s;
             if (!mf_valid_name(name) || strchr(name, ':'))
                 return mf_fail(m, li, "bad variable name '%s'", name);
-            if (!strcmp(name, "root") || !strcmp(name, "build") || !strcmp(name, "config") || !strcmp(name, "dir"))
+            if (!strcmp(name, "root") || !strcmp(name, "build") || !strcmp(name, "config") || !strcmp(name, "dir") ||
+                !strcmp(name, "target") || !strcmp(name, "os") || !strcmp(name, "arch") || !strcmp(name, "sysroot"))
                 return mf_fail(m, li, "$(%s) is built in", name);
             Var* v = vec_push(&m->vars);
             if (!v) return mf_fail(m, li, "out of memory");
-            *v = {name, li, l.tok + 2, nargs - 1, (u8)(kw[0] == 'd')};
+            *v = {name, li, stmt_tok + 2, nargs - 1, (u8)(kw[0] == 'd')};
         } else if (!strcmp(kw, "cstd") || !strcmp(kw, "cxxstd")) {
             const bool c = kw[1] == 's';
             if (m->files.data[l.file].pkg)
@@ -469,9 +665,9 @@ static bool parse_statements(Mf* m, u32 from, u32 to) {
             if (!ok) return mf_fail(m, li, "%s %s isn't supported (%s)", kw, s, c ? "11, 17" : "17, 20, 23");
             (c ? m->cstd : m->cxxstd) = val;
         } else if (!strcmp(kw, "import")) {
-            if (!parse_import(m, li)) return false;
+            if (!parse_import(m, li, stmt_tok, stmt_ntok)) return false;
         } else if (!strcmp(kw, "require")) {
-            if (!parse_require(m, li)) return false;
+            if (!parse_require(m, li, stmt_tok, stmt_ntok)) return false;
         } else if (!strcmp(kw, "config")) {
             if (nargs != 1 || !mf_valid_name(a[0].s)) return mf_fail(m, li, "usage: config <name>");
             i32 found = -1;

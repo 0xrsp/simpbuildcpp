@@ -181,8 +181,30 @@ struct TcLock {
 }   // namespace
 
 bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* out, char* err, u32 cap) {
+    return toolchain_fingerprint_ex(store_dir, compiler, nullptr, out, err, cap);
+}
+
+static bool append_opt_flag(Vec<char>* cmd, const char* prefix, const char* val) {
+    if (!val || !val[0]) return true;
+    char buf[PATH_CAP + 64];
+    int n = snprintf(buf, sizeof(buf), "%s%s", prefix, val);
+    if (n < 0 || (u32)n >= sizeof(buf)) return false;
+    const u32 before = cmd->count;
+    cmdline_arg(cmd, buf);
+    return cmd->data != nullptr && cmd->count > before;
+}
+
+bool toolchain_fingerprint_ex(const char* store_dir, const char* compiler, const ToolchainSpec* spec, Digest* out,
+                              char* err, u32 cap) {
     *out = {};
     if (cap) err[0] = 0;
+    const bool gnu = spec && spec->gnu;
+    const u8 lang = gnu ? spec->lang : 1;
+    const char* target = (gnu && spec->target) ? spec->target : "";
+    const char* sysroot = (gnu && spec->sysroot) ? spec->sysroot : "";
+    const char* stdlib = (gnu && spec->stdlib) ? spec->stdlib : "";
+    const char* gcc_tc = (gnu && spec->gcc_toolchain) ? spec->gcc_toolchain : "";
+
     u64 cm = 0, cs = 0;
     char lower[PATH_CAP];
     if (!compiler || strlen(compiler) >= sizeof(lower) || !file_stat(compiler, &cm, &cs)) {
@@ -194,11 +216,18 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
 
     Hasher kh;
     hasher_begin(&kh);
-    hasher_str(&kh, "simpbuild-tc-key");
+    hasher_str(&kh, gnu ? "simpbuild-tc-key-gnu" : "simpbuild-tc-key");
     hasher_u64(&kh, FORMAT_VERSION);
     hasher_str(&kh, lower);
     hasher_u64(&kh, cs);
     hasher_u64(&kh, cm);
+    if (gnu) {
+        hasher_u64(&kh, lang);
+        hasher_str(&kh, target);
+        hasher_str(&kh, sysroot);
+        hasher_str(&kh, stdlib);
+        hasher_str(&kh, gcc_tc);
+    }
     hash_env(&kh);
     const Digest key = hasher_end(&kh);
     if (digest_is_zero(key)) {
@@ -236,7 +265,17 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     // Ask the driver which system include dirs it uses (NUL: an input that exists, -### doesn't read it).
     Vec<char> cmd = {};
     cmdline_arg(&cmd, compiler);
-    const bool cmd_ok = cmd.count > 0 && vec_append_str(&cmd, " -### /c /TP NUL");
+    bool cmd_ok = cmd.count > 0;
+    if (gnu) {
+        cmd_ok = cmd_ok && vec_append_str(&cmd, " -###") &&
+                 append_opt_flag(&cmd, "--target=", target) &&
+                 append_opt_flag(&cmd, "--sysroot=", sysroot) &&
+                 append_opt_flag(&cmd, "-stdlib=", stdlib) &&
+                 append_opt_flag(&cmd, "--gcc-toolchain=", gcc_tc) &&
+                 vec_append_str(&cmd, lang == 0 ? " -x c -c NUL" : " -x c++ -c NUL");
+    } else {
+        cmd_ok = cmd_ok && vec_append_str(&cmd, " -### /c /TP NUL");
+    }
     if (!cmd_ok) {
         vec_free(&cmd);
         snprintf(err, cap, "out of memory");
@@ -255,7 +294,7 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
 
     Hasher fh;
     hasher_begin(&fh);
-    hasher_str(&fh, "simpbuild-tc");
+    hasher_str(&fh, gnu ? "simpbuild-tc-gnu" : "simpbuild-tc");
     hasher_digest(&fh, key);
     Vec<char> watch = {};
     bool bad = !vec_append(&watch, "", 0);
@@ -266,7 +305,7 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
     bool fits;
     while (next_token(&p, end, tok, sizeof(tok), &fits)) {
         const bool inc = !strcmp(prev, "-internal-isystem") || !strcmp(prev, "-internal-externc-isystem");
-        if (inc || !strcmp(prev, "-triple") || !strcmp(prev, "-resource-dir") ||
+        if (inc || !strcmp(prev, "-triple") || !strcmp(prev, "-resource-dir") || !strcmp(prev, "-isysroot") ||
             str_starts_with(tok, "-fms-compatibility-version=")) {
             if (!fits) bad = true;
             hasher_str(&fh, prev);
@@ -275,9 +314,11 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
         if (inc && fits) {
             ndirs++;
             // A new SDK / MSVC version appears next to the used one: watch the parent and the grandparent
-            // ("...\MSVC\14.52.37025\include" -> "...\MSVC\14.52.37025", "...\MSVC").
+            // ("...\MSVC\14.52.37025\include" -> "...\MSVC\14.52.37025", "...\MSVC"). For GNU sysroots, also watch
+            // the include dir itself when it exists.
             char d1[PATH_CAP], d2[PATH_CAP];
             path_normalize(tok);
+            if (gnu && dir_mtime(tok) != 0 && !add_watch_dir(&watch, tok)) bad = true;
             path_dir_of(d1, sizeof(d1), tok);
             path_dir_of(d2, sizeof(d2), d1);
             if (d1[0] && !add_watch_dir(&watch, d1)) bad = true;

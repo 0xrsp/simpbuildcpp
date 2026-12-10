@@ -246,14 +246,30 @@ bool resolve_compiler_path(const char* arg0, const char* cwd, char* out, u32 cap
 }
 
 bool resolve_toolchain(Cc* c, char* err, u32 cap) {
+    const bool gnu = c->args.flavor == CC_GNU;
+    const u8 lang = gnu ? c->args.lang : 1;
+    const char* target = gnu ? c->args.target : "";
+    const char* stdlib = gnu ? c->args.stdlib : "";
+    char sysroot_abs[PATH_CAP] = "";
+    char gcctc_abs[PATH_CAP] = "";
+    if (gnu && c->args.sysroot[0]) path_absolute(c->args.sysroot, c->cwd, sysroot_abs, sizeof(sysroot_abs));
+    if (gnu && c->args.gcc_toolchain[0]) path_absolute(c->args.gcc_toolchain, c->cwd, gcctc_abs, sizeof(gcctc_abs));
+    const char* sysroot = sysroot_abs[0] ? sysroot_abs : (gnu ? c->args.sysroot : "");
+    const char* gcctc = gcctc_abs[0] ? gcctc_abs : (gnu ? c->args.gcc_toolchain : "");
+
     if (c->shared) {
         CcShared* s = c->shared;
         AcquireSRWLockShared(srw(&s->tc_lock));
-        if (s->tc_cached && strcmp(s->tc_arg0, c->argv[0]) == 0 && strcmp(s->tc_cwd, c->cwd) == 0) {
-            str_copy(c->compiler, sizeof(c->compiler), s->tc_compiler);
-            c->toolchain = s->tc_digest;
-            ReleaseSRWLockShared(srw(&s->tc_lock));
-            return true;
+        for (u32 i = 0; i < s->tc_cache.count; i++) {
+            const TcCacheEntry& e = s->tc_cache.data[i];
+            if (e.gnu == (u8)gnu && e.lang == lang && strcmp(e.arg0, c->argv[0]) == 0 &&
+                strcmp(e.cwd, c->cwd) == 0 && strcmp(e.target, target) == 0 && strcmp(e.sysroot, sysroot) == 0 &&
+                strcmp(e.stdlib, stdlib) == 0 && strcmp(e.gcc_toolchain, gcctc) == 0) {
+                str_copy(c->compiler, sizeof(c->compiler), e.compiler);
+                c->toolchain = e.digest;
+                ReleaseSRWLockShared(srw(&s->tc_lock));
+                return true;
+            }
         }
         ReleaseSRWLockShared(srw(&s->tc_lock));
     }
@@ -263,7 +279,15 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
         return false;
     }
     char tc_err[512] = "";
-    if (!toolchain_fingerprint(c->store->dir, c->compiler, &c->toolchain, tc_err, sizeof(tc_err))) {
+    ToolchainSpec spec = {};
+    spec.gnu = gnu;
+    spec.lang = lang;
+    spec.target = target;
+    spec.sysroot = sysroot;
+    spec.stdlib = stdlib;
+    spec.gcc_toolchain = gcctc;
+    if (!toolchain_fingerprint_ex(c->store->dir, c->compiler, gnu ? &spec : nullptr, &c->toolchain, tc_err,
+                                  sizeof(tc_err))) {
         snprintf(err, cap, "toolchain fingerprint: %s", tc_err);
         return false;
     }
@@ -271,12 +295,31 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
     if (c->shared && strlen(c->argv[0]) < PATH_CAP) {
         CcShared* s = c->shared;
         AcquireSRWLockExclusive(srw(&s->tc_lock));
-        if (!s->tc_cached) {
-            str_copy(s->tc_arg0, sizeof(s->tc_arg0), c->argv[0]);
-            str_copy(s->tc_cwd, sizeof(s->tc_cwd), c->cwd);
-            str_copy(s->tc_compiler, sizeof(s->tc_compiler), c->compiler);
-            s->tc_digest = c->toolchain;
-            s->tc_cached = true;
+        bool exists = false;
+        for (u32 i = 0; i < s->tc_cache.count; i++) {
+            const TcCacheEntry& e = s->tc_cache.data[i];
+            if (e.gnu == (u8)gnu && e.lang == lang && strcmp(e.arg0, c->argv[0]) == 0 &&
+                strcmp(e.cwd, c->cwd) == 0 && strcmp(e.target, target) == 0 && strcmp(e.sysroot, sysroot) == 0 &&
+                strcmp(e.stdlib, stdlib) == 0 && strcmp(e.gcc_toolchain, gcctc) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && s->tc_cache.count < 16) {
+            TcCacheEntry* e = vec_push(&s->tc_cache);
+            if (e) {
+                *e = {};
+                str_copy(e->arg0, sizeof(e->arg0), c->argv[0]);
+                str_copy(e->cwd, sizeof(e->cwd), c->cwd);
+                e->gnu = (u8)gnu;
+                e->lang = lang;
+                str_copy(e->target, sizeof(e->target), target);
+                str_copy(e->sysroot, sizeof(e->sysroot), sysroot);
+                str_copy(e->stdlib, sizeof(e->stdlib), stdlib);
+                str_copy(e->gcc_toolchain, sizeof(e->gcc_toolchain), gcctc);
+                str_copy(e->compiler, sizeof(e->compiler), c->compiler);
+                e->digest = c->toolchain;
+            }
         }
         ReleaseSRWLockExclusive(srw(&s->tc_lock));
     }
@@ -764,6 +807,7 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
         hasher_str(&h, "cwd-abs");
         hasher_str(&h, c->cwd);
     }
+    hasher_u64(&h, c->args.flavor);
     hasher_u64(&h, c->args.lang);
     cc_hash_args(&c->args, c->has_root ? c->root_sp : nullptr, &h);
     Vec<char> src_norm = {};
@@ -888,6 +932,7 @@ void cc_shared_free(CcShared* s) {
     cc_shared_flush_logs(s);
     for (u32 i = 0; i < 4; i++) vec_free(&s->key_env[i].val);
     id_free(&s->ids);
+    vec_free(&s->tc_cache);
     vec_free(&s->log_buf);
 }
 
