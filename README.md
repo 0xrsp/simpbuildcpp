@@ -1,7 +1,8 @@
 # simpbuild
 
-A compiler cache, machine-wide job limiter and build tool for `clang-cl` + `lld` projects on Windows. Use it as a
-compiler launcher under CMake + Ninja, or build directly from a small manifest with `simpbuild build`.
+A compiler cache, machine-wide job limiter and build tool for `clang-cl` + `lld` projects on Windows and `clang` projects
+on Linux. Use it as a compiler launcher under CMake + Ninja, or build directly from a small manifest with
+`simpbuild build`.
 
 - **Shared cache across git worktrees.** Objects are compiled worktree-independently (the root is remapped out of the
   object), so a fresh worktree reuses objects already built anywhere else on the machine.
@@ -29,6 +30,20 @@ build\sb-release\simpbuild-tests.exe
 
 Copy `build\sb-release\simpbuild.exe` to a directory on `PATH` (it can't overwrite itself while running: rename the old
 one first if the build runs from it). `simpbuild version` should print `simpbuild 0.3.1`.
+
+### Linux
+
+Requires clang (with the linker and C++ headers it uses; `lld` is optional). `tools/bootstrap.sh` builds simpbuild without
+having one, then lets it build itself:
+
+```
+tools/bootstrap.sh
+build/sb-release/simpbuild build -c release simpbuild-tests && build/sb-release/simpbuild-tests
+```
+
+Copy `build/sb-release/simpbuild` to a directory on `PATH`. The rest of this page is written for Windows: on Linux the
+default target is the machine itself, `clang` / `clang++` compiles are cached (`gcc` and `clang-cl` run uncached), and
+nothing has to be told where the sources are when linking. All differences: [docs/DESIGN.md §13](docs/DESIGN.md).
 
 ## Using with CMake
 
@@ -116,13 +131,13 @@ exe app windows
 
 | Variable | Default | Description |
 |---|---|---|
-| `SIMPBUILD_DIR` | `%LOCALAPPDATA%\simpbuild` | Cache directory |
+| `SIMPBUILD_DIR` | `%LOCALAPPDATA%\simpbuild`; Linux: `$XDG_CACHE_HOME/simpbuild`, else `~/.cache/simpbuild` | Cache directory |
 | `SIMPBUILD_MAX_SIZE` | `20G` | Cache size limit (`512M`, `20G`, ...); auto-trims to 90% when exceeded |
 | `SIMPBUILD_JOBS` | `max(1, cores - 2)` | Machine-wide job slots (`1..64`) |
 | `SIMPBUILD_SLOT_NAME` | `simpbuild-slot` | Slot mutex prefix (different prefixes use separate pools) |
 | `SIMPBUILD_ROOT` | auto (`.git`) | Worktree root when `--root=` is omitted |
 | `SIMPBUILD_REMAP` | `1` | Set to `0` to disable root remapping (no cross-worktree sharing) |
-| `SIMPBUILD_CLONE` | `1` | Set to `0` to disable ReFS Copy-on-Write block cloning |
+| `SIMPBUILD_CLONE` | `1` | Set to `0` to disable Copy-on-Write block cloning (ReFS; Linux: btrfs, XFS) |
 | `SIMPBUILD_DISABLE` | `0` | Set to `1` to bypass cache, job slots and logging |
 
 ## What is cached

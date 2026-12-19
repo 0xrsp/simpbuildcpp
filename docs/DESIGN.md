@@ -2,7 +2,8 @@
 
 A build accelerator for the clang-cl + lld projects in `K:\source` (lw-github-gui, peregrine-decomp, multi-acc-ade,
 sane-win-term). Phase 1 is a compiler cache + machine-wide job limit that plugs into the existing CMake + Ninja builds
-as a compiler launcher. Later phases replace CMake + Ninja for these projects (§8).
+as a compiler launcher. Later phases replace CMake + Ninja for these projects (§8). It also runs on Linux; §2–§10
+describe Windows, §13 says what is different there.
 
 ## 1. Why (measured 2026-12-05, 16 cores)
 
@@ -205,8 +206,8 @@ simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|re
 - `--clean` deletes every edge output (+ depfiles, rsp files) and the log, then stops.
 - `-f` default `simpbuild.sb` in the cwd. `-S` default: the manifest's directory (lets manifests live outside the
   project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`
-  for native Windows, or `<source>\build\sb-<target>-<config>` when cross-compiling.
-- `-t` / `--target`: target platform (default `windows-x64`; Linux aliases `linux`, `linux-x64`, `linux-x64-musl`,
+  for this machine's own target, or `<source>\build\sb-<target>-<config>` when cross-compiling.
+- `-t` / `--target`: target platform (default: the host's, `windows-x64` on Windows; Linux aliases `linux`, `linux-x64`, `linux-x64-musl`,
   `linux-arm64`, `linux-arm64-musl`, or any `*-linux-*` LLVM triple). `--sysroot` (or env `SIMPBUILD_SYSROOT`):
   Linux sysroot directory passed as `--sysroot=<dir>` to `clang` / `clang++`.
 - `-j` default `slots_count()` (max(1, logical cores − 2) unless `SIMPBUILD_JOBS` is set). `-k` keep going after failures.
@@ -424,7 +425,7 @@ finds `wmain` in the archive). multi-acc-ade (CEF packaging) and peregrine-decom
 simpbuild itself builds from `simpbuild.sb` at the root (since 0.3.0; `require libzcomms third_party/libzcomms`,
 same flags and targets as the former CMakeLists.txt, warning-free debug and release, tests pass). Starting it needs a
 `simpbuild.exe` already: an installed one, or a CMake + Ninja build of the `bootstrap` branch (the last CMake
-version, kept for that). A build can't replace the `simpbuild.exe` it runs from (the image is locked), so it builds
+version, kept for that); on Linux `tools/bootstrap.sh` makes one (§13). A build can't replace the `simpbuild.exe` it runs from (the image is locked), so it builds
 into `build\sb-<config>` and installing is a copy.
 
 PCH per target (§10.4), measured as the sum of compile times of a sequential debug build, back to back on the same
@@ -464,12 +465,13 @@ release, warm clean rebuild):
 | `src/sb` | shared base: digests, path helpers, stdout (`base.h`) |
 | `src/cc` | clang-cl command line: parse, classify, key args, run args, depfile parsing, shared `cc` driver (`args.h`) |
 | `src/cache` | store: manifests, results, event log, stats, trim, clear (`store.h`) |
-| `src/os` | root detection, file identity, toolchain fingerprint, job slots, running processes (`os.h`) |
+| `src/os` | everything that asks the operating system: root detection, file identity, toolchain fingerprint, job slots, running processes, console, environment (`os.h`), files and folders (`disk.h`), threads and locks (`sync.h`) |
 | `src/cmd` | the `simpbuild` exe: `cc`, `run`, `build`, admin commands (`cmd.h`) |
 | `src/build` | manifests (`manifest.h`), the graph (`graph.h`), the executor (`exec.h`) |
 | `simpbuild.sb` | this project's own build (§10.6) |
 | `projects` | manifests of the migrated projects |
-| `tests` | unit tests (zc_test); `tools/e2e.ps1` end-to-end on a scratch project |
+| `tests` | unit tests (zc_test); `test_util.h` spells paths and shell lines for the system the tests run on, `test_linux_host.cpp` covers what only Linux does |
+| `tools` | `bootstrap.sh` (§13), benchmarks |
 
 ## 12. Decisions
 
@@ -488,3 +490,46 @@ release, warm clean rebuild):
   sentinel + drive-root/UNC rejection on cache dirs; owner-only DACLs on named mutexes; strict manifest `out`
   build-dir containment, `pch` header validation, variable-expansion & glob budgets, and sequential multi-`run`
   without `cmd.exe`.
+
+## 13. Running on Linux
+
+The same program: one set of sources, `<windows.h>` only inside `src/os` (and the tests), keys and formats as on
+Windows. Checked with Debian's clang 19 (its own `clang`, the system's `ld`, no lld). Both hosts build for Linux
+targets; only Windows builds for Windows.
+
+| | Windows | Linux |
+|---|---|---|
+| Paths | `\` and `/`, any case, drives and UNC | `/`, as written: no case folding, no drives; a `\` is part of a name |
+| File identity outside the root | path, size, mtime | + inode change time: package managers set old mtimes |
+| "Modified just now" (§2) | mtime | the later of mtime and change time, for files identified by them |
+| Times in logs | FILETIME | the same unit, from `st_mtim` |
+| Job slots, named locks | named mutexes `Local\<name>` | `flock` on `<name>.lock` in `$XDG_RUNTIME_DIR/simpbuild`, else `/tmp/simpbuild-<uid>` (ours, 0700, or not used). All slots are tried in turn until one is free; a dead holder's lock is gone |
+| Running programs | `CreateProcessW` with the command line | the line split by the same quoting rules, then `posix_spawn`; a signal becomes exit code 128 + n |
+| What counts as a program | `.exe` `.com` | a regular file with execute permission that isn't a script (`#!`); never from the current directory |
+| Clones of objects | ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | `FICLONE` (btrfs, XFS), else a copy |
+| Links in the cache | reparse points refused, owner-only ACL | `O_NOFOLLOW` + `fstat`, folders ours with 0700 |
+| Ctrl-C | the running commands are waited for | the same; a second one ends simpbuild |
+| Cache folder | `%LOCALAPPDATA%\simpbuild` | `$XDG_CACHE_HOME/simpbuild`, else `~/.cache/simpbuild` |
+| Default target, build folder | `windows-x64`, `build\sb-<config>` | this machine's (`linux-x64`, `linux-arm64`), `build/sb-<config>` |
+| LLVM tools | next to clang-cl | next to the file `clang` leads to (`/usr/lib/llvm-19/bin`), else the system's `ar` |
+| Linker | `lld-link` | `-fuse-ld=lld` only with an `ld.lld`, else what clang uses by default |
+| Response files | Windows quoting | GNU quoting, as clang reads them there |
+
+What only `simpbuild cc` has to know on Linux (unsure means passthrough, as everywhere):
+
+- **Compilers** are told by name: `clang`, `clang++`, with a target in front and / or a version behind
+  (`x86_64-linux-gnu-clang++-19`). `gcc`, and `cc` / `c++`, which can be either, run uncached. So does `clang-cl`,
+  whose options and absolute paths both start with `/`.
+- **Toolchain fingerprint**: a distribution's clang is a small program over `libclang-cpp.so` and `libLLVM.so`, which an
+  update may replace alone, so their names, sizes and times count too.
+- **Environment**: `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`,
+  `DEPENDENCIES_OUTPUT` and `SUNPRO_DEPENDENCIES` → passthrough.
+- **Response files** with an empty argument, an open quote, or a vertical tab / form feed outside quotes →
+  passthrough: LLVM versions read them differently.
+- **Symlinks**: `a/link/../x.h` in a depfile isn't `a/x.h`. Such a path is resolved by the file system and the result
+  isn't stored, since nothing would notice the link pointing elsewhere later.
+
+**Bootstrap**: `tools/bootstrap.sh` compiles every source of simpbuild and the libzcomms areas it uses with one
+`clang++` loop into `build/bootstrap/simpbuild`, which then builds the release from `simpbuild.sb`. `--check` builds
+that once more with itself and without the cache: both files are identical. It needs clang and what clang needs to link
+(the system's `ld`, the libstdc++ headers), nothing else.
