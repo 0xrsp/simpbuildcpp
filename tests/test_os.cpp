@@ -1,11 +1,17 @@
+#include "os/disk.h"
 #include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include "zc/test.h"
+#include "test_util.h"
+#include <stdio.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
-#include <stdio.h>
-#include <string.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace sb;
 static constexpr u32 CAP = sb::PATH_CAP;
@@ -22,67 +28,39 @@ static void write_file(const char* path, const char* text) {
     CHECKF(file_write_atomic_ex(path, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0), "write %s", path);
 }
 
-static void set_mtime(const char* path, u64 ft) {
-    wchar_t w[CAP];
-    wide_from_utf8(w, CAP, path);
-    HANDLE h = CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    CHECKF(h != INVALID_HANDLE_VALUE, "open %s", path);
-    if (h == INVALID_HANDLE_VALUE) return;
-    FILETIME f = { (DWORD)ft, (DWORD)(ft >> 32) };
-    CHECK(SetFileTime(h, nullptr, nullptr, &f));
-    CloseHandle(h);
-}
-
-static void env_set(const char* name, const char* value) {
-    wchar_t n[128], v[CAP];
-    wide_from_utf8(n, 128, name);
-    if (value) wide_from_utf8(v, CAP, value);
-    SetEnvironmentVariableW(n, value ? v : nullptr);
-}
-
-// Saves an environment variable on construction, restores it on destruction.
-struct EnvKeep {
-    wchar_t name[128];
-    wchar_t* value;
-    explicit EnvKeep(const char* n) {
-        wide_from_utf8(name, 128, n);
-        DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
-        value = len ? (wchar_t*)calloc(len, sizeof(wchar_t)) : nullptr;
-        if (value) GetEnvironmentVariableW(name, value, len);
-    }
-    ~EnvKeep() {
-        SetEnvironmentVariableW(name, value);
-        free(value);
-    }
-};
-
 // ---- paths / root ----------------------------------------------------------------------------------------------
+
+// "\x\y" from K:\w: the same drive. Linux has one root.
+#ifdef _WIN32
+#define ROOTED "K:\\x\\y"
+#else
+#define ROOTED "/x/y"
+#endif
 
 TEST(test_os_path_absolute, "os: path_absolute") {
     char out[CAP];
-    path_absolute("src/../a.cpp", "K:\\w", out, sizeof(out));
-    CHECKF(!strcmp(out, "K:\\w\\a.cpp"), "%s", out);
-    path_absolute("C:/x/./y", "K:\\w", out, sizeof(out));
-    CHECKF(!strcmp(out, "C:\\x\\y"), "%s", out);
-    path_absolute("\\x\\y", "K:\\w", out, sizeof(out));
-    CHECKF(!strcmp(out, "K:\\x\\y"), "%s", out);
-    path_absolute("", "K:\\w\\", out, sizeof(out));
-    CHECKF(!strcmp(out, "K:\\w"), "%s", out);
+    path_absolute("src/../a.cpp", np("K:\\w"), out, sizeof(out));
+    CHECKF(!strcmp(out, np("K:\\w\\a.cpp")), "%s", out);
+    path_absolute(np("C:/x/./y"), np("K:\\w"), out, sizeof(out));
+    CHECKF(!strcmp(out, np("C:\\x\\y")), "%s", out);
+    path_absolute(np("\\x\\y"), np("K:\\w"), out, sizeof(out));
+    CHECKF(!strcmp(out, ROOTED), "%s", out);
+    path_absolute("", np("K:\\w\\"), out, sizeof(out));
+    CHECKF(!strcmp(out, np("K:\\w")), "%s", out);
     char small[8];
-    path_absolute("abcdef", "K:\\w", small, sizeof(small));
+    path_absolute("abcdef", np("K:\\w"), small, sizeof(small));
     CHECKF(small[0] == 0, "%s", small);
 }
 
 TEST(test_os_cwd_path_long, "os: cwd_get, path_long") {
     char cwd[CAP], lng[CAP];
     CHECK(cwd_get(cwd, sizeof(cwd)));
-    CHECK(cwd[0] && cwd[1] == ':');
+    CHECK(path_is_absolute(cwd));
     CHECK(path_long(".", lng, sizeof(lng)));
-    CHECKF(str_ieq(lng, cwd), "%s vs %s", lng, cwd);
+    CHECKF(path_same(lng, cwd), "%s vs %s", lng, cwd);
     char base[CAP], dir[CAP];
     test_temp_path8("pl", base, sizeof(base));
-    snprintf(dir, sizeof(dir), "%s\\Some Long Directory Name", base);
+    snprintf(dir, sizeof(dir), "%s" SB_SEP "Some Long Directory Name", base);
     mkdirs(dir);
     char in[CAP];
     snprintf(in, sizeof(in), "%s/Some Long Directory Name/./", base);
@@ -91,18 +69,18 @@ TEST(test_os_cwd_path_long, "os: cwd_get, path_long") {
     CHECK(path_long(dir, want, sizeof(want)));
     CHECKF(!strcmp(lng, want), "%s vs %s", lng, want);
     CHECK(strstr(lng, "~") == nullptr);
-    snprintf(in, sizeof(in), "%s\\missing", base);
+    snprintf(in, sizeof(in), "%s" SB_SEP "missing", base);
     CHECK(!path_long(in, lng, sizeof(lng)));
     // A path longer than MAX_PATH.
     char deep[CAP];
     str_copy(deep, sizeof(deep), base);
-    for (int i = 0; i < 12; i++) str_append(deep, sizeof(deep), "\\abcdefghijklmnopqrstuvwxyz");
+    for (int i = 0; i < 12; i++) str_append(deep, sizeof(deep), SB_SEP "abcdefghijklmnopqrstuvwxyz");
     CHECK(dir_create_all(deep));
-    CHECK(strlen(deep) > MAX_PATH);
+    CHECK(strlen(deep) > 260);
     CHECK(path_long(deep, lng, sizeof(lng)));
     char deep_long[CAP];
     CHECK(path_long(base, deep_long, sizeof(deep_long)));
-    CHECKF(path_under(lng, deep_long, nullptr) && strlen(lng) > MAX_PATH && lng[1] == ':', "%s", lng);
+    CHECKF(path_under(lng, deep_long, nullptr) && strlen(lng) > 260 && path_is_absolute(lng), "%s", lng);
 }
 
 TEST(test_os_root_detect, "os: root_detect") {
@@ -115,10 +93,10 @@ TEST(test_os_root_detect, "os: root_detect") {
 
     // .git directory, found from a subdirectory.
     char repo[CAP], sub[CAP];
-    snprintf(repo, sizeof(repo), "%s\\repository", base);
-    snprintf(p, sizeof(p), "%s\\.git", repo);
+    snprintf(repo, sizeof(repo), "%s" SB_SEP "repository", base);
+    snprintf(p, sizeof(p), "%s" SB_SEP ".git", repo);
     mkdirs(p);
-    snprintf(sub, sizeof(sub), "%s\\longsubdirectoryname\\deeper", repo);
+    snprintf(sub, sizeof(sub), "%s" SB_SEP "longsubdirectoryname" SB_SEP "deeper", repo);
     mkdirs(sub);
     CHECK(root_detect(nullptr, sub, out, sizeof(out)));
     CHECKF(!strcmp(out, repo), "%s vs %s", out, repo);
@@ -126,10 +104,10 @@ TEST(test_os_root_detect, "os: root_detect") {
 
     // Nested worktree with a .git file: the nearest wins.
     char wt[CAP], wsub[CAP];
-    snprintf(wt, sizeof(wt), "%s\\.overseer\\worktrees\\w1", repo);
-    snprintf(p, sizeof(p), "%s\\.git", wt);
+    snprintf(wt, sizeof(wt), "%s" SB_SEP ".overseer" SB_SEP "worktrees" SB_SEP "w1", repo);
+    snprintf(p, sizeof(p), "%s" SB_SEP ".git", wt);
     write_file(p, "gitdir: ../../../.git/worktrees/w1\n");
-    snprintf(wsub, sizeof(wsub), "%s\\src", wt);
+    snprintf(wsub, sizeof(wsub), "%s" SB_SEP "src", wt);
     mkdirs(wsub);
     CHECK(root_detect(nullptr, wsub, out, sizeof(out)));
     CHECKF(!strcmp(out, wt), "%s vs %s", out, wt);
@@ -144,13 +122,14 @@ TEST(test_os_root_detect, "os: root_detect") {
 
     // None below the temp dir (an ancestor of %TEMP% could have one: then it's not ours).
     char none[CAP];
-    snprintf(none, sizeof(none), "%s\\none\\x", base);
+    snprintf(none, sizeof(none), "%s" SB_SEP "none" SB_SEP "x", base);
     mkdirs(none);
     bool found = root_detect(nullptr, none, out, sizeof(out));
     CHECKF(!found || !path_under(out, base, nullptr), "%s", out);
-    snprintf(p, sizeof(p), "%s\\missing", base);
+    snprintf(p, sizeof(p), "%s" SB_SEP "missing", base);
     CHECK(!root_detect(nullptr, p, out, sizeof(out)));
 
+#ifdef _WIN32
     // 8.3 input -> long output.
     wchar_t wsubw[CAP], shortw[CAP];
     wide_from_utf8(wsubw, CAP, sub);
@@ -164,6 +143,7 @@ TEST(test_os_root_detect, "os: root_detect") {
     } else if (g_verbose) {
         printf("    (no 8.3 names on this volume: short path check skipped)\n");
     }
+#endif
 }
 
 // ---- file identity ---------------------------------------------------------------------------------------------
@@ -174,13 +154,13 @@ TEST(test_os_identity, "os: file identity") {
     mkdirs(t);
     CHECK(path_long(t, base, sizeof(base)));
     char r1[CAP], r2[CAP], a1[CAP], a2[CAP], out1[CAP], tm[CAP], miss[CAP];
-    snprintf(r1, sizeof(r1), "%s\\w1", base);
-    snprintf(r2, sizeof(r2), "%s\\w2", base);
-    snprintf(a1, sizeof(a1), "%s\\src\\a.h", r1);
-    snprintf(a2, sizeof(a2), "%s\\src\\a.h", r2);
-    snprintf(out1, sizeof(out1), "%s\\outside.h", base);
-    snprintf(tm, sizeof(tm), "%s\\time.h", r1);
-    snprintf(miss, sizeof(miss), "%s\\missing.h", r1);
+    snprintf(r1, sizeof(r1), "%s" SB_SEP "w1", base);
+    snprintf(r2, sizeof(r2), "%s" SB_SEP "w2", base);
+    snprintf(a1, sizeof(a1), "%s" SB_SEP "src" SB_SEP "a.h", r1);
+    snprintf(a2, sizeof(a2), "%s" SB_SEP "src" SB_SEP "a.h", r2);
+    snprintf(out1, sizeof(out1), "%s" SB_SEP "outside.h", base);
+    snprintf(tm, sizeof(tm), "%s" SB_SEP "time.h", r1);
+    snprintf(miss, sizeof(miss), "%s" SB_SEP "missing.h", r1);
     write_file(a1, "int a;\n");
     write_file(a2, "int a;\n");
     write_file(out1, "int o;\n");
@@ -202,16 +182,26 @@ TEST(test_os_identity, "os: file identity") {
     CHECKF(f1 == ID_CONTENT && f2 == ID_CONTENT, "%u %u", f1, f2);
 
     // Outside the root: stat identity (no read; differs from the content one).
+    // On Linux the inode change time counts too, and that can't be set: the file was "modified" just now.
     CHECK(file_identity(&c1, out1, &d, &f));
+#ifdef _WIN32
     CHECKF(f == 0, "%u", f);
+#else
+    CHECKF(f == ID_TOO_NEW, "%u", f);
+#endif
     Digest o1 = d;
     IdCtx c3;
     id_init(&c3, nullptr, 0);
     CHECK(file_identity(&c3, a1, &d, &f) && f == 0 && !digest_eq(d, d1));
-    // Same size + mtime, different content: the stat identity doesn't change.
+    // Same size + mtime, different content: the stat identity doesn't change (Linux: it does).
+    sleep_ms(20);
     write_file(out1, "int p;\n");
     set_mtime(out1, old);
+#ifdef _WIN32
     CHECK(file_identity(&c3, out1, &d, &f) && digest_eq(d, o1));
+#else
+    CHECK(file_identity(&c3, out1, &d, &f) && !digest_eq(d, o1));
+#endif
     // Different mtime: changes.
     set_mtime(out1, old + 1);
     IdCtx c4;
@@ -228,10 +218,12 @@ TEST(test_os_identity, "os: file identity") {
     set_mtime(a1, old);
     char upper[CAP];
     str_copy(upper, sizeof(upper), a1);
+#ifdef _WIN32
     for (char* q = upper; *q; q++) {
         if (*q >= 'a' && *q <= 'z') *q = (char)(*q - 32);
         if (*q == '\\') *q = '/';
     }
+#endif
     CHECK(file_identity(&c1, upper, &d, &f) && digest_eq(d, d1) && f == ID_CONTENT);
     CHECKF(c1.ids.count == 3, "%u", c1.ids.count);
     // A fresh context sees the new content.
@@ -250,20 +242,19 @@ TEST(test_os_identity, "os: file identity") {
 
     // Too new: written now, not_after = now - 2 s.
     char fresh[CAP];
-    snprintf(fresh, sizeof(fresh), "%s\\fresh.h", r1);
+    snprintf(fresh, sizeof(fresh), "%s" SB_SEP "fresh.h", r1);
     write_file(fresh, "int f;\n");
     CHECK(file_identity(&c1, fresh, &d, &f));
     CHECKF(f == (ID_CONTENT | ID_TOO_NEW), "%u", f);
-    snprintf(fresh, sizeof(fresh), "%s\\fresh.h", base);
+    snprintf(fresh, sizeof(fresh), "%s" SB_SEP "fresh.h", base);
     write_file(fresh, "int f;\n");
     CHECK(file_identity(&c1, fresh, &d, &f));
     CHECKF(f == ID_TOO_NEW, "%u", f);
 
     // A hash64 collision (simulated: another path's key points at a1's entry) never returns a1's identity.
     char lower_out[CAP];
-    snprintf(lower_out, sizeof(lower_out), "%s\\w2\\src\\a.h", base);
-    for (char* q = lower_out; *q; q++)
-        if (*q >= 'A' && *q <= 'Z') *q = (char)(*q + 32);
+    snprintf(lower_out, sizeof(lower_out), "%s" SB_SEP "w2" SB_SEP "src" SB_SEP "a.h", base);
+    for (char* q = lower_out; *q; q++) *q = path_fold(*q);
     IdCtx c6;
     id_init(&c6, nullptr, 0);
     CHECK(file_identity(&c6, out1, &o1, &f));
@@ -283,21 +274,44 @@ TEST(test_os_identity, "os: file identity") {
 
 // ---- toolchain -------------------------------------------------------------------------------------------------
 
+#ifdef _WIN32
+#define SHELL "cmd"
+#define A_FOLDER "C:\\Windows"
+#define COMPILER "clang-cl"
+#define INCLUDE_VAR "INCLUDE"
+#else
+#define SHELL "sh"
+#define A_FOLDER "/usr"
+#define COMPILER "clang++"
+#define INCLUDE_VAR "CPLUS_INCLUDE_PATH"
+#endif
+
+// The compiler's fingerprint as the driver asks for it.
+static bool fingerprint(const char* store, const char* compiler, Digest* out, char* err, u32 cap) {
+#ifdef _WIN32
+    return toolchain_fingerprint(store, compiler, out, err, cap);
+#else
+    const ToolchainSpec spec = {true, 1, "", "", "", ""};
+    return toolchain_fingerprint_ex(store, compiler, &spec, out, err, cap);
+#endif
+}
+
 TEST(test_os_find_program, "os: find_program") {
     char out[CAP];
-    CHECK(find_program("cmd", out, sizeof(out)));
-    CHECKF(str_ieq(out + strlen(out) - 8, "\\cmd.exe"), "%s", out);
+    CHECK(find_program(SHELL, out, sizeof(out)));
+    const char* base = strrchr(out, SEP);
+    CHECKF(path_is_absolute(out) && base && path_same(base + 1, SHELL SB_EXE_EXT), "%s", out);
     char again[CAP];
     CHECK(find_program(out, again, sizeof(again)) && !strcmp(out, again));
     CHECK(!find_program("simpbuild-no-such-program", out, sizeof(out)));
-    CHECK(!find_program("C:\\no\\such\\program.exe", out, sizeof(out)));
-    CHECK(!find_program("C:\\Windows", out, sizeof(out)));
+    CHECK(!find_program(np("C:\\no\\such\\program.exe"), out, sizeof(out)));
+    CHECK(!find_program(A_FOLDER, out, sizeof(out)));
 }
 
-TEST(test_os_toolchain, "os: toolchain fingerprint (clang-cl on PATH)") {
+TEST(test_os_toolchain, "os: toolchain fingerprint (compiler on PATH)") {
     char cl[CAP];
-    if (!find_program("clang-cl", cl, sizeof(cl))) {
-        printf("    clang-cl not on PATH: skipped\n");
+    if (!find_program(COMPILER, cl, sizeof(cl))) {
+        printf("    " COMPILER " not on PATH: skipped\n");
         return;
     }
     char store[CAP], err[512];
@@ -305,116 +319,136 @@ TEST(test_os_toolchain, "os: toolchain fingerprint (clang-cl on PATH)") {
     const u32 runs0 = g_tc_runs;
     const u64 t0 = now_ms();
     Digest a, b;
-    CHECKF(toolchain_fingerprint(store, cl, &a, err, sizeof(err)), "%s", err);
+    CHECKF(fingerprint(store, cl, &a, err, sizeof(err)), "%s", err);
     const u64 t1 = now_ms();
     CHECK(g_tc_runs == runs0 + 1);
-    CHECKF(toolchain_fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
+    CHECKF(fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
     const u64 t2 = now_ms();
     CHECK(g_tc_runs == runs0 + 1);
     CHECK(digest_eq(a, b) && !digest_is_zero(a));
-    if (g_verbose) printf("    uncached %llu ms, cached %llu ms\n", t1 - t0, t2 - t1);
+    if (g_verbose) printf("    uncached %llu ms, cached %llu ms\n", (unsigned long long)(t1 - t0),
+                          (unsigned long long)(t2 - t1));
 
     // The cache file: digest line, then "<mtime> <dir>" lines.
-    char pattern[CAP], file[CAP];
-    snprintf(pattern, sizeof(pattern), "%s\\tc\\*", store);
-    wchar_t wp[CAP];
-    wide_from_utf8(wp, CAP, pattern);
-    WIN32_FIND_DATAW fd;
-    HANDLE fh = FindFirstFileW(wp, &fd);
-    CHECK(fh != INVALID_HANDLE_VALUE);
-    file[0] = 0;
-    if (fh != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.cFileName[0] == L'.') continue;
-            char name[300];
-            utf8_from_wide(name, sizeof(name), fd.cFileName);
-            snprintf(file, sizeof(file), "%s\\tc\\%s", store, name);
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-    }
+    char tc[CAP], file[CAP];
+    snprintf(tc, sizeof(tc), "%s" SB_SEP "tc", store);
+    any_file_in(tc, file, sizeof(file));
+    CHECK(file[0] != 0);
     Vec<char> text = {};
     CHECK(file_read(file, &text));
     char hex[65];
     digest_hex(a, hex);
     CHECK(text.count > 66 && !memcmp(text.data, hex, 64) && text.data[64] == '\n');
     if (g_verbose && text.data) printf("%s", text.data);
-    CHECKF(text.data && strstr(text.data, "Include") != nullptr, "%s", text.data);
+    CHECKF(text.data && (strstr(text.data, "Include") || strstr(text.data, "include")), "%s", text.data);
 
     // A parent dir's mtime changed (simulated in the file): -### runs again, same fingerprint, file rewritten.
     if (text.count > 66) {
         char* line = text.data + 65;
         line[0] = line[0] == '1' ? '2' : '1';
         CHECK(file_write_atomic_ex(file, text.data, text.count, 0, nullptr, 0));
-        CHECKF(toolchain_fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
+        CHECKF(fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
         CHECK(g_tc_runs == runs0 + 2 && digest_eq(a, b));
-        CHECKF(toolchain_fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
+        CHECKF(fingerprint(store, cl, &b, err, sizeof(err)), "%s", err);
         CHECK(g_tc_runs == runs0 + 2 && digest_eq(a, b));
     }
     // Truncated / garbage file: rerun.
     CHECK(file_write_atomic_ex(file, hex, 64, 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b) && g_tc_runs == runs0 + 3);
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b) && g_tc_runs == runs0 + 3);
     vec_free(&text);
 
     // Environment is part of it.
     {
-        EnvKeep keep("INCLUDE");
-        env_set("INCLUDE", "C:\\simpbuild-test-include");
-        CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && !digest_eq(a, b));
+        EnvKeep keep(INCLUDE_VAR);
+        env_set(INCLUDE_VAR, np("C:\\simpbuild-test-include"));
+        CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && !digest_eq(a, b));
     }
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
 
-    CHECK(!toolchain_fingerprint(store, "C:\\no\\such\\clang-cl.exe", &b, err, sizeof(err)) && err[0]);
+    CHECK(!fingerprint(store, np("C:\\no\\such\\clang-cl.exe"), &b, err, sizeof(err)) && err[0]);
 }
 
 // ---- slots -----------------------------------------------------------------------------------------------------
 
+struct Flag {
+    Mutex m;
+    CondVar cv;
+    bool set;
+};
+
+static void flag_set(Flag* f) {
+    mutex_lock(&f->m);
+    f->set = true;
+    cond_wake_all(&f->cv);
+    mutex_unlock(&f->m);
+}
+
+static void flag_wait(Flag* f) {        // at most 10 s
+    const u64 t0 = now_ms();
+    mutex_lock(&f->m);
+    while (!f->set && now_ms() - t0 < 10000) cond_wait(&f->cv, &f->m, 1000);
+    mutex_unlock(&f->m);
+}
+
 struct SlotThread {
-    HANDLE got, go;             // events: slot acquired / may release
+    Flag got, go;               // slot acquired / may release
+    bool wait_go;
     bool ok;
     bool release;               // false: exit holding it (abandoned)
 };
 
-static DWORD WINAPI slot_thread(void* p) {
+static void slot_thread(void* p) {
     SlotThread* t = (SlotThread*)p;
     Slot s;
     t->ok = slot_acquire(&s, 2000);
-    SetEvent(t->got);
-    if (t->go) WaitForSingleObject(t->go, 10000);
-    if (t->release) slot_release(&s);
-    else if (s.h) CloseHandle((HANDLE)s.h);         // handle gone, mutex still owned by this (exiting) thread
-    return 0;
+    flag_set(&t->got);
+    if (t->wait_go) flag_wait(&t->go);
+    if (t->release) {
+        slot_release(&s);
+        return;
+    }
+#ifdef _WIN32
+    if (s.h) CloseHandle((HANDLE)s.h);              // handle gone, mutex still owned by this (exiting) thread
+#else
+    // A process that dies with the slot: the system frees it.
+    slot_release(&s);
+    const pid_t child = fork();
+    if (child == 0) {
+        Slot mine;
+        _exit(slot_acquire(&mine, 2000) ? 0 : 1);
+    }
+    int status = 1;
+    t->ok = t->ok && child > 0 && waitpid(child, &status, 0) == child && status == 0;
+#endif
 }
 
-static HANDLE start_slot_thread(SlotThread* t, bool release, bool wait_go) {
-    t->got = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    t->go = wait_go ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    t->ok = false;
+static void* start_slot_thread(SlotThread* t, bool release, bool wait_go) {
+    *t = {};
+    t->wait_go = wait_go;
     t->release = release;
-    HANDLE h = CreateThread(nullptr, 0, slot_thread, t, 0, nullptr);
-    WaitForSingleObject(t->got, 10000);
+    void* h = thread_start(slot_thread, t, 0);
+    CHECK(h != nullptr);
+    flag_wait(&t->got);
     return h;
 }
 
-static void end_slot_thread(SlotThread* t, HANDLE th) {
-    if (t->go) SetEvent(t->go);
-    WaitForSingleObject(th, 10000);
-    CloseHandle(th);
-    CloseHandle(t->got);
-    if (t->go) CloseHandle(t->go);
+static void end_slot_thread(SlotThread* t, void* th) {
+    flag_set(&t->go);
+    if (th) thread_join(th);
 }
 
 TEST(test_os_slots, "os: job slots") {
     EnvKeep k1("SIMPBUILD_SLOT_NAME"), k2("SIMPBUILD_JOBS");
     char name[64];
-    snprintf(name, sizeof(name), "simpbuild-test-%lu-%llu", GetCurrentProcessId(), (unsigned long long)now_ms());
+    snprintf(name, sizeof(name), "simpbuild-test-%u-%llu", test_pid(), (unsigned long long)now_ms());
     env_set("SIMPBUILD_SLOT_NAME", name);
     env_set("SIMPBUILD_JOBS", "2");
     CHECK(slots_count() == 2);
 
     // Two holders (mutex ownership is per thread: each on its own thread), the third times out.
     SlotThread a, b;
-    HANDLE ta = start_slot_thread(&a, true, true);
-    HANDLE tb = start_slot_thread(&b, true, true);
+    void* ta = start_slot_thread(&a, true, true);
+    void* tb = start_slot_thread(&b, true, true);
     CHECK(a.ok && b.ok);
     Slot s;
     const u64 t0 = now_ms();
@@ -431,18 +465,21 @@ TEST(test_os_slots, "os: job slots") {
 
     // Abandoned (holder exited without releasing): acquired.
     env_set("SIMPBUILD_JOBS", "1");
-    snprintf(name, sizeof(name), "simpbuild-test-ab-%lu-%llu", GetCurrentProcessId(), (unsigned long long)now_ms());
+    snprintf(name, sizeof(name), "simpbuild-test-ab-%u-%llu", test_pid(), (unsigned long long)now_ms());
     env_set("SIMPBUILD_SLOT_NAME", name);
     SlotThread c;
-    HANDLE tc = start_slot_thread(&c, false, false);
-    CHECK(c.ok);
-    WaitForSingleObject(tc, 10000);
+    void* tc = start_slot_thread(&c, false, false);
     end_slot_thread(&c, tc);
+    CHECK(c.ok);
     CHECK(slot_acquire(&s, 1000));
     slot_release(&s);
 
-    DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    u32 want = cores > 2 ? (u32)(cores - 2) : 1u;
+#ifdef _WIN32
+    const u32 cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    const u32 cores = (u32)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    u32 want = cores > 2 ? cores - 2 : 1u;
     if (want > 64) want = 64;
     env_set("SIMPBUILD_JOBS", nullptr);
     CHECK(slots_count() == want);
@@ -465,18 +502,28 @@ TEST(test_os_cmdline_roundtrip, "os: cmdline_from_argv round trip") {
     const int n = (int)(sizeof(argv) / sizeof(argv[0]));
     Vec<char> cmd = {};
     cmdline_from_argv(&cmd, n, argv);
+    Vec<char*> back = {};
+    CHECK(cmdline_split(cmd.data, &back));
+    CHECKF((int)back.count == n, "%u: %s", back.count, cmd.data);
+    for (u32 i = 0; i < back.count; i++) {
+        if ((int)i < n) CHECKF(!strcmp(back.data[i], argv[i]), "%u: '%s' vs '%s'", i, back.data[i], argv[i]);
+        free(back.data[i]);
+    }
+    vec_free(&back);
+#ifdef _WIN32
     wchar_t* w = wide_dup(cmd.data);
     int argc = 0;
-    wchar_t** back = CommandLineToArgvW(w, &argc);
+    wchar_t** sys = CommandLineToArgvW(w, &argc);
     CHECKF(argc == n, "%d: %s", argc, cmd.data);
-    for (int i = 0; back && i < argc && i < n; i++) {
+    for (int i = 0; sys && i < argc && i < n; i++) {
         char a8[256];
-        utf8_from_wide(a8, sizeof(a8), back[i]);
-        if (!back[i][0]) a8[0] = 0;
+        utf8_from_wide(a8, sizeof(a8), sys[i]);
+        if (!sys[i][0]) a8[0] = 0;
         CHECKF(!strcmp(a8, argv[i]), "%d: '%s' vs '%s'", i, a8, argv[i]);
     }
-    LocalFree(back);
+    LocalFree(sys);
     free(w);
+#endif
     vec_free(&cmd);
     Vec<char> empty = {};
     cmdline_from_argv(&empty, 0, nullptr);
@@ -488,7 +535,7 @@ TEST(test_os_run_capture, "os: run_capture") {
     char t[CAP], big[CAP], err[512];
     test_temp_path8("run", t, sizeof(t));
     mkdirs(t);
-    snprintf(big, sizeof(big), "%s\\big.txt", t);
+    snprintf(big, sizeof(big), "%s" SB_SEP "big.txt", t);
     // ~1.5 MB of distinct lines.
     Vec<char> data = {};
     for (u32 i = 0; i < 40000; i++) {
@@ -498,8 +545,12 @@ TEST(test_os_run_capture, "os: run_capture") {
     }
     CHECK(file_write_atomic_ex(big, data.data, data.count, 0, nullptr, 0));
     Vec<char> cmd = {};
+#ifdef _WIN32
     const char* argv[] = { "cmd.exe", "/c", "type", big };
-    cmdline_from_argv(&cmd, 4, argv);
+#else
+    const char* argv[] = { "cat", big };
+#endif
+    cmdline_from_argv(&cmd, (int)ARRAY_COUNT(argv), argv);
     RunResult r;
     CHECKF(run_capture(cmd.data, nullptr, &r, err, sizeof(err)), "%s", err);
     CHECK(r.exit_code == 0);
@@ -510,42 +561,51 @@ TEST(test_os_run_capture, "os: run_capture") {
     vec_free(&cmd);
     vec_free(&data);
 
-    CHECK(run_capture("cmd.exe /c exit 3", nullptr, &r, err, sizeof(err)) && r.exit_code == 3);
+    CHECK(run_capture(SH("exit 3", "exit 3"), nullptr, &r, err, sizeof(err)) && r.exit_code == 3);
     run_result_free(&r);
-    CHECK(run_capture("cmd /c exit -1073741819", nullptr, &r, err, sizeof(err)));
+    // A crash: the exception code / 128 + signal.
+    CHECK(run_capture(SH("exit -1073741819", "kill -SEGV $$"), nullptr, &r, err, sizeof(err)));
+#ifdef _WIN32
     CHECKF(r.exit_code == (i32)0xC0000005, "%d", r.exit_code);
+#else
+    CHECKF(r.exit_code == 128 + 11, "%d", r.exit_code);
+#endif
     run_result_free(&r);
 
     // stdout and stderr merged in order.
-    CHECK(run_capture("cmd.exe /c \"echo one& echo two 1>&2& echo three\"", nullptr, &r, err, sizeof(err)));
-    CHECKF(r.output.data && !strcmp(r.output.data, "one\r\ntwo \r\nthree\r\n"), "[%s]", r.output.data);
+    CHECK(run_capture(SH("\"echo one& echo two 1>&2& echo three\"", "echo one; echo 'two ' 1>&2; echo three"), nullptr, &r, err, sizeof(err)));
+    CHECKF(r.output.data && !strcmp(r.output.data, "one" EOL "two " EOL "three" EOL), "[%s]", r.output.data);
     run_result_free(&r);
 
     // cwd.
     char want[CAP];
     CHECK(path_long(t, want, sizeof(want)));
-    CHECK(run_capture("cmd.exe /c cd", want, &r, err, sizeof(err)));
+    CHECK(run_capture(SH("cd", "pwd"), want, &r, err, sizeof(err)));
     CHECKF(r.output.data && !strncmp(r.output.data, want, strlen(want)), "[%s] vs %s", r.output.data, want);
     run_result_free(&r);
 
     // Absolute program path, quoted.
     char cmdexe[CAP], line[CAP + 32];
-    CHECK(find_program("cmd", cmdexe, sizeof(cmdexe)));
+    CHECK(find_program(SHELL, cmdexe, sizeof(cmdexe)));
+#ifdef _WIN32
     snprintf(line, sizeof(line), "\"%s\" /c exit 5", cmdexe);
+#else
+    snprintf(line, sizeof(line), "\"%s\" -c \"exit 5\"", cmdexe);
+#endif
     CHECK(run_capture(line, nullptr, &r, err, sizeof(err)) && r.exit_code == 5);
     run_result_free(&r);
 
     // Can't start.
     CHECK(!run_capture("simpbuild-no-such-program.exe /x", nullptr, &r, err, sizeof(err)) && err[0]);
     run_result_free(&r);
-    CHECK(!run_capture("C:\\no\\such\\prog.exe /x", nullptr, &r, err, sizeof(err)) && err[0]);
+    CHECK(!run_capture(np("C:\\no\\such\\prog.exe /x"), nullptr, &r, err, sizeof(err)) && err[0]);
     run_result_free(&r);
 }
 
 TEST(test_os_run_inherit, "os: run_inherit") {
     char err[512];
     i32 code = 0;
-    CHECKF(run_inherit("cmd.exe /c exit 7", nullptr, &code, err, sizeof(err)), "%s", err);
+    CHECKF(run_inherit(SH("exit 7", "exit 7"), nullptr, &code, err, sizeof(err)), "%s", err);
     CHECK(code == 7);
     CHECK(!run_inherit("simpbuild-no-such-program.exe", nullptr, &code, err, sizeof(err)) && err[0]);
 
@@ -553,20 +613,15 @@ TEST(test_os_run_inherit, "os: run_inherit") {
     char t[CAP], f[CAP];
     test_temp_path8("inherit", t, sizeof(t));
     mkdirs(t);
-    snprintf(f, sizeof(f), "%s\\out.txt", t);
-    wchar_t wf[CAP];
-    wide_from_utf8(wf, CAP, f);
-    HANDLE h = CreateFileW(wf, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
-    CHECK(h != INVALID_HANDLE_VALUE);
-    HANDLE old = GetStdHandle(STD_OUTPUT_HANDLE);
-    SetStdHandle(STD_OUTPUT_HANDLE, h);
-    const bool ok = run_inherit("cmd.exe /C \"echo inherited\"", t, &code, err, sizeof(err));
-    SetStdHandle(STD_OUTPUT_HANDLE, old);
-    CloseHandle(h);
+    snprintf(f, sizeof(f), "%s" SB_SEP "out.txt", t);
+    StdoutTo redirected = {};
+    CHECK(stdout_to(&redirected, f));
+    const bool ok = run_inherit(SH("\"echo inherited\"", "echo inherited"), t, &code, err, sizeof(err));
+    stdout_back(&redirected);
     CHECKF(ok && code == 0, "%s", err);
     Vec<char> text = {};
     CHECK(file_read(f, &text));
-    CHECKF(text.data && !strcmp(text.data, "inherited\r\n"), "[%s]", text.data);
+    CHECKF(text.data && !strcmp(text.data, "inherited" EOL), "[%s]", text.data);
     vec_free(&text);
 }
 
@@ -579,7 +634,7 @@ TEST(test_os_files, "os: temp_path, file_read, file_stat") {
     temp_path(a, sizeof(a), t, "obj");
     temp_path(b, sizeof(b), t, "obj");
     CHECK(a[0] && b[0] && strcmp(a, b) != 0);
-    CHECK(path_under(a, t, nullptr) && strstr(a, "\\obj.") && !strcmp(a + strlen(a) - 4, ".tmp"));
+    CHECK(path_under(a, t, nullptr) && strstr(a, SB_SEP "obj.") && !strcmp(a + strlen(a) - 4, ".tmp"));
     char small[16];
     temp_path(small, sizeof(small), t, "obj");
     CHECK(small[0] == 0);
@@ -600,12 +655,10 @@ TEST(test_os_files, "os: temp_path, file_read, file_stat") {
     CHECK(!file_read_capped(a, 9, &v) && v.count == 0);
     vec_free(&v);
 
-    // os_user_sid and os_owner_sd.
+#ifdef _WIN32
     char sid[128];
     CHECK(os_user_sid(sid, sizeof(sid)) && strncmp(sid, "S-1-", 4) == 0);
-    void* sd = nullptr;
-    CHECK(os_owner_sd(&sd) && sd != nullptr);
-    os_free_sd(sd);
+#endif
 }
 
 TEST(test_os_identity_content, "os: file_identity_content hashes content even without root") {
@@ -613,7 +666,7 @@ TEST(test_os_identity_content, "os: file_identity_content hashes content even wi
     test_temp_path8("idc", t, sizeof(t));
     mkdirs(t);
     CHECK(path_long(t, base, sizeof(base)));
-    snprintf(p, sizeof(p), "%s\\main.cpp", base);
+    snprintf(p, sizeof(p), "%s" SB_SEP "main.cpp", base);
     write_file(p, "const char* d = __DATE__;\n");
     const u64 old = now_filetime() - 10ull * 60 * 10000000;
     set_mtime(p, old);
@@ -632,6 +685,7 @@ TEST(test_os_identity_content, "os: file_identity_content hashes content even wi
     id_free(&c);
 }
 
+#ifdef _WIN32
 TEST(test_os_exec_hardening, "os: find_program and run_inherit reject scripts and CWD hijacking") {
     char t[CAP], base[CAP], bat[CAP], cmdf[CAP], out[CAP], err[512];
     test_temp_path8("exechard", t, sizeof(t));
@@ -686,35 +740,23 @@ TEST(test_os_exec_hardening, "os: find_program and run_inherit reject scripts an
         SetCurrentDirectoryW(old_cwd);
     }
 }
+#endif
 
 TEST(test_os_tc_load_hardening, "os: tc_load rejects m==0, UNC, device, zero digest, oversized") {
     char cl[CAP];
-    if (!find_program("clang-cl", cl, sizeof(cl))) {
-        printf("    clang-cl not on PATH: skipped\n");
+    if (!find_program(COMPILER, cl, sizeof(cl))) {
+        printf("    " COMPILER " not on PATH: skipped\n");
         return;
     }
     char store[CAP], err[512];
     test_temp_path8("tchard", store, sizeof(store));
     Digest a = {}, b = {};
-    CHECKF(toolchain_fingerprint(store, cl, &a, err, sizeof(err)), "%s", err);
+    CHECKF(fingerprint(store, cl, &a, err, sizeof(err)), "%s", err);
 
     // Find the cached tc file.
-    char pattern[CAP], file[CAP] = "";
-    snprintf(pattern, sizeof(pattern), "%s\\tc\\*", store);
-    wchar_t wp[CAP];
-    wide_from_utf8(wp, CAP, pattern);
-    WIN32_FIND_DATAW fd;
-    HANDLE fh = FindFirstFileW(wp, &fd);
-    CHECK(fh != INVALID_HANDLE_VALUE);
-    if (fh != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.cFileName[0] == L'.') continue;
-            char name[300];
-            utf8_from_wide(name, sizeof(name), fd.cFileName);
-            snprintf(file, sizeof(file), "%s\\tc\\%s", store, name);
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-    }
+    char tc[CAP], file[CAP];
+    snprintf(tc, sizeof(tc), "%s" SB_SEP "tc", store);
+    any_file_in(tc, file, sizeof(file));
     CHECK(file[0] != 0);
     if (!file[0]) return;
 
@@ -723,41 +765,39 @@ TEST(test_os_tc_load_hardening, "os: tc_load rejects m==0, UNC, device, zero dig
     u32 expected_runs = g_tc_runs;
 
     // m == 0
-    snprintf(bad, sizeof(bad), "%s\n0 C:\\Windows\n", hex);
+    snprintf(bad, sizeof(bad), "%s\n0 " A_FOLDER "\n", hex);
     CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
     CHECKF(g_tc_runs == ++expected_runs, "m==0 was accepted");
 
     // UNC directory
-    snprintf(bad, sizeof(bad), "%s\n12345 \\\\server\\share\\inc\n", hex);
+    snprintf(bad, sizeof(bad), "%s\n12345 " NETWORK_PATH "\n", hex);
     CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
     CHECKF(g_tc_runs == ++expected_runs, "UNC dir was accepted");
 
     // Device path
-    snprintf(bad, sizeof(bad), "%s\n12345 \\\\.\\C:\\Windows\n", hex);
+    snprintf(bad, sizeof(bad), "%s\n12345 " DEVICE_PATH "\n", hex);
     CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
     CHECKF(g_tc_runs == ++expected_runs, "device dir was accepted");
 
     // Zero digest
-    u64 win_mtime = 0;
-    wchar_t ww[] = L"C:\\Windows";
-    WIN32_FILE_ATTRIBUTE_DATA wa = {};
-    if (GetFileAttributesExW(ww, GetFileExInfoStandard, &wa))
-        win_mtime = (u64)wa.ftLastWriteTime.dwHighDateTime << 32 | wa.ftLastWriteTime.dwLowDateTime;
-    snprintf(bad, sizeof(bad), "0000000000000000000000000000000000000000000000000000000000000000\n%llu C:\\Windows\n",
+    u64 win_mtime = 0, win_size = 0;
+    bool is_dir = false;
+    CHECK(disk_stat(A_FOLDER, &win_mtime, &win_size, &is_dir) && is_dir);
+    snprintf(bad, sizeof(bad), "0000000000000000000000000000000000000000000000000000000000000000\n%llu " A_FOLDER "\n",
              (unsigned long long)(win_mtime ? win_mtime : 1));
     CHECK(file_write_atomic_ex(file, bad, strlen(bad), 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
     CHECKF(g_tc_runs == ++expected_runs, "zero digest was accepted");
 
     // Embedded NUL
-    u32 n = (u32)snprintf(bad, sizeof(bad), "%s\n%llu C:\\Windows\n", hex,
+    u32 n = (u32)snprintf(bad, sizeof(bad), "%s\n%llu " A_FOLDER "\n", hex,
                           (unsigned long long)(win_mtime ? win_mtime : 1));
     bad[n - 2] = 0;
     CHECK(file_write_atomic_ex(file, bad, n, 0, nullptr, 0));
-    CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+    CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
     CHECKF(g_tc_runs == ++expected_runs, "embedded NUL was accepted");
 
     // Oversized (> 256 KiB)
@@ -770,7 +810,7 @@ TEST(test_os_tc_load_hardening, "os: tc_load rejects m==0, UNC, device, zero dig
         big[64] = '\n';
         CHECK(file_write_atomic_ex(file, big, big_len, 0, nullptr, 0));
         free(big);
-        CHECK(toolchain_fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
+        CHECK(fingerprint(store, cl, &b, err, sizeof(err)) && digest_eq(a, b));
         CHECKF(g_tc_runs == ++expected_runs, "oversized tc file was accepted");
     }
 }

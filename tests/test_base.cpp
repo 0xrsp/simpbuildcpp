@@ -1,6 +1,6 @@
 #include "sb/base.h"
 #include "zc/test.h"
-#include <string.h>
+#include "test_util.h"
 
 using namespace sb;
 
@@ -28,20 +28,28 @@ TEST(test_hasher_str_prefix, "base: hasher strings are length-prefixed") {
 
 TEST(test_path_under, "base: path_under") {
     u32 off = 0;
-    CHECK(path_under("K:\\src\\a\\x.h", "k:/src/a", &off) && off == 9);
-    CHECK(path_under("K:\\src\\a", "K:\\src\\a\\", &off) && off == 8);
-    CHECK(!path_under("K:\\src\\ab\\x.h", "K:\\src\\a", nullptr));
-    CHECK(!path_under("K:\\sr", "K:\\src", nullptr));
+    CHECK(path_under(np("K:\\src\\a\\x.h"), np("K:/src/a"), &off) && off == 9);
+    CHECK(path_under(np("K:\\src\\a"), np("K:\\src\\a\\"), &off) && off == 8);
+    CHECK(!path_under(np("K:\\src\\ab\\x.h"), np("K:\\src\\a"), nullptr));
+    CHECK(!path_under(np("K:\\sr"), np("K:\\src"), nullptr));
+#ifdef _WIN32
+    CHECK(path_under("K:\\src\\a\\x.h", "k:/SRC/a", &off) && off == 9);
+#else
+    CHECK(!path_under("/src/A/x.h", "/src/a", nullptr));        // exact case
+    CHECK(!path_under("/src\\a", "/src", nullptr));             // '\' is part of a name
+    CHECK(!path_under("/src/a", "/", nullptr));                 // nobody's project or output folder
+#endif
 }
 
 static const char* norm(const char* in) {
     static char buf[256];
-    strcpy_s(buf, in);
+    str_copy(buf, sizeof(buf), in);
     path_normalize(buf);
     return buf;
 }
 
 TEST(test_path_normalize, "base: path_normalize") {
+#ifdef _WIN32
     CHECKF(strcmp(norm("k:/a//b/./c/../d/"), "K:\\a\\b\\d") == 0, "%s", norm("k:/a//b/./c/../d/"));
     CHECKF(strcmp(norm("C:\\..\\x"), "C:\\x") == 0, "%s", norm("C:\\..\\x"));
     CHECKF(strcmp(norm("C:\\"), "C:\\") == 0, "%s", norm("C:\\"));
@@ -49,6 +57,15 @@ TEST(test_path_normalize, "base: path_normalize") {
     CHECKF(strcmp(norm("a\\..\\..\\b"), "..\\b") == 0, "%s", norm("a\\..\\..\\b"));
     CHECKF(strcmp(norm("\\\\srv\\share\\x"), "\\\\srv\\share\\x") == 0, "%s", norm("\\\\srv\\share\\x"));
     CHECKF(strcmp(norm("./"), ".") == 0, "%s", norm("./"));
+#else
+    CHECKF(!strcmp(norm("/a//b/./c/../d/"), "/a/b/d"), "%s", norm("/a//b/./c/../d/"));
+    CHECKF(!strcmp(norm("/../x"), "/x"), "%s", norm("/../x"));
+    CHECKF(!strcmp(norm("/"), "/"), "%s", norm("/"));
+    CHECKF(!strcmp(norm("../../src/a.cpp"), "../../src/a.cpp"), "%s", norm("../../src/a.cpp"));
+    CHECKF(!strcmp(norm("a/../../b"), "../b"), "%s", norm("a/../../b"));
+    CHECKF(!strcmp(norm("./"), "."), "%s", norm("./"));
+    CHECKF(!strcmp(norm("/a\\b/C:/x"), "/a\\b/C:/x"), "%s", norm("/a\\b/C:/x"));     // '\' and ':' are ordinary
+#endif
 }
 
 static bool replaced(const char* text, const char* from, const char* to, const char* want) {
@@ -61,6 +78,7 @@ static bool replaced(const char* text, const char* from, const char* to, const c
 }
 
 TEST(test_text_replace_path, "base: text_replace_path") {
+#ifdef _WIN32
     CHECK(replaced("K:\\w\\src\\a.cpp(3): warning", "K:\\w", "<root>", "<root>\\src\\a.cpp(3): warning"));
     CHECK(replaced("k:/w/src/a.cpp k:\\wx\\b", "K:\\w", "<root>", "<root>/src/a.cpp k:\\wx\\b"));
     CHECK(replaced("x: C:\\Program\\ Files\\a.h \\\n", "C:\\Program Files", "<root>", "x: <root>\\a.h \\\n"));
@@ -69,32 +87,44 @@ TEST(test_text_replace_path, "base: text_replace_path") {
     // Drive root "K:\" must keep its trailing separator so it never matches words like "check:".
     CHECK(replaced("check: ok", "K:\\", "<root>", "check: ok"));
     CHECK(replaced("check: K:\\ ok", "K:\\", "<root>", "check: <root> ok"));
+#else
+    CHECK(replaced("/w/src/a.cpp(3): warning", "/w", "<root>", "<root>/src/a.cpp(3): warning"));
+    CHECK(replaced("/w/src/a.cpp /wx/b /W/c", "/w", "<root>", "<root>/src/a.cpp /wx/b /W/c"));
+    CHECK(replaced("x: /my\\ dir/a.h \\\n", "/my dir", "<root>", "x: <root>/a.h \\\n"));
+    CHECK(replaced("<root>/a.h <root>", "<root>", "/w", "/w/a.h /w"));
+    CHECK(replaced("", "/w", "<root>", ""));
+    // The end of a longer path isn't the root.
+    CHECK(replaced("/mnt/w/a.h (/w/inc) \"/w\" x=/w", "/w", "<root>", "/mnt/w/a.h (<root>/inc) \"<root>\" x=<root>"));
+#endif
 }
 
 TEST(test_path_normalize_security, "base: path_normalize UNC escape and deep paths") {
+#ifdef _WIN32
     // UNC: ".." must never escape \\server\share.
     CHECKF(strcmp(norm("\\\\srv\\share\\a\\..\\..\\..\\x"), "\\\\srv\\share\\x") == 0, "%s",
            norm("\\\\srv\\share\\a\\..\\..\\..\\x"));
     CHECKF(strcmp(norm("\\\\srv\\share\\..\\.."), "\\\\srv\\share\\") == 0, "%s", norm("\\\\srv\\share\\..\\.."));
     CHECKF(strcmp(norm("//srv/share/../../secret"), "\\\\srv\\share\\secret") == 0, "%s",
            norm("//srv/share/../../secret"));
+#endif
 
     // Deep >512-segment path: resolves all segments without truncation or overflow.
     char deep[4096];
-    strcpy_s(deep, "C:\\");
-    for (u32 i = 0; i < 600; i++) strcat_s(deep, "a\\");
-    for (u32 i = 0; i < 599; i++) strcat_s(deep, "..\\");
-    strcat_s(deep, "end");
+    str_copy(deep, sizeof(deep), np("C:\\"));
+    for (u32 i = 0; i < 600; i++) str_append(deep, sizeof(deep), "a" SB_SEP);
+    for (u32 i = 0; i < 599; i++) str_append(deep, sizeof(deep), ".." SB_SEP);
+    str_append(deep, sizeof(deep), "end");
     path_normalize(deep);
-    CHECKF(strcmp(deep, "C:\\a\\end") == 0, "%s", deep);
+    CHECKF(strcmp(deep, np("C:\\a\\end")) == 0, "%s", deep);
 
-    strcpy_s(deep, "C:\\");
-    for (u32 i = 0; i < 600; i++) strcat_s(deep, "a\\");
+    str_copy(deep, sizeof(deep), np("C:\\"));
+    for (u32 i = 0; i < 600; i++) str_append(deep, sizeof(deep), "a" SB_SEP);
     path_normalize(deep);
     CHECKF(strlen(deep) == 3 + 600 * 2 - 1, "len=%zu", strlen(deep));
 }
 
 TEST(test_path_safety_helpers, "base: path_is_device, path_is_reserved_name, path_has_ctrl") {
+#ifdef _WIN32
     CHECK(path_is_device("\\\\.\\PhysicalDrive0"));
     CHECK(path_is_device("\\\\?\\C:\\a"));
     CHECK(path_is_device("\\??\\C:\\a"));
@@ -104,6 +134,12 @@ TEST(test_path_safety_helpers, "base: path_is_device, path_is_reserved_name, pat
     CHECK(!path_is_device("\\\\srv\\share\\a"));
     CHECK(!path_is_device(""));
     CHECK(!path_is_device(nullptr));
+#else
+    CHECK(path_is_device("/dev/null") && path_is_device("/dev") && path_is_device("/proc/self/environ"));
+    CHECK(path_is_device("/sys/kernel/x"));
+    CHECK(!path_is_device("/device/a") && !path_is_device("/home/dev/a") && !path_is_device("dev/null"));
+    CHECK(!path_is_device("") && !path_is_device(nullptr));
+#endif
 
     CHECK(path_is_reserved_name("CON"));
     CHECK(path_is_reserved_name("con"));
@@ -122,9 +158,13 @@ TEST(test_path_safety_helpers, "base: path_is_device, path_is_reserved_name, pat
     CHECK(!path_is_reserved_name(""));
     CHECK(!path_is_reserved_name(nullptr));
 
+#ifdef _WIN32
     CHECK(path_has_reserved_component("C:\\dir\\NUL.obj"));
     CHECK(path_has_reserved_component("src/con/a.cpp"));
     CHECK(path_has_reserved_component("K:\\a\\COM3 .txt\\b"));
+#else
+    CHECK(!path_has_reserved_component("src/con/aux.c"));       // just names
+#endif
     CHECK(!path_has_reserved_component("C:\\dir\\null.obj"));
     CHECK(!path_has_reserved_component("K:\\src\\a.cpp"));
 

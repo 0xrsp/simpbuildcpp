@@ -4,26 +4,35 @@
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include "zc/test.h"
+#include "test_util.h"
 #include <stdio.h>
-#include <string.h>
-#include <windows.h>
 
 using namespace sb;
 static constexpr u32 CAP = sb::PATH_CAP;
-static const char* const CLANG = "C:\\llvm\\bin\\clang-cl.exe";
+// Programs for Windows are lowered on Linux too (only `build` refuses them), so what the manifest means is tested by one
+// set of command lines; those for Linux are in test_linux_cross.cpp. np() of both:
+static const char* const CLANG = "C:\\llvm\\bin\\clang-cl" SB_EXE_EXT;
+#define TOOLS "C:\\llvm\\bin\\"
+
+// Some program to `run`.
+#ifdef _WIN32
+#define SHELL "cmd.exe"
+#else
+#define SHELL "sh"
+#endif
 
 // ---- helpers ---------------------------------------------------------------------------------------------------
 
 static void put(const char* dir, const char* rel, const char* text) {
     char p[CAP];
-    snprintf(p, sizeof(p), "%s\\%s", dir, rel);
+    snprintf(p, sizeof(p), "%s" SB_SEP "%s", dir, np(rel));
     path_normalize(p);
     CHECKF(file_write_atomic_ex(p, text, strlen(text), ATOMIC_CREATE_DIRS, nullptr, 0), "write %s", p);
 }
 
 // A fresh project dir under the test temp dir.
 static const char* proj(const char* name, char* buf) {
-    test_temp_path8(name, buf, CAP);
+    test_temp_path8(np(name), buf, CAP);
     dir_create_all(buf);
     return buf;
 }
@@ -36,12 +45,14 @@ struct Loaded {
 
 static void load(Loaded* l, const char* dir, const char* config = "debug", const char* file = "simpbuild.sb") {
     char mf[CAP], build[CAP];
-    snprintf(mf, sizeof(mf), "%s\\%s", dir, file);
-    snprintf(build, sizeof(build), "%s\\build", dir);
-    ManifestOpts o = {mf, dir, build, config, CLANG};
+    snprintf(mf, sizeof(mf), "%s" SB_SEP "%s", dir, file);
+    snprintf(build, sizeof(build), "%s" SB_SEP "build", dir);
+    ManifestOpts o = {mf, dir, build, config, np(CLANG), "windows-x64", nullptr};
     graph_init(&l->g);
     l->ok = manifest_load(&o, &l->g, l->err, sizeof(l->err));
 }
+
+static bool starts(const char* text, const char* with) { return !strncmp(text, np(with), strlen(np(with))); }
 
 static const Edge* edge(const Loaded* l, const char* desc) {
     for (u32 i = 0; i < l->g.edges.count; i++)
@@ -49,15 +60,16 @@ static const Edge* edge(const Loaded* l, const char* desc) {
     return nullptr;
 }
 
-static bool has(const Edge* e, const char* needle) { return e && e->cmdline && strstr(e->cmdline, needle); }
+static bool has(const Edge* e, const char* needle) { return e && e->cmdline && strstr(e->cmdline, np(needle)); }
 
 // True when the edge's node list holds a node whose path ends with `suffix`.
 static bool lists(const Loaded* l, const Vec<u32>* v, const char* suffix) {
+    suffix = np(suffix);
     const u32 n = (u32)strlen(suffix);
     for (u32 i = 0; i < v->count; i++) {
         const char* p = l->g.nodes.data[v->data[i]].path;
         const u32 pn = (u32)strlen(p);
-        if (pn >= n && str_ieq(p + pn - n, suffix)) return true;
+        if (pn >= n && path_same(p + pn - n, suffix)) return true;
     }
     return false;
 }
@@ -88,9 +100,9 @@ TEST(test_mf_quoting, "manifest: quoting, comments, escapes") {
     const Edge* e = edge(&l, "CC a.cpp");
     CHECK(e);
     CHECKF(has(e, "\"-DSP=a b\""), "%s", e ? e->cmdline : "");
-    CHECK(has(e, " -DBS=c\\d "));
+    CHECK(e && strstr(e->cmdline, " -DBS=c\\d "));
     CHECK(has(e, "\"-DQ=\\\"x\\\"\""));         // a quote inside a token is literal
-    CHECK(has(e, "\"-DESC=\\\"y\\\\\""));       // "\"" and "\\" escapes
+    CHECK(e && strstr(e->cmdline, "\"-DESC=\\\"y\\\\\""));       // "\"" and "\\" escapes
     CHECK(has(e, " -D#H "));
     CHECK(has(e, " -DNO "));
     CHECK(!has(e, "comment"));
@@ -168,16 +180,20 @@ TEST(test_mf_variables, "manifest: variables, built-ins, $(out:x), name") {
 // ---- globs -------------------------------------------------------------------------------------------------------
 
 TEST(test_mf_glob_match, "manifest: glob matching") {
-    CHECK(glob_match("C:\\p\\*.cpp", "C:\\p\\a.cpp"));
+    CHECK(glob_match(np("C:\\p\\*.cpp"), np("C:\\p\\a.cpp")));
+#ifdef _WIN32
     CHECK(glob_match("C:\\p\\*.cpp", "c:\\P\\A.CPP"));
-    CHECK(!glob_match("C:\\p\\*.cpp", "C:\\p\\sub\\a.cpp"));
-    CHECK(glob_match("C:\\p\\**\\*.cpp", "C:\\p\\a.cpp"));
-    CHECK(glob_match("C:\\p\\**\\*.cpp", "C:\\p\\x\\y\\a.cpp"));
-    CHECK(glob_match("C:\\p\\a?.c", "C:\\p\\ab.c"));
-    CHECK(!glob_match("C:\\p\\a?.c", "C:\\p\\a.c"));
-    CHECK(glob_match("C:\\p\\**\\test_*.cpp", "C:\\p\\t\\test_x.cpp"));
-    CHECK(!glob_match("C:\\p\\**\\test_*.cpp", "C:\\p\\t\\xtest_x.cpp"));
-    CHECK(glob_match("C:\\p\\**", "C:\\p\\t\\u"));
+#else
+    CHECK(!glob_match("/p/*.cpp", "/p/a.CPP"));
+#endif
+    CHECK(!glob_match(np("C:\\p\\*.cpp"), np("C:\\p\\sub\\a.cpp")));
+    CHECK(glob_match(np("C:\\p\\**\\*.cpp"), np("C:\\p\\a.cpp")));
+    CHECK(glob_match(np("C:\\p\\**\\*.cpp"), np("C:\\p\\x\\y\\a.cpp")));
+    CHECK(glob_match(np("C:\\p\\a?.c"), np("C:\\p\\ab.c")));
+    CHECK(!glob_match(np("C:\\p\\a?.c"), np("C:\\p\\a.c")));
+    CHECK(glob_match(np("C:\\p\\**\\test_*.cpp"), np("C:\\p\\t\\test_x.cpp")));
+    CHECK(!glob_match(np("C:\\p\\**\\test_*.cpp"), np("C:\\p\\t\\xtest_x.cpp")));
+    CHECK(glob_match(np("C:\\p\\**"), np("C:\\p\\t\\u")));
 }
 
 TEST(test_mf_globs, "manifest: src globs, excludes, sorting, empty match") {
@@ -204,10 +220,10 @@ TEST(test_mf_globs, "manifest: src globs, excludes, sorting, empty match") {
     const Edge* all = edge(&l, "LIB all.lib");
     CHECK(one && all && edge(&l, "LIB none.lib"));
     if (one && all) {
-        CHECKF(!strcmp(one->rsp, "obj\\one\\src\\a.cpp.obj\nobj\\one\\src\\b.cpp.obj\nobj\\one\\src\\skip.cpp.obj\n"),
+        CHECKF(!strcmp(one->rsp, np("obj\\one\\src\\a.cpp.obj\nobj\\one\\src\\b.cpp.obj\nobj\\one\\src\\skip.cpp.obj\n")),
                "%s", one->rsp);
-        CHECKF(!strcmp(all->rsp, "obj\\all\\src\\a.cpp.obj\nobj\\all\\src\\b.cpp.obj\nobj\\all\\src\\sub\\c.cpp.obj\n"
-                                 "obj\\all\\src\\sub\\deep\\d.c.obj\n"), "%s", all->rsp);
+        CHECKF(!strcmp(all->rsp, np("obj\\all\\src\\a.cpp.obj\nobj\\all\\src\\b.cpp.obj\nobj\\all\\src\\sub\\c.cpp.obj\n"
+                                 "obj\\all\\src\\sub\\deep\\d.c.obj\n")), "%s", all->rsp);
     }
     CHECK(has(edge(&l, "CC src/sub/deep/d.c"), " -TC "));
     CHECK(has(edge(&l, "CC src/sub/deep/d.c"), " -std:c11 "));
@@ -268,9 +284,9 @@ TEST(test_mf_usage, "manifest: public / private usage requirements and the link 
     if (link) {
         CHECK(has(link, " /subsystem:windows "));
         CHECK(has(link, " /lF") && has(link, " /lA ") && !has(link, "/lAprivate"));
-        const char* a = strstr(link->cmdline, " .\\A.lib");
-        const char* b = strstr(link->cmdline, " .\\B.lib");
-        const char* c = strstr(link->cmdline, " .\\C.lib");      // private use of a static lib: still linked
+        const char* a = strstr(link->cmdline, np(" .\\A.lib"));
+        const char* b = strstr(link->cmdline, np(" .\\B.lib"));
+        const char* c = strstr(link->cmdline, np(" .\\C.lib"));      // private use of a static lib: still linked
         CHECKF(a && b && c && a < b && a < c, "%s", link->cmdline);
         CHECK(has(link, " fsys.lib") && has(link, " bsys.lib") && has(link, " csys.lib "));
         CHECK(has(link, " kernel32.lib user32.lib gdi32.lib"));
@@ -304,19 +320,19 @@ TEST(test_mf_lower_cc, "manifest: compile edges (debug / release, C / C++)") {
             graph_free(&l.g);
             return;
         }
-        CHECK(!strncmp(e->cmdline, "C:\\llvm\\bin\\clang-cl.exe /nologo -TP ", 37));
+        CHECK(starts(e->cmdline, TOOLS "clang-cl" SB_EXE_EXT " /nologo -TP "));
         char want[CAP * 2];
         snprintf(want, sizeof(want), " -I%s\\inc -imsvc%s\\sys /DWIN32 /D_WINDOWS ", d, d);
         CHECKF(has(e, want), "%s", e->cmdline);
         CHECK(has(e, rel ? " /O2 /Ob2 /DNDEBUG -std:c++23 -MT " : " /Ob0 /Od /RTC1 -std:c++23 -MTd -Zi "));
         CHECK(has(e, " -clang:-MD -clang:-MTobj\\x\\src\\m.cpp.obj -clang:-MFobj\\x\\src\\m.cpp.obj.d "
                      "/Foobj\\x\\src\\m.cpp.obj -c -- "));
-        snprintf(want, sizeof(want), "%s\\build", d);
-        CHECK(!strcmp(e->cwd, want));
+        snprintf(want, sizeof(want), "%s" SB_SEP "build", d);
+        CHECK(!strcmp(e->cwd, np(want)));
         snprintf(want, sizeof(want), "%s\\build\\obj\\x\\src\\m.cpp.obj.d", d);
-        CHECK(e->depfile && !strcmp(e->depfile, want));
+        CHECK(e->depfile && !strcmp(e->depfile, np(want)));
         snprintf(want, sizeof(want), "%s\\src\\m.cpp", d);
-        CHECK(e->source && !strcmp(e->source, want));
+        CHECK(e->source && !strcmp(e->source, np(want)));
         CHECK(lists(&l, &e->outs, "\\build\\obj\\x\\src\\m.cpp.obj"));
         CHECK(has(edge(&l, "CC src/c.c"), " -TC ") && has(edge(&l, "CC src/c.c"), " -std:c17 "));
         CHECK(l.g.config[0] == (rel ? 'r' : 'd'));
@@ -350,8 +366,8 @@ TEST(test_mf_lower_link, "manifest: rc, lib, link, dll edges") {
     const Edge* rc = edge(&l, "RC app/app.rc");
     CHECK(rc && rc->kind == EDGE_RC);
     if (rc) {
-        const char* start = "C:\\llvm\\bin\\llvm-rc.exe /nologo -DX=1 -DPLUG -DWIN32 -D_DEBUG ";
-        CHECKF(!strncmp(rc->cmdline, start, strlen(start)), "%s", rc->cmdline);
+        const char* start = TOOLS "llvm-rc" SB_EXE_EXT " /nologo -DX=1 -DPLUG -DWIN32 -D_DEBUG ";
+        CHECKF(starts(rc->cmdline, start), "%s", rc->cmdline);
         char want[CAP * 2];
         snprintf(want, sizeof(want), " -I%s\\sys /FO obj\\app\\app\\app.rc.res %s\\app\\app.rc", d, d);
         CHECKF(has(rc, want), "%s", rc->cmdline);
@@ -362,13 +378,13 @@ TEST(test_mf_lower_link, "manifest: rc, lib, link, dll edges") {
     CHECK(link && link->kind == EDGE_LINK);
     if (link) {
         char want[CAP * 2];
-        snprintf(want, sizeof(want), "C:\\llvm\\bin\\lld-link.exe /nologo @%s\\build\\rsp\\app.exe.rsp /out:app.exe "
+        snprintf(want, sizeof(want), TOOLS "lld-link" SB_EXE_EXT " /nologo @%s\\build\\rsp\\app.exe.rsp /out:app.exe "
                  "/pdb:app.pdb /subsystem:console /PDBSOURCEPATH:%s /machine:x64 /debug /INCREMENTAL /MANIFEST:NO "
                  ".\\plug.lib kernel32.lib", d, d);
-        CHECKF(!strncmp(link->cmdline, want, strlen(want)), "%s", link->cmdline);
+        CHECKF(starts(link->cmdline, want), "%s", link->cmdline);
         snprintf(want, sizeof(want), "%s\\build\\rsp\\app.exe.rsp", d);
-        CHECK(link->rspfile && !strcmp(link->rspfile, want));
-        CHECK(link->rsp && !strcmp(link->rsp, "obj\\app\\app\\main.cpp.obj\nobj\\app\\app\\app.rc.res\n"));
+        CHECK(link->rspfile && !strcmp(link->rspfile, np(want)));
+        CHECK(link->rsp && !strcmp(link->rsp, np("obj\\app\\app\\main.cpp.obj\nobj\\app\\app\\app.rc.res\n")));
         CHECK(lists(&l, &link->implicit, "\\build\\plug.lib"));
         CHECK(!has(link, "EMBED"));
     }
@@ -404,10 +420,10 @@ TEST(test_mf_lower_lib, "manifest: static lib edge (thin default, explicit thin,
     if (e) {
         char want[CAP * 2];
         snprintf(want, sizeof(want),
-                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:zcore.lib "
+                 TOOLS "llvm-lib" SB_EXE_EXT " /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:zcore.lib "
                  "@%s\\build\\rsp\\zcore.lib.rsp", d);
-        CHECKF(!strcmp(e->cmdline, want), "%s", e->cmdline);
-        CHECKF(!strcmp(e->rsp, "\"obj\\core\\a b.cpp.obj\"\n"), "%s", e->rsp);
+        CHECKF(!strcmp(e->cmdline, np(want)), "%s", e->cmdline);
+        CHECKF(!strcmp(e->rsp, np("\"obj\\core\\a b.cpp.obj\"\n")), "%s", e->rsp);
         CHECK(lists(&l, &e->outs, "\\build\\zcore.lib"));
     }
     const Edge* ethin = edge(&l, "LIB explicit_thin.lib");
@@ -415,18 +431,18 @@ TEST(test_mf_lower_lib, "manifest: static lib edge (thin default, explicit thin,
     if (ethin) {
         char want[CAP * 2];
         snprintf(want, sizeof(want),
-                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:explicit_thin.lib "
+                 TOOLS "llvm-lib" SB_EXE_EXT " /nologo /machine:x64 /llvmlibthin /llvmlibempty /out:explicit_thin.lib "
                  "@%s\\build\\rsp\\explicit_thin.lib.rsp", d);
-        CHECKF(!strcmp(ethin->cmdline, want), "%s", ethin->cmdline);
+        CHECKF(!strcmp(ethin->cmdline, np(want)), "%s", ethin->cmdline);
     }
     const Edge* efat = edge(&l, "LIB archive.lib");
     CHECK(efat && efat->kind == EDGE_LIB);
     if (efat) {
         char want[CAP * 2];
         snprintf(want, sizeof(want),
-                 "C:\\llvm\\bin\\llvm-lib.exe /nologo /machine:x64 /out:archive.lib "
+                 TOOLS "llvm-lib" SB_EXE_EXT " /nologo /machine:x64 /out:archive.lib "
                  "@%s\\build\\rsp\\archive.lib.rsp", d);
-        CHECKF(!strcmp(efat->cmdline, want), "%s", efat->cmdline);
+        CHECKF(!strcmp(efat->cmdline, np(want)), "%s", efat->cmdline);
     }
     graph_free(&l.g);
 }
@@ -436,16 +452,16 @@ TEST(test_mf_lower_cmd, "manifest: custom commands, generated sources, after") {
     proj("mf-cmd", d);
     put(d, "gen.txt", "");
     char cmd[CAP];
-    CHECK(find_program("cmd.exe", cmd, sizeof(cmd)));
+    CHECK(find_program(SHELL, cmd, sizeof(cmd)));
     put(d, "simpbuild.sb",
         "command gen\n"
         "    in gen.txt\n"
         "    out gen/g.cpp gen/g.h\n"
-        "    run cmd.exe /c echo x\n"
+        "    run " SHELL " /c echo x\n"
         "command two\n"
         "    out two.txt\n"
-        "    run cmd.exe /c echo a\n"
-        "    run cmd.exe /c echo 'b \"q&|%!\"'\n"
+        "    run " SHELL " /c echo a\n"
+        "    run " SHELL " /c echo 'b \"q&|%!\"'\n"
         "exe app\n"
         "    src $(build)/gen/g.cpp\n"
         "    after two\n");
@@ -511,16 +527,16 @@ TEST(test_mf_pch, "manifest: precompiled headers") {
     load(&l, d);
     LOAD_OK(l);
     char h[CAP], cpp[CAP], want[CAP * 2];
-    snprintf(h, sizeof(h), "%s\\build\\gen\\t\\pch.h", d);
-    snprintf(cpp, sizeof(cpp), "%s\\build\\gen\\t\\pch.cpp", d);
+    snprintf(h, sizeof(h), "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.h", d);
+    snprintf(cpp, sizeof(cpp), "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.cpp", d);
     // manifest_load must NOT write generated PCH files to disk; they are deferred into g.gen_files for exec_build.
     CHECK(!path_is_file(h) && !path_is_file(cpp));
     CHECKF(l.g.gen_files.count == 2, "gen_files %u", l.g.gen_files.count);
     const char* h_text = nullptr;
     const char* cpp_text = nullptr;
     for (u32 i = 0; i < l.g.gen_files.count; i++) {
-        if (str_ieq(l.g.gen_files.data[i].path, h)) h_text = l.g.gen_files.data[i].content;
-        if (str_ieq(l.g.gen_files.data[i].path, cpp)) cpp_text = l.g.gen_files.data[i].content;
+        if (path_same(l.g.gen_files.data[i].path, h)) h_text = l.g.gen_files.data[i].content;
+        if (path_same(l.g.gen_files.data[i].path, cpp)) cpp_text = l.g.gen_files.data[i].content;
     }
     CHECKF(h_text && strstr(h_text, "#include <windows.h>\n#include \"imgui.h\"\n"), "%s", h_text ? h_text : "(none)");
     CHECK(h_text && !strstr(h_text, d));                // no absolute paths (content-hashed, shared across worktrees)
@@ -531,7 +547,7 @@ TEST(test_mf_pch, "manifest: precompiled headers") {
         snprintf(want, sizeof(want), " /Yc%s /Fpobj\\t\\t.pch /FI%s ", h, h);
         CHECKF(has(p, want), "%s", p->cmdline);
         CHECK(lists(&l, &p->outs, "\\build\\obj\\t\\t.pch") && lists(&l, &p->outs, "\\build\\obj\\t\\pch.cpp.obj"));
-        CHECK(p->source && strstr(p->source, "\\gen\\t\\pch.cpp"));
+        CHECK(p->source && strstr(p->source, np("\\gen\\t\\pch.cpp")));
     }
     const Edge* a = edge(&l, "CC a.cpp");
     snprintf(want, sizeof(want), " /Yu%s /Fpobj\\t\\t.pch /FI%s ", h, h);
@@ -539,7 +555,7 @@ TEST(test_mf_pch, "manifest: precompiled headers") {
     CHECK(a && lists(&l, &a->implicit, "\\build\\obj\\t\\t.pch") && lists(&l, &a->order_only, "\\build\\obj\\t\\t.pch"));
     CHECK(!has(edge(&l, "CC odd.cpp"), "/Yu") && !has(edge(&l, "CC c.c"), "/Yu"));
     const Edge* lib = edge(&l, "LIB t.lib");
-    CHECK(lib && strstr(lib->rsp, "obj\\t\\pch.cpp.obj"));
+    CHECK(lib && strstr(lib->rsp, np("obj\\t\\pch.cpp.obj")));
     graph_free(&l.g);
 }
 
@@ -567,9 +583,9 @@ TEST(test_mf_imports, "manifest: imports with base dirs, global names") {
         "    src main.cpp\n"
         "    use zc\n");
     char mf[CAP], build[CAP];
-    snprintf(mf, sizeof(mf), "%s\\manifests\\top.sb", d);
-    snprintf(build, sizeof(build), "%s\\build", d);
-    ManifestOpts o = {mf, d, build, "debug", CLANG};
+    snprintf(mf, sizeof(mf), "%s" SB_SEP "manifests" SB_SEP "top.sb", d);
+    snprintf(build, sizeof(build), "%s" SB_SEP "build", d);
+    ManifestOpts o = {mf, d, build, "debug", np(CLANG), "windows-x64", nullptr};
     Loaded l;
     graph_init(&l.g);
     l.ok = manifest_load(&o, &l.g, l.err, sizeof(l.err));
@@ -701,7 +717,7 @@ static void expect_error(const char* name, const char* text, const char* want_li
     Loaded l;
     load(&l, d);
     char pos[CAP + 16];
-    snprintf(pos, sizeof(pos), "%s\\simpbuild.sb:%s: ", d, want_line);
+    snprintf(pos, sizeof(pos), "%s" SB_SEP "simpbuild.sb:%s: ", d, want_line);
     CHECKF(!l.ok && strstr(l.err, pos) == l.err && strstr(l.err, want_msg), "%s: got '%s'", name, l.err);
     graph_free(&l.g);
 }
@@ -732,7 +748,7 @@ TEST(test_mf_errors, "manifest: errors name file:line") {
     Loaded l;
     load(&l, d);
     char pos[CAP + 16];
-    snprintf(pos, sizeof(pos), "%s\\sub\\x.sb:3: unknown target 'missing'", d);
+    snprintf(pos, sizeof(pos), "%s" SB_SEP "sub" SB_SEP "x.sb:3: unknown target 'missing'", d);
     CHECKF(!l.ok && !strcmp(l.err, pos), "%s", l.err);
     graph_free(&l.g);
     // Unknown config.
@@ -787,7 +803,7 @@ TEST(test_mf_manual_and_cmd_globs, "manifest: manual targets and command input g
         "command pack\n"
         "    in data/** !data/skip.txt\n"
         "    out pack.stamp\n"
-        "    run cmd.exe /c echo ok\n"
+        "    run " SHELL " /c echo ok\n"
         "    manual\n");
     Loaded l;
     load(&l, d);
@@ -814,15 +830,23 @@ TEST(test_mf_manual_and_cmd_globs, "manifest: manual targets and command input g
 
 // ---- security regressions ----------------------------------------------------------------------------------------
 
+#ifdef _WIN32
+#define ABSOLUTE "C:\\"
+#else
+#define ABSOLUTE "/"
+#endif
+
 TEST(test_mf_sec_out_containment, "manifest security: P_OUT path traversal, absolute, UNC, device, reserved rejected") {
-    expect_error("mf-sec-out1", "command c\n    out ../escape.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
-    expect_error("mf-sec-out2", "command c\n    out C:\\escape.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
-    expect_error("mf-sec-out3", "command c\n    out //server/share/x.txt\n    run cmd.exe /c echo ok\n", "2", "network or device");
-    expect_error("mf-sec-out4", "command c\n    out \\\\.\\NUL\n    run cmd.exe /c echo ok\n", "2", "network or device");
-    expect_error("mf-sec-out5", "command c\n    out sub/CON.txt\n    run cmd.exe /c echo ok\n", "2", "invalid `out` path");
-    expect_error("mf-sec-out6", "command c\n    out .\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out1", "command c\n    out ../escape.txt\n    run " SHELL " /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out2", "command c\n    out " ABSOLUTE "escape.txt\n    run " SHELL " /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out3", "command c\n    out //server/share/x.txt\n    run " SHELL " /c echo ok\n", "2", "network or device");
+    expect_error("mf-sec-out4", "command c\n    out " DEVICE_PATH "\n    run " SHELL " /c echo ok\n", "2", "network or device");
+#ifdef _WIN32
+    expect_error("mf-sec-out5", "command c\n    out sub/CON.txt\n    run " SHELL " /c echo ok\n", "2", "invalid `out` path");
+#endif
+    expect_error("mf-sec-out6", "command c\n    out .\n    run " SHELL " /c echo ok\n", "2", "escapes the build directory");
     // Second output on the same line also checked in P_OUT resolution.
-    expect_error("mf-sec-out7", "command c\n    out ok.txt ../escape2.txt\n    run cmd.exe /c echo ok\n", "2", "escapes the build directory");
+    expect_error("mf-sec-out7", "command c\n    out ok.txt ../escape2.txt\n    run " SHELL " /c echo ok\n", "2", "escapes the build directory");
 }
 
 TEST(test_mf_sec_names, "manifest security: target names, case duplicates, P_NAME, config names") {
@@ -918,11 +942,9 @@ TEST(test_mf_sec_var_bomb_and_glob, "manifest security: variable expansion bomb,
 
     // Glob catastrophic backtracking test: must finish instantaneously.
     const u64 t0 = now_ms();
-    CHECK(!glob_match("C:\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\a",
-                      "C:\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\b"));
-    CHECK(!glob_match("C:\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\z",
-                      "C:\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\b"));
-    CHECK(glob_match("C:\\**\\**\\**\\*.cpp", "C:\\x\\y\\z.cpp"));
+    CHECK(!glob_match(np("C:\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\**\\a"), np("C:\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\x\\b")));
+    CHECK(!glob_match(np("C:\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\a\\**\\z"), np("C:\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\a\\b")));
+    CHECK(glob_match(np("C:\\**\\**\\**\\*.cpp"), np("C:\\x\\y\\z.cpp")));
     CHECKF(now_ms() - t0 < 500, "glob backtracking took %llu ms", (unsigned long long)(now_ms() - t0));
 
     // .bat / .cmd rejected in command `run` (including trailing dots/spaces).
@@ -934,7 +956,7 @@ TEST(test_mf_sec_var_bomb_and_glob, "manifest security: variable expansion bomb,
     expect_error("mf-sec-unc1", "import //server/share/evil.sb\n", "1", "network or device");
     expect_error("mf-sec-unc2", "require pkg //server/share/dir\n", "1", "network or device");
     expect_error("mf-sec-unc3", "lib x\n    src //server/share/a.cpp\n", "2", "network or device");
-    expect_error("mf-sec-dev1", "lib x\n    src \\\\.\\COM1\n", "2", "network or device");
+    expect_error("mf-sec-dev1", "lib x\n    src " DEVICE_PATH "\n", "2", "network or device");
 
     // Deep `use` chain (> 256) rejected cleanly without stack overflow.
     proj("mf-sec-depth", d);
@@ -968,11 +990,11 @@ TEST(test_mf_after_binary_and_link_after, "manifest: binary `after` and `link-af
         "command gen_hdr\n"
         "    in gen.txt\n"
         "    out gen/hdr.h\n"
-        "    run cmd.exe /c echo //hdr\n"
+        "    run " SHELL " /c echo //hdr\n"
         "command runtime_fx\n"
         "    in gen.txt\n"
         "    out fx/.stamp\n"
-        "    run cmd.exe /c echo ok\n"
+        "    run " SHELL " /c echo ok\n"
         "dll plug\n"
         "    src plugin.c\n"
         "exe helper\n"

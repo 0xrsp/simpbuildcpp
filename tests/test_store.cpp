@@ -4,10 +4,16 @@
 #include "zc/fileio.h"
 #include "zc/str.h"
 #include "zc/test.h"
-#include <winioctl.h>
+#include "test_util.h"
+#include <atomic>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winioctl.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace sb;
 
@@ -25,7 +31,7 @@ static bool write_file(const char* path, const void* data, u32 len) {
     char dir[sb::PATH_CAP];
     path_dir_of(dir, sizeof(dir), path);
     if (dir[0]) dir_create_all(dir);
-    return write_file_atomic(path, data, len, nullptr, 0);     // the store's: POSIX rename + retries
+    return disk_write_atomic(path, data, len, nullptr, 0);     // the store's: POSIX rename + retries
 }
 
 static bool exists(const char* path) { return path_is_file(path); }
@@ -33,14 +39,14 @@ static bool exists(const char* path) { return path_is_file(path); }
 static void result_file(const Store* s, const Digest& r, const char* ext, char* out) {
     char hex[65], sub[96];
     digest_hex(r, hex);
-    snprintf(sub, sizeof(sub), "r\\%.2s\\%s%s", hex, hex, ext);
+    snprintf(sub, sizeof(sub), "r" SB_SEP "%.2s" SB_SEP "%s%s", hex, hex, ext);
     store_path(s, out, sb::PATH_CAP, sub);
 }
 
 static void manifest_file(const Store* s, const Digest& k, char* out) {
     char hex[65], sub[96];
     digest_hex(k, hex);
-    snprintf(sub, sizeof(sub), "m\\%.2s\\%s", hex, hex);
+    snprintf(sub, sizeof(sub), "m" SB_SEP "%.2s" SB_SEP "%s", hex, hex);
     store_path(s, out, sb::PATH_CAP, sub);
 }
 
@@ -50,7 +56,7 @@ static ManifestEntry make_entry(u32 tag, u32 ndeps, const Digest& r) {
     e.result = r;
     for (u32 i = 0; i < ndeps; i++) {
         char p[128];
-        snprintf(p, sizeof(p), "%s\\dir with space\\h%u_%u.h", ROOT_TOKEN, tag, i);
+        snprintf(p, sizeof(p), "%s" SB_SEP "dir with space" SB_SEP "h%u_%u.h", ROOT_TOKEN, tag, i);
         DepRec* d = vec_push(&e.deps);
         d->path = _strdup(p);
         d->id = digest_of(p, (u32)strlen(p));
@@ -74,10 +80,9 @@ static bool entry_consistent(const ManifestEntry& e) {
 }
 
 static u64 file_size(const char* path) {
-    wchar_t w[WCAP];
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!to_wide(path, w) || !GetFileAttributesExW(w, GetFileExInfoStandard, &a)) return ~0ull;
-    return (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    u64 m = 0, size = 0;
+    bool dir = false;
+    return disk_stat(path, &m, &size, &dir) ? size : ~0ull;
 }
 
 // ---- open / sizes --------------------------------------------------------------------------------------------
@@ -90,7 +95,7 @@ TEST(test_store_open, "store: open creates and normalizes the dir") {
     Store s;
     CHECKF(store_open(&s, messy, err, sizeof(err)), "%s", err);
     char want[sb::PATH_CAP];
-    snprintf(want, sizeof(want), "%s\\sub\\cache", p);
+    snprintf(want, sizeof(want), "%s" SB_SEP "sub" SB_SEP "cache", p);
     path_normalize(want);
     CHECKF(strcmp(s.dir, want) == 0, "%s vs %s", s.dir, want);
     static const char* subs[] = { "m", "r", "tc", "log" };
@@ -101,8 +106,8 @@ TEST(test_store_open, "store: open creates and normalizes the dir") {
     }
     CHECK(s.max_bytes > 0);
     char q[sb::PATH_CAP];
-    store_path(&s, q, sizeof(q), "r\\ab\\x.obj");
-    snprintf(want, sizeof(want), "%s\\r\\ab\\x.obj", s.dir);
+    store_path(&s, q, sizeof(q), "r" SB_SEP "ab" SB_SEP "x.obj");
+    snprintf(want, sizeof(want), "%s" SB_SEP "r" SB_SEP "ab" SB_SEP "x.obj", s.dir);
     CHECK(strcmp(q, want) == 0);
 }
 
@@ -164,7 +169,7 @@ TEST(test_manifest_roundtrip, "store: manifest round trip, newest first, dedupe,
         const ManifestEntry& a = m.entries.data[2];
         CHECK(digest_eq(a.result, dg(101)) && a.deps.count == 3);
         if (a.deps.count == 3) {
-            CHECKF(strcmp(a.deps.data[0].path, "<root>\\dir with space\\h1_0.h") == 0, "%s", a.deps.data[0].path);
+            CHECKF(strcmp(a.deps.data[0].path, "<root>" SB_SEP "dir with space" SB_SEP "h1_0.h") == 0, "%s", a.deps.data[0].path);
             CHECK(digest_eq(a.deps.data[0].id, e1.deps.data[0].id));
             CHECK(strcmp(a.deps.data[2].path, e1.deps.data[2].path) == 0);
             CHECK(digest_eq(a.deps.data[2].id, dg(555)));
@@ -298,11 +303,11 @@ TEST(test_result_roundtrip, "store: result put / get round trip") {
     Store s;
     if (!open_temp(&s, "res")) return;
     char src[sb::PATH_CAP], dest[sb::PATH_CAP], err[256];
-    test_temp_path8("res-src\\a.obj", src, sizeof(src));
-    test_temp_path8("res-dest\\deep er\\dir\\a.obj", dest, sizeof(dest));
+    test_temp_path8("res-src" SB_SEP "a.obj", src, sizeof(src));
+    test_temp_path8("res-dest" SB_SEP "deep er" SB_SEP "dir" SB_SEP "a.obj", dest, sizeof(dest));
     const u32 size = 3 * 1024 * 1024 + 17;     // more than one copy buffer
     char* obj = make_obj(src, size, 1);
-    const char* text = "<root>\\src\\a.cpp(3): warning: x\nobj: <root>\\a.h\n";
+    const char* text = "<root>" SB_SEP "src" SB_SEP "a.cpp(3): warning: x\nobj: <root>" SB_SEP "a.h\n";
     Digest r = dg(42);
     Vec<char> out = {};
     CHECK(!store_result_get(&s, r, dest, &out, err, sizeof(err)) && !err[0]);
@@ -311,18 +316,18 @@ TEST(test_result_roundtrip, "store: result put / get round trip") {
     CHECK(file_equals(dest, obj, size));
     CHECK(out.data && out.count == strlen(text) && strcmp(out.data, text) == 0);
     // No temp files left next to the destination or in the store.
-    char pat[sb::PATH_CAP];
-    test_temp_path8("res-dest\\deep er\\dir\\*.tmp", pat, sizeof(pat));
-    wchar_t w[WCAP];
-    WIN32_FIND_DATAW fd;
-    to_wide(pat, w);
-    HANDLE f = FindFirstFileW(w, &fd);
-    CHECK(f == INVALID_HANDLE_VALUE);
-    if (f != INVALID_HANDLE_VALUE) FindClose(f);
+    char dir[sb::PATH_CAP];
+    path_dir_of(dir, sizeof(dir), dest);
+    u32 tmps = 0;
+    auto count_tmp = [](void* user, const DiskEntry* e) {
+        if (name_ends_with(e->name, ".tmp")) ++*(u32*)user;
+        return true;
+    };
+    CHECK(disk_list(dir, DL_NAMES, count_tmp, &tmps) == DL_OK && tmps == 0);
 
     // Empty text and an empty object.
     char src2[sb::PATH_CAP];
-    test_temp_path8("res-src\\empty.obj", src2, sizeof(src2));
+    test_temp_path8("res-src" SB_SEP "empty.obj", src2, sizeof(src2));
     free(make_obj(src2, 0, 2));
     CHECK(store_result_put(&s, dg(43), src2, "", 0, err, sizeof(err)));
     CHECK(store_result_get(&s, dg(43), dest, &out, err, sizeof(err)));
@@ -331,7 +336,7 @@ TEST(test_result_roundtrip, "store: result put / get round trip") {
 
     // Put of a missing object fails with a message and stores nothing.
     char missing[sb::PATH_CAP];
-    test_temp_path8("res-src\\nope.obj", missing, sizeof(missing));
+    test_temp_path8("res-src" SB_SEP "nope.obj", missing, sizeof(missing));
     CHECK(!store_result_put(&s, dg(44), missing, "x", 1, err, sizeof(err)) && err[0]);
     char p[sb::PATH_CAP];
     result_file(&s, dg(44), ".obj", p);
@@ -411,9 +416,18 @@ TEST(test_result_lru, "store: result get touches the cached object") {
     vec_free(&out);
 }
 
-static bool first_extent_lcn(const char* path8, LONGLONG* out_lcn) {
-    wchar_t w[WCAP];
-    if (!to_wide(path8, w)) return false;
+#ifdef _WIN32
+static constexpr bool CLONES_VISIBLE = true;
+#else
+static constexpr bool CLONES_VISIBLE = false;
+#endif
+
+// Where a file's first block is on the volume. False where that can't be asked (Linux: the checks on what the files
+// hold stay).
+static bool first_extent_lcn(const char* path8, i64* out_lcn) {
+#ifdef _WIN32
+    wchar_t w[sb::PATH_CAP];
+    if (!wide_from_utf8(w, sb::PATH_CAP, path8)) return false;
     HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -428,6 +442,11 @@ static bool first_extent_lcn(const char* path8, LONGLONG* out_lcn) {
     if (rp->ExtentCount < 1 || rp->Extents[0].Lcn.QuadPart == -1) return false;
     *out_lcn = rp->Extents[0].Lcn.QuadPart;
     return true;
+#else
+    (void)path8;
+    (void)out_lcn;
+    return false;
+#endif
 }
 
 TEST(test_result_clone_boundaries, "store: result boundary sizes round trip and fresh mtime") {
@@ -491,8 +510,8 @@ TEST(test_result_clone_cow_and_extents, "store: block clone extent sharing and c
     CHECKF(store_result_get(&s, r, dest1, &out, err, sizeof(err)), "%s", err);
     CHECK(file_equals(dest1, obj, sz));
 
-    LONGLONG src_lcn = 0, cache_lcn = 0, dest1_lcn = 0;
-    if (s.clone_cluster > 0) {
+    i64 src_lcn = 0, cache_lcn = 0, dest1_lcn = 0;
+    if (CLONES_VISIBLE && s.clone_cluster > 0) {
         CHECK(first_extent_lcn(src, &src_lcn));
         CHECK(first_extent_lcn(cached, &cache_lcn));
         CHECK(first_extent_lcn(dest1, &dest1_lcn));
@@ -500,19 +519,14 @@ TEST(test_result_clone_cow_and_extents, "store: block clone extent sharing and c
                (long long)cache_lcn, (long long)dest1_lcn);
     }
 
-    // Overwrite dest1's first 64 bytes in-place (OPEN_EXISTING, no delete/rename) to trigger CoW.
-    wchar_t wdest1[WCAP];
-    CHECK(to_wide(dest1, wdest1));
-    HANDLE h = CreateFileW(wdest1, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    CHECK(h != INVALID_HANDLE_VALUE);
-    if (h != INVALID_HANDLE_VALUE) {
+    // Overwrite dest1's first 64 bytes in-place (no delete/rename) to trigger CoW.
+    FILE* h = fopen(dest1, "r+b");
+    CHECK(h != nullptr);
+    if (h) {
         char z64[64];
         memset(z64, 'Z', sizeof(z64));
-        DWORD wr = 0;
-        CHECK(WriteFile(h, z64, sizeof(z64), &wr, nullptr) && wr == sizeof(z64));
-        FlushFileBuffers(h);
-        CloseHandle(h);
+        CHECK(fwrite(z64, 1, sizeof(z64), h) == sizeof(z64));
+        fclose(h);
     }
 
     // dest1 has the in-place mutation in [0..64) and original bytes in [64..sz).
@@ -532,8 +546,8 @@ TEST(test_result_clone_cow_and_extents, "store: block clone extent sharing and c
     CHECKF(store_result_get(&s, r, dest2, &out, err, sizeof(err)), "%s", err);
     CHECK(file_equals(dest2, obj, sz));
 
-    if (s.clone_cluster > 0) {
-        LONGLONG dest1_after = 0, cache_after = 0, dest2_lcn = 0;
+    if (CLONES_VISIBLE && s.clone_cluster > 0) {
+        i64 dest1_after = 0, cache_after = 0, dest2_lcn = 0;
         CHECK(first_extent_lcn(dest1, &dest1_after));
         CHECK(first_extent_lcn(cached, &cache_after));
         CHECK(first_extent_lcn(dest2, &dest2_lcn));
@@ -547,12 +561,8 @@ TEST(test_result_clone_cow_and_extents, "store: block clone extent sharing and c
 }
 
 TEST(test_result_clone_env_disable, "store: SIMPBUILD_CLONE=0 disables block cloning") {
-    wchar_t saved[256] = {};
-    SetLastError(0);
-    DWORD n = GetEnvironmentVariableW(L"SIMPBUILD_CLONE", saved, ARRAY_COUNT(saved));
-    bool had_env = n > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
-
-    CHECK(SetEnvironmentVariableW(L"SIMPBUILD_CLONE", L"0") != 0);
+    EnvKeep keep("SIMPBUILD_CLONE");
+    env_set("SIMPBUILD_CLONE", "0");
     Store s = {};
     if (open_temp(&s, "clonenv")) {
         CHECKF(s.clone_cluster == 0, "%u", s.clone_cluster);
@@ -570,7 +580,6 @@ TEST(test_result_clone_env_disable, "store: SIMPBUILD_CLONE=0 disables block clo
         vec_free(&out);
         free(obj);
     }
-    SetEnvironmentVariableW(L"SIMPBUILD_CLONE", had_env ? saved : nullptr);
 }
 
 // ---- concurrency -------------------------------------------------------------------------------------------------
@@ -582,16 +591,15 @@ struct ConcCtx {
     u32 obj_size;
     char src[sb::PATH_CAP];
     char dest[sb::PATH_CAP];
-    volatile long corrupt;
-    volatile long loads_ok, gets_ok, errors;
+    std::atomic<u32> corrupt, loads_ok, gets_ok, errors;
     char first_err[256];
 };
 
 static void conc_error(ConcCtx* c, const char* what) {
-    if (InterlockedIncrement(&c->errors) == 1) snprintf(c->first_err, sizeof(c->first_err), "%s", what);
+    if (++c->errors == 1) snprintf(c->first_err, sizeof(c->first_err), "%s", what);
 }
 
-static DWORD WINAPI conc_thread(void* arg) {
+static void conc_thread(void* arg) {
     ConcCtx* c = (ConcCtx*)arg;
     Vec<char> out = {};
     char err[256];
@@ -601,26 +609,25 @@ static DWORD WINAPI conc_thread(void* arg) {
         free_entry(&e);
         Manifest m = {};
         if (store_manifest_load(c->s, dg(777), &m)) {
-            InterlockedIncrement(&c->loads_ok);
-            if (m.entries.count > 16) InterlockedIncrement(&c->corrupt);
+            ++c->loads_ok;
+            if (m.entries.count > 16) ++c->corrupt;
             for (u32 i = 0; i < m.entries.count; i++)
-                if (!entry_consistent(m.entries.data[i])) InterlockedIncrement(&c->corrupt);
+                if (!entry_consistent(m.entries.data[i])) ++c->corrupt;
         }
         manifest_free(&m);
         // Everybody stores and fetches the same result.
         const char* text = "shared text\n";
         if (!store_result_put(c->s, dg(888), c->src, text, (u32)strlen(text), err, sizeof(err))) conc_error(c, err);
         if (store_result_get(c->s, dg(888), c->dest, &out, err, sizeof(err))) {
-            InterlockedIncrement(&c->gets_ok);
+            ++c->gets_ok;
             if (strcmp(out.data, text) != 0 || !file_equals(c->dest, c->obj, c->obj_size))
-                InterlockedIncrement(&c->corrupt);
+                ++c->corrupt;
         } else if (err[0]) {
             conc_error(c, err);
         }
         store_log(c->s, EV_HIT, it, "concurrent");
     }
     vec_free(&out);
-    return 0;
 }
 
 TEST(test_store_concurrent, "store: concurrent manifest_add / result put+get never read corrupt data") {
@@ -632,10 +639,10 @@ TEST(test_store_concurrent, "store: concurrent manifest_add / result put+get nev
     test_temp_path8("conc-obj.bin", shared, sizeof(shared));
     char* obj = make_obj(shared, size, 5);
     static ConcCtx ctx[N];
-    HANDLE th[N];
+    void* th[N];
     for (u32 i = 0; i < N; i++) {
         ConcCtx* c = &ctx[i];
-        memset(c, 0, sizeof(*c));
+        c->corrupt = c->loads_ok = c->gets_ok = c->errors = 0;
         c->s = &s;
         c->index = i + 1;
         c->obj = obj;
@@ -644,26 +651,27 @@ TEST(test_store_concurrent, "store: concurrent manifest_add / result put+get nev
         snprintf(name, sizeof(name), "conc-src-%u.obj", i);
         test_temp_path8(name, c->src, sizeof(c->src));
         write_file(c->src, obj, size);
-        snprintf(name, sizeof(name), "conc-dest-%u\\x.obj", i);
+        snprintf(name, sizeof(name), "conc-dest-%u" SB_SEP "x.obj", i);
         test_temp_path8(name, c->dest, sizeof(c->dest));
-        th[i] = CreateThread(nullptr, 0, conc_thread, c, 0, nullptr);
+        th[i] = thread_start(conc_thread, c, 0);
+        CHECK(th[i] != nullptr);
     }
-    WaitForMultipleObjects(N, th, TRUE, INFINITE);
-    long corrupt = 0, loads = 0, gets = 0, errors = 0;
+    for (void* t : th)
+        if (t) thread_join(t);
+    u32 corrupt = 0, loads = 0, gets = 0, errors = 0;
     const char* first_err = "";
     for (u32 i = 0; i < N; i++) {
-        CloseHandle(th[i]);
         corrupt += ctx[i].corrupt;
         loads += ctx[i].loads_ok;
         gets += ctx[i].gets_ok;
         errors += ctx[i].errors;
         if (ctx[i].errors && !first_err[0]) first_err = ctx[i].first_err;
     }
-    CHECKF(corrupt == 0, "corrupt reads: %ld", corrupt);
-    CHECKF(errors == 0, "errors: %ld (%s)", errors, first_err);
-    CHECKF(loads > (long)(N * 40 * 9 / 10), "loads ok: %ld", loads);
-    CHECKF(gets > (long)(N * 40 * 9 / 10), "gets ok: %ld", gets);
-    if (g_verbose) printf("    loads %ld gets %ld of %u\n", loads, gets, N * 40);
+    CHECKF(corrupt == 0, "corrupt reads: %u", corrupt);
+    CHECKF(errors == 0, "errors: %u (%s)", errors, first_err);
+    CHECKF(loads > N * 40 * 9 / 10, "loads ok: %u", loads);
+    CHECKF(gets > N * 40 * 9 / 10, "gets ok: %u", gets);
+    if (g_verbose) printf("    loads %u gets %u of %u\n", loads, gets, N * 40);
     Manifest m = {};
     CHECK(store_manifest_load(&s, dg(777), &m) && m.entries.count == 16);
     manifest_free(&m);
@@ -698,16 +706,15 @@ TEST(test_store_log_stats, "store: log + stats") {
     longd[sizeof(longd) - 1] = 0;
     store_log(&s, EV_ERROR, 1, longd);
     char lp[sb::PATH_CAP];
-    store_path(&s, lp, sizeof(lp), "log\\events.log");
+    store_path(&s, lp, sizeof(lp), "log" SB_SEP "events.log");
     // Garbage lines are skipped.
     {
-        wchar_t w[WCAP];
-        to_wide(lp, w);
-        HANDLE h = CreateFileW(w, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        const char* junk = "garbage line\n123 hit\n123 bogus 5 x\n\n99 hit 7x\n";
-        DWORD wr;
-        WriteFile(h, junk, (DWORD)strlen(junk), &wr, nullptr);
-        CloseHandle(h);
+        FILE* h = fopen(lp, "ab");
+        CHECK(h != nullptr);
+        if (h) {
+            fputs("garbage line\n123 hit\n123 bogus 5 x\n\n99 hit 7x\n", h);
+            fclose(h);
+        }
     }
     store_log(&s, EV_RUN, 2, "link");
     CHECK(count_lines(lp) == 10);
@@ -745,8 +752,8 @@ TEST(test_store_log_rotate, "store: log rotation") {
     for (u32 i = 0; i < 50; i++) store_log(&s, EV_MISS, i, "rotation test line");
     g_log_rotate_bytes = saved;
     char p0[sb::PATH_CAP], p1[sb::PATH_CAP];
-    store_path(&s, p0, sizeof(p0), "log\\events.log");
-    store_path(&s, p1, sizeof(p1), "log\\events.1.log");
+    store_path(&s, p0, sizeof(p0), "log" SB_SEP "events.log");
+    store_path(&s, p1, sizeof(p1), "log" SB_SEP "events.1.log");
     CHECK(exists(p1));
     CHECKF(file_size(p0) < 400 && file_size(p1) < 400, "%llu %llu", (unsigned long long)file_size(p0),
            (unsigned long long)file_size(p1));
@@ -781,8 +788,8 @@ TEST(test_store_trim, "store: trim deletes oldest first, old temp files and mani
 
     // Old temp file (removed), young temp file (kept), old manifest (removed), fresh manifest (kept).
     char old_tmp[sb::PATH_CAP], young_tmp[sb::PATH_CAP], old_man[sb::PATH_CAP], new_man[sb::PATH_CAP];
-    store_path(&s, old_tmp, sizeof(old_tmp), "r\\ab\\crashed.obj.0123456789abcdef.tmp");
-    store_path(&s, young_tmp, sizeof(young_tmp), "r\\ab\\writing.obj.0123456789abcdef.tmp");
+    store_path(&s, old_tmp, sizeof(old_tmp), "r" SB_SEP "ab" SB_SEP "crashed.obj.0123456789abcdef.tmp");
+    store_path(&s, young_tmp, sizeof(young_tmp), "r" SB_SEP "ab" SB_SEP "writing.obj.0123456789abcdef.tmp");
     CHECK(write_file(old_tmp, "x", 1) && write_file(young_tmp, "y", 1));
     u64 now_unix = (now_filetime() - FT_UNIX_EPOCH) / FT_PER_MS;
     CHECK(file_set_mtime_ms(old_tmp, now_unix - 2 * 3600 * 1000));
@@ -860,7 +867,7 @@ TEST(test_store_clear, "store: clear") {
     ManifestEntry e = make_entry(1, 1, dg(1));
     CHECK(store_manifest_add(&s, dg(2), e));
     free_entry(&e);
-    store_path(&s, p, sizeof(p), "tc\\abc");
+    store_path(&s, p, sizeof(p), "tc" SB_SEP "abc");
     CHECK(write_file(p, "tc", 2));
     store_log(&s, EV_HIT, 1, "x");
     CHECKF(store_clear(&s, err, sizeof(err)), "%s", err);
@@ -891,10 +898,10 @@ TEST(test_manifest_security, "store: manifest rejects UNC, device, ctrl, zero di
 
     char c_zero_res[256], c_zero_dep[256], c_unc[256], c_dev1[256], c_dev2[256], c_ctrl[256];
     snprintf(c_zero_res, sizeof(c_zero_res), "simpbuild-manifest 1\nentry %s 0\n", zero64);
-    snprintf(c_zero_dep, sizeof(c_zero_dep), "simpbuild-manifest 1\nentry %s 1\n%s <root>\\a.h\n", hex, zero64);
-    snprintf(c_unc, sizeof(c_unc), "simpbuild-manifest 1\nentry %s 1\n%s \\\\server\\share\\a.h\n", hex, hex);
-    snprintf(c_dev1, sizeof(c_dev1), "simpbuild-manifest 1\nentry %s 1\n%s \\\\.\\PhysicalDrive0\n", hex, hex);
-    snprintf(c_dev2, sizeof(c_dev2), "simpbuild-manifest 1\nentry %s 1\n%s \\??\\C:\\a.h\n", hex, hex);
+    snprintf(c_zero_dep, sizeof(c_zero_dep), "simpbuild-manifest 1\nentry %s 1\n%s <root>" SB_SEP "a.h\n", hex, zero64);
+    snprintf(c_unc, sizeof(c_unc), "simpbuild-manifest 1\nentry %s 1\n%s " NETWORK_PATH "\n", hex, hex);
+    snprintf(c_dev1, sizeof(c_dev1), "simpbuild-manifest 1\nentry %s 1\n%s " DEVICE_PATH "\n", hex, hex);
+    snprintf(c_dev2, sizeof(c_dev2), "simpbuild-manifest 1\nentry %s 1\n%s " DEVICE_PATH2 "\n", hex, hex);
     snprintf(c_ctrl, sizeof(c_ctrl), "simpbuild-manifest 1\nentry %s 1\n%s C:\\a\x01" "b.h\n", hex, hex);
 
     const char* bad_cases[] = { c_zero_res, c_zero_dep, c_unc, c_dev1, c_dev2, c_ctrl };
@@ -933,15 +940,38 @@ TEST(test_manifest_security, "store: manifest rejects UNC, device, ctrl, zero di
 
     bad = make_entry(1, 1, dg(88));
     free(bad.deps.data[0].path);
-    bad.deps.data[0].path = _strdup("\\\\server\\share\\a.h");
+    bad.deps.data[0].path = _strdup(NETWORK_PATH);
     CHECK(!store_manifest_add(&s, key, bad));
     free_entry(&bad);
 
     bad = make_entry(1, 1, dg(88));
     free(bad.deps.data[0].path);
-    bad.deps.data[0].path = _strdup("\\\\.\\NUL");
+    bad.deps.data[0].path = _strdup(DEVICE_PATH);
     CHECK(!store_manifest_add(&s, key, bad));
     free_entry(&bad);
+}
+
+// A link to a folder (a junction, which needs no rights, / a symlink), and removing one or an empty folder.
+static bool dir_link(const char* link, const char* target) {
+#ifdef _WIN32
+    char cmd[sb::PATH_CAP * 2], err[256];
+    RunResult r = {};
+    snprintf(cmd, sizeof(cmd), "cmd.exe /c mklink /J \"%s\" \"%s\"", link, target);
+    const bool ok = run_capture(cmd, nullptr, &r, err, sizeof(err)) && r.exit_code == 0;
+    run_result_free(&r);
+    return ok;
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+static bool dir_link_remove(const char* path) {
+#ifdef _WIN32
+    wchar_t w[sb::PATH_CAP];
+    return wide_from_utf8(w, sb::PATH_CAP, path) && RemoveDirectoryW(w);
+#else
+    return rmdir(path) == 0 || unlink(path) == 0;
+#endif
 }
 
 TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/device, reparse-point safety") {
@@ -949,23 +979,28 @@ TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/devic
     char err[256] = "";
 
     // Reject drive roots, network paths, and device paths.
-    CHECK(!store_open(&s, "C:\\", err, sizeof(err)) && err[0]);
-    CHECK(!store_open(&s, "C:/", err, sizeof(err)) && err[0]);
-    CHECK(!store_open(&s, "\\\\server\\share\\cache", err, sizeof(err)) && err[0]);
-    CHECK(!store_open(&s, "\\\\.\\C:\\cache", err, sizeof(err)) && err[0]);
+#ifdef _WIN32
+    static const char* const refused[] = {"C:\\", "C:/", "\\\\server\\share\\cache", "\\\\.\\C:\\cache"};
+#else
+    static const char* const refused[] = {"/", "//", "//server/share/cache", "/dev/cache", "/proc/self/cache"};
+#endif
+    for (const char* dir : refused) {
+        err[0] = 0;
+        CHECKF(!store_open(&s, dir, err, sizeof(err)) && err[0], "%s", dir);
+    }
 
-    // store_path must not emit double '\\' if dir ends with '\'.
+    // store_path must not emit two separators if dir ends with one.
     Store sl = {};
-    str_copy(sl.dir, sizeof(sl.dir), "C:\\cache\\");
+    str_copy(sl.dir, sizeof(sl.dir), np("C:\\cache\\"));
     char joined[sb::PATH_CAP];
-    store_path(&sl, joined, sizeof(joined), "m\\ab");
-    CHECKF(strcmp(joined, "C:\\cache\\m\\ab") == 0, "%s", joined);
+    store_path(&sl, joined, sizeof(joined), "m" SB_SEP "ab");
+    CHECKF(strcmp(joined, np("C:\\cache\\m\\ab")) == 0, "%s", joined);
 
     // Non-empty directory without sentinel is rejected by store_open and store_clear.
     char foreign[sb::PATH_CAP], keep[sb::PATH_CAP], subkeep[sb::PATH_CAP];
     test_temp_path8("foreign", foreign, sizeof(foreign));
-    snprintf(keep, sizeof(keep), "%s\\important.txt", foreign);
-    snprintf(subkeep, sizeof(subkeep), "%s\\m\\keep.txt", foreign);
+    snprintf(keep, sizeof(keep), "%s" SB_SEP "important.txt", foreign);
+    snprintf(subkeep, sizeof(subkeep), "%s" SB_SEP "m" SB_SEP "keep.txt", foreign);
     CHECK(write_file(keep, "do not delete", 13));
     CHECK(write_file(subkeep, "keep me", 7));
     CHECK(!store_open(&s, foreign, err, sizeof(err)) && err[0]);
@@ -976,7 +1011,7 @@ TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/devic
     CHECK(!store_clear(&forged, err, sizeof(err)) && err[0]);
     CHECK(exists(keep) && exists(subkeep));
 
-    str_copy(forged.dir, sizeof(forged.dir), "C:\\");
+    str_copy(forged.dir, sizeof(forged.dir), refused[0]);      // a root
     CHECK(!store_clear(&forged, err, sizeof(err)) && err[0]);
 
     // Valid open writes sentinel; stale non-64-hex file under m\ is not deleted by store_trim.
@@ -985,37 +1020,26 @@ TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/devic
     char sent[sb::PATH_CAP], foreign_m[sb::PATH_CAP];
     store_path(&ok, sent, sizeof(sent), ".simpbuild-cache");
     CHECK(exists(sent));
-    store_path(&ok, foreign_m, sizeof(foreign_m), "m\\ab\\not-a-manifest.txt");
+    store_path(&ok, foreign_m, sizeof(foreign_m), "m" SB_SEP "ab" SB_SEP "not-a-manifest.txt");
     CHECK(write_file(foreign_m, "x", 1));
     u64 now_unix = (now_filetime() - FT_UNIX_EPOCH) / FT_PER_MS;
     CHECK(file_set_mtime_ms(foreign_m, now_unix - 31ull * 86400 * 1000));
     store_trim(&ok, 0);
     CHECK(exists(foreign_m));
 
-    // Reparse-point safety: a junction in m\ or log\ must never be traversed or written into.
-    char victim[sb::PATH_CAP], precious[sb::PATH_CAP], mdir[sb::PATH_CAP], ldir[sb::PATH_CAP];
+    // Link safety: a junction / symlink in m\ or log\ must never be traversed or written into.
+    char victim[sb::PATH_CAP], precious[sb::PATH_CAP], mdir[sb::PATH_CAP], ldir[sb::PATH_CAP], mab[sb::PATH_CAP];
     test_temp_path8("victim", victim, sizeof(victim));
-    snprintf(precious, sizeof(precious), "%s\\precious.txt", victim);
+    snprintf(precious, sizeof(precious), "%s" SB_SEP "precious.txt", victim);
     CHECK(write_file(precious, "precious", 8));
     store_path(&ok, mdir, sizeof(mdir), "m");
     store_path(&ok, ldir, sizeof(ldir), "log");
     CHECK(file_delete(foreign_m));
-    wchar_t wm[WCAP], wl[WCAP];
-    CHECK(to_wide(mdir, wm) && to_wide(ldir, wl));
-    // Remove empty subdirs inside m\ so m\ itself can be replaced with a junction.
-    char mab[sb::PATH_CAP];
-    store_path(&ok, mab, sizeof(mab), "m\\ab");
-    wchar_t wmab[WCAP];
-    if (to_wide(mab, wmab)) RemoveDirectoryW(wmab);
-    if (RemoveDirectoryW(wm) && RemoveDirectoryW(wl)) {
-        char cmd[sb::PATH_CAP * 2];
-        RunResult r = {};
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c mklink /J \"%s\" \"%s\"", mdir, victim);
-        bool j1 = run_capture(cmd, nullptr, &r, err, sizeof(err)) && r.exit_code == 0;
-        run_result_free(&r);
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c mklink /J \"%s\" \"%s\"", ldir, victim);
-        bool j2 = run_capture(cmd, nullptr, &r, err, sizeof(err)) && r.exit_code == 0;
-        run_result_free(&r);
+    // Remove empty subdirs inside m\ so m\ itself can be replaced with a link.
+    store_path(&ok, mab, sizeof(mab), "m" SB_SEP "ab");
+    dir_link_remove(mab);
+    if (dir_link_remove(mdir) && dir_link_remove(ldir)) {
+        const bool j1 = dir_link(mdir, victim), j2 = dir_link(ldir, victim);
         if (j1 && j2) {
             Store reopen = {};
             CHECK(!store_open(&reopen, ok.dir, err, sizeof(err)) && err[0]);
@@ -1023,10 +1047,10 @@ TEST(test_store_open_clear_security, "store: sentinel, drive-root, network/devic
             CHECK(exists(precious));
             store_log(&ok, EV_HIT, 1, "should-not-write");
             char v_log[sb::PATH_CAP];
-            snprintf(v_log, sizeof(v_log), "%s\\events.log", victim);
+            snprintf(v_log, sizeof(v_log), "%s" SB_SEP "events.log", victim);
             CHECK(!exists(v_log));
         }
-        RemoveDirectoryW(wm);
-        RemoveDirectoryW(wl);
+        dir_link_remove(mdir);
+        dir_link_remove(ldir);
     }
 }

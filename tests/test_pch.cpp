@@ -1,13 +1,13 @@
 // PCH-aware caching (DESIGN.md §9.2) and the object path in the key (§9.1): classification of /Yc /Yu /Fp, then
-// end-to-end runs of simpbuild.exe (SB_EXE) with clang-cl from PATH, a scratch cache and scratch "worktrees".
+// end-to-end runs of simpbuild (SB_EXE) with clang-cl (Linux: clang++) from PATH, a scratch cache and scratch "worktrees".
 #include "cc/args.h"
 #include "zc/test.h"
 #include "zc/proc.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
-#include <windows.h>
+#include "os/os.h"
+#include "test_util.h"
 #include <stdio.h>
-#include <stdlib.h>
 
 namespace {
 
@@ -25,13 +25,16 @@ void parse_line(Parsed* p, const char* line) {
     static char buf[4096];
     const char* argv[64];
     int argc = 0;
-    strcpy_s(buf, line);
+    str_copy(buf, sizeof(buf), np(line));
     for (char* s = buf; *s && argc < 64;) {
         while (*s == ' ') *s++ = 0;
         if (!*s) break;
         argv[argc++] = s;
         while (*s && *s != ' ') s++;
     }
+#ifndef _WIN32
+    if (argc && !strcmp(argv[0], "cl")) argv[0] = "clang-cl";      // "cl" is taken for clang-cl on Windows only
+#endif
     char err[256];
     p->ok = sb::cc_parse(&p->a, argc, argv, nullptr, err, sizeof(err));
 }
@@ -41,7 +44,7 @@ sb::Digest key_of(const char* line, const char* root) {
     parse_line(&p, line);
     sb::Hasher h;
     sb::hasher_begin(&h);
-    sb::cc_hash_args(&p.a, root, &h);
+    sb::cc_hash_args(&p.a, root ? np(root) : nullptr, &h);
     sb::cc_free(&p.a);
     return sb::hasher_end(&h);
 }
@@ -83,7 +86,7 @@ TEST(test_pch_args_classify, "pch args: /Yc /Yu /Fp classification") {
         parse_line(&p, k.line);
         CHECK(p.ok);
         const sb::CcArgs& a = p.a;
-        CHECKF(a.pch == k.pch && a.cacheable == k.cacheable && !strcmp(a.pch_path, k.path),
+        CHECKF(a.pch == k.pch && a.cacheable == k.cacheable && !strcmp(a.pch_path, np(k.path)),
                "[%s]: pch %u cacheable %d path [%s] why [%s]", k.line, a.pch, a.cacheable, a.pch_path, a.why);
         // /Yc: not cacheable, but parsed like a cacheable command (the driver compiles it).
         const bool has_src = k.cacheable || k.pch == sb::PCH_CREATE;
@@ -113,12 +116,19 @@ TEST(test_pch_args_key_and_run, "pch args: /Fp /Yc /Yu are path options; kept in
     parse_line(&p, "cl /nologo /Ycpch.h /Fpt.pch /FIpch.h /Foo\\pch.obj -c -- K:\\w\\g\\pch.cpp");
     CHECK(p.a.pch == sb::PCH_CREATE);
     Vec<char> cmd = {};
-    sb::RunSpec rs = {"o\\pch.obj", "o\\pch.d", "o\\pch.obj", "K:\\w"};
+    sb::RunSpec rs = {np("o\\pch.obj"), np("o\\pch.d"), np("o\\pch.obj"), np("K:\\w")};
     sb::cc_run_cmdline(&p.a, &rs, &cmd);
-    const char* want = "cl /nologo /Ycpch.h /Fpt.pch /FIpch.h -c /Foo\\pch.obj -clang:-MD -clang:-MFo\\pch.d "
-                       "-clang:-MTo\\pch.obj /Brepro -clang:-ffile-prefix-map=K:\\w\\= -clang:-ffile-prefix-map=K:/w/= "
+#ifdef _WIN32
+#define CL "cl"
+#define MAP "-clang:-ffile-prefix-map=K:\\w\\= -clang:-ffile-prefix-map=K:/w/= "
+#else
+#define CL "clang-cl"
+#define MAP "-clang:-ffile-prefix-map=/K/w/= "
+#endif
+    const char* want = CL " /nologo /Ycpch.h /Fpt.pch /FIpch.h -c /Foo\\pch.obj -clang:-MD -clang:-MFo\\pch.d "
+                       "-clang:-MTo\\pch.obj /Brepro " MAP
                        "-clang:-gno-codeview-command-line -clang:-fdebug-compilation-dir=. -- K:\\w\\g\\pch.cpp";
-    CHECKF(cmd.data && !strcmp(cmd.data, want), "\n got %s\nwant %s", cmd.data, want);
+    CHECKF(cmd.data && !strcmp(cmd.data, np(want)), "\n got %s\nwant %s", cmd.data, np(want));
     vec_free(&cmd);
     sb::cc_free(&p.a);
 }
@@ -135,16 +145,10 @@ struct Ctx {
 
 bool ctx_init(Ctx* c, const char* name) {
     *c = {};
-    char tmp[BUF];
-    test_temp_path8(name, tmp, BUF);
-    if (!tmp[0] || !dir_create_all(tmp)) return false;
-    wchar_t w[BUF], lw[BUF];
-    if (!wide_from_utf8(w, BUF, tmp)) return false;
-    DWORD n = GetLongPathNameW(w, lw, BUF);
-    if (n == 0 || n >= BUF || !utf8_from_wide(c->base, BUF, lw)) return false;
-    snprintf(c->cache, BUF, "%s\\cache", c->base);
+    if (!test_dir(name, c->base, BUF)) return false;
+    snprintf(c->cache, BUF, "%s" SB_SEP "cache", c->base);
     snprintf(c->cache_env, sizeof(c->cache_env), "SIMPBUILD_DIR=%s", c->cache);
-    snprintf(c->slot_env, sizeof(c->slot_env), "SIMPBUILD_SLOT_NAME=sbtest-pch-%lu", GetCurrentProcessId());
+    snprintf(c->slot_env, sizeof(c->slot_env), "SIMPBUILD_SLOT_NAME=sbtest-pch-%u", test_pid());
     return true;
 }
 
@@ -168,13 +172,6 @@ bool sb_run(const Ctx* c, const char* cwd, const char* const* args, u32 n, ProcR
     return r->started;
 }
 
-u64 unix_ms_now() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    u64 t = (u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
-    return (t - 116444736000000000ull) / 10000ull;
-}
-
 // Writes a file dated `age_s` seconds back (older than simpbuild's 2 s "being edited" window).
 bool put(const char* path, const char* text, u32 age_s = 60) {
     char dir[BUF];
@@ -187,7 +184,7 @@ bool put(const char* path, const char* text, u32 age_s = 60) {
 // Last event of the cache's log and its detail.
 void last_event(const Ctx* c, char* ev, u32 ev_cap, char* detail, u32 detail_cap) {
     char path[BUF];
-    snprintf(path, BUF, "%s\\log\\events.log", c->cache);
+    snprintf(path, BUF, "%s" SB_SEP "log" SB_SEP "events.log", c->cache);
     ev[0] = 0;
     detail[0] = 0;
     u32 len = 0;
@@ -226,25 +223,33 @@ bool event_is(const Ctx* c, const char* want, const char* detail_prefix = nullpt
 // A scratch worktree laid out like simpbuild build's PCH lowering (DESIGN.md §10.4):
 //   <wt>\.git, <wt>\src\inc\h.h, <wt>\src\a.cpp, <wt>\build\gen\t\{pch.h, pch.cpp}, <wt>\build\obj
 bool make_tree(const Ctx* c, const char* name, const char* h_value, char* wt) {
-    snprintf(wt, BUF, "%s\\%s", c->base, name);
+    snprintf(wt, BUF, "%s" SB_SEP "%s", c->base, name);
     char p[BUF];
-    snprintf(p, BUF, "%s\\.git", wt);
+    snprintf(p, BUF, "%s" SB_SEP ".git", wt);
     bool ok = dir_create_all(p);
     char hdr[256];
     snprintf(hdr, sizeof(hdr), "#pragma once\n#define H_VALUE %s\ninline int hv() { return H_VALUE; }\n", h_value);
-    snprintf(p, BUF, "%s\\src\\inc\\h.h", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt);
     ok = ok && put(p, hdr);
-    snprintf(p, BUF, "%s\\src\\a.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "a.cpp", wt);
     ok = ok && put(p, "int f() { return hv() + (int)sizeof(size_t); }\nconst char* g() { return __FILE__; }\n");
-    snprintf(p, BUF, "%s\\build\\gen\\t\\pch.h", wt);
+    snprintf(p, BUF, "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.h", wt);
     ok = ok && put(p, "#include <stddef.h>\n#include \"h.h\"\n");
-    snprintf(p, BUF, "%s\\build\\gen\\t\\pch.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.cpp", wt);
     ok = ok && put(p, "#include \"pch.h\"\n");
-    snprintf(p, BUF, "%s\\build\\obj", wt);
+    snprintf(p, BUF, "%s" SB_SEP "build" SB_SEP "obj", wt);
     ok = ok && dir_create_all(p);
     if (!ok) check_failed(__FILE__, __LINE__, "can't create %s", wt);
     return ok;
 }
+
+#ifdef _WIN32
+#define MF "-clang:-MF"
+#define FO "/Fo"
+#else
+#define MF ""
+#define FO ""
+#endif
 
 // A compile in <wt>\build: /Yc of gen\t\pch.cpp (create) or /Yu of src\<src> (use), object obj\<obj>.
 struct Compile {
@@ -255,22 +260,36 @@ struct Compile {
 
 void compile_init(Compile* k, const char* wt, bool create, const char* src, const char* obj) {
     *k = {};
-    snprintf(k->cwd, BUF, "%s\\build", wt);
-    snprintf(k->inc, BUF, "-I%s\\src\\inc", wt);
-    snprintf(k->gen, BUF, "-I%s\\build\\gen\\t", wt);
-    snprintf(k->mt, BUF, "-clang:-MTobj\\%s", obj);
-    snprintf(k->mf, BUF, "-clang:-MFobj\\%s.d", obj);
-    snprintf(k->fo, BUF, "/Foobj\\%s", obj);
+    snprintf(k->cwd, BUF, "%s" SB_SEP "build", wt);
+    snprintf(k->inc, BUF, "-I%s" SB_SEP "src" SB_SEP "inc", wt);
+    snprintf(k->gen, BUF, "-I%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t", wt);
+    snprintf(k->mt, BUF, "-clang:-MTobj" SB_SEP "%s", obj);
+    snprintf(k->mf, BUF, MF "obj" SB_SEP "%s.d", obj);
+    snprintf(k->fo, BUF, FO "obj" SB_SEP "%s", obj);
     if (create)
-        snprintf(k->src, BUF, "%s\\build\\gen\\t\\pch.cpp", wt);
+        snprintf(k->src, BUF, "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.cpp", wt);
     else
-        snprintf(k->src, BUF, "%s\\src\\%s", wt, src);
-    snprintf(k->obj_abs, BUF, "%s\\obj\\%s", k->cwd, obj);
-    snprintf(k->pch, BUF, "%s\\t.pch", k->cwd);
-    snprintf(k->key, BUF, "%s\\t.pch.sbkey", k->cwd);
+        snprintf(k->src, BUF, "%s" SB_SEP "src" SB_SEP "%s", wt, src);
+    snprintf(k->obj_abs, BUF, "%s" SB_SEP "obj" SB_SEP "%s", k->cwd, obj);
+    snprintf(k->pch, BUF, "%s" SB_SEP "t.pch", k->cwd);
+    snprintf(k->key, BUF, "%s" SB_SEP "t.pch.sbkey", k->cwd);
+#ifdef _WIN32
     const char* rest[] = {"cc", "clang-cl", "/nologo", "-TP", k->inc, k->gen, "/Z7", create ? "/Ycpch.h" : "/Yupch.h",
                           "/Fpt.pch", "/FIpch.h", "-clang:-MD", k->mt, k->mf, k->fo, "-c", "--", k->src};
     for (const char* a : rest) k->args[k->n++] = a;
+#else
+    // The PCH is the one thing a create writes: the header itself compiled to t.pch.
+    snprintf(k->mt, BUF, "%s", create ? "t.pch" : k->fo);
+    const char* rest[] = {"cc", "clang++", k->inc, k->gen, "-g", "-MD", "-MT", k->mt, "-MF", k->mf, "-o", k->mt};
+    for (const char* a : rest) k->args[k->n++] = a;
+    const char* make[] = {"-x", "c++-header", "--", k->src};
+    const char* use[] = {"-include-pch", "t.pch", "-c", "--", k->src};
+    if (create)
+        for (const char* a : make) k->args[k->n++] = a;
+    else
+        for (const char* a : use) k->args[k->n++] = a;
+    if (create) snprintf(k->src, BUF, "%s/build/gen/t/pch.h", wt);
+#endif
 }
 
 char* read_all(const char* path, u32* len) {
@@ -319,7 +338,10 @@ TEST(test_pch_e2e_create_use_worktrees, "pch e2e: /Yc key, /Yu miss + hit, secon
     // /Yc: compiled (not cached), the .pch and its key written.
     if (!run_ok(&c, &yc1)) return;
     CHECK(event_is(&c, "passthrough", "/Yc: PCH key written"));
-    CHECK(path_is_file(yc1.pch) && path_is_file(yc1.obj_abs));
+    CHECK(path_is_file(yc1.pch));
+#ifdef _WIN32
+    CHECK(path_is_file(yc1.obj_abs));
+#endif
     char key1[65];
     read_key(&yc1, key1);
     CHECKF(strlen(key1) == 64, "sidecar: [%s]", key1);
@@ -359,10 +381,10 @@ TEST(test_pch_e2e_create_use_worktrees, "pch e2e: /Yc key, /Yu miss + hit, secon
     // The object compiled for real in wt2 (no cache) is the same too: the hit is what clang would have produced.
     {
         char cache2[BUF + 32];
-        snprintf(cache2, sizeof(cache2), "SIMPBUILD_DIR=%s\\cache-other", c.base);
+        snprintf(cache2, sizeof(cache2), "SIMPBUILD_DIR=%s" SB_SEP "cache-other", c.base);
         Ctx c2 = c;
-        strcpy_s(c2.cache_env, cache2);
-        snprintf(c2.cache, BUF, "%s\\cache-other", c.base);
+        str_copy(c2.cache_env, sizeof(c2.cache_env), cache2);
+        snprintf(c2.cache, BUF, "%s" SB_SEP "cache-other", c.base);
         file_delete(yu2.obj_abs);
         if (!run_ok(&c2, &yc2) || !run_ok(&c2, &yu2)) return;
         CHECK(event_is(&c2, "miss"));
@@ -371,7 +393,7 @@ TEST(test_pch_e2e_create_use_worktrees, "pch e2e: /Yc key, /Yu miss + hit, secon
 
     // A header inside the PCH changes in wt1: /Yc writes another key, /Yu misses and gives another object.
     char hp[BUF];
-    snprintf(hp, BUF, "%s\\src\\inc\\h.h", wt1);
+    snprintf(hp, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt1);
     CHECK(put(hp, "#pragma once\n#define H_VALUE 2\ninline int hv() { return H_VALUE; }\n", 30));
     if (!run_ok(&c, &yc1)) return;
     char key3[65];
@@ -451,7 +473,7 @@ TEST(test_pch_e2e_no_key, "pch e2e: /Yu without a usable key passes through; fai
     if (!run_ok(&c, &yc)) return;
     CHECK(path_is_file(yc.key));
     char pp[BUF];
-    snprintf(pp, BUF, "%s\\build\\gen\\t\\pch.h", wt);
+    snprintf(pp, BUF, "%s" SB_SEP "build" SB_SEP "gen" SB_SEP "t" SB_SEP "pch.h", wt);
     CHECK(put(pp, "#include \"h.h\"\nint broken( {\n"));
     ProcResult r;
     if (sb_run(&c, yc.cwd, yc.args, yc.n, &r)) {
@@ -476,11 +498,16 @@ TEST(test_pch_e2e_object_path_in_key, "cc e2e: the object path is part of the ke
     if (!make_tree(&c, "wt1", "1", wt)) return;
     // A plain compile (no PCH) of src\a.cpp to two object paths.
     char cwd[BUF], inc[BUF], src[BUF];
-    snprintf(cwd, BUF, "%s\\build", wt);
-    snprintf(inc, BUF, "-I%s\\src\\inc", wt);
-    snprintf(src, BUF, "%s\\src\\a.cpp", wt);
-    const char* a1[] = {"cc", "clang-cl", "/nologo", "-TP", inc, "/Z7", "/FIh.h", "/Foobj\\one.obj", "-c", "--", src};
-    const char* a2[] = {"cc", "clang-cl", "/nologo", "-TP", inc, "/Z7", "/FIh.h", "/Foobj\\two.obj", "-c", "--", src};
+    snprintf(cwd, BUF, "%s" SB_SEP "build", wt);
+    snprintf(inc, BUF, "-I%s" SB_SEP "src" SB_SEP "inc", wt);
+    snprintf(src, BUF, "%s" SB_SEP "src" SB_SEP "a.cpp", wt);
+#ifdef _WIN32
+    const char* a1[] = {"cc", "clang-cl", "/nologo", "-TP", inc, "/Z7", "/FIh.h", "/Foobj" SB_SEP "one.obj", "-c", "--", src};
+    const char* a2[] = {"cc", "clang-cl", "/nologo", "-TP", inc, "/Z7", "/FIh.h", "/Foobj" SB_SEP "two.obj", "-c", "--", src};
+#else
+    const char* a1[] = {"cc", "clang++", inc, "-g", "-include", "stddef.h", "-include", "h.h", "-o", "obj/one.obj", "-c", "--", src};
+    const char* a2[] = {"cc", "clang++", inc, "-g", "-include", "stddef.h", "-include", "h.h", "-o", "obj/two.obj", "-c", "--", src};
+#endif
     ProcResult r;
     for (int round = 0; round < 2; round++) {
         if (!sb_run(&c, cwd, a1, ARRAY_COUNT(a1), &r)) return;
@@ -492,16 +519,18 @@ TEST(test_pch_e2e_object_path_in_key, "cc e2e: the object path is part of the ke
     CHECKF(r.exit_code == 0, "%s", r.out.data ? r.out.data : "");
     proc_result_free(&r);
     CHECK(event_is(&c, "miss"));
+#ifdef _WIN32
     // The objects differ only by the name written into them (S_OBJNAME).
     char o1[BUF], o2[BUF];
-    snprintf(o1, BUF, "%s\\obj\\one.obj", cwd);
-    snprintf(o2, BUF, "%s\\obj\\two.obj", cwd);
+    snprintf(o1, BUF, "%s" SB_SEP "obj" SB_SEP "one.obj", cwd);
+    snprintf(o2, BUF, "%s" SB_SEP "obj" SB_SEP "two.obj", cwd);
     u32 l1 = 0, l2 = 0;
     char* b1 = read_all(o1, &l1);
     char* b2 = read_all(o2, &l2);
     CHECK(b1 && b2 && (l1 != l2 || memcmp(b1, b2, l1) != 0));
     free(b1);
     free(b2);
+#endif
 }
 
 }   // namespace

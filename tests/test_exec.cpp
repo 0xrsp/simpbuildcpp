@@ -1,5 +1,5 @@
-// The executor (src/build/exec.h): graphs built with the graph.h API whose commands are small cmd.exe commands in
-// scratch dirs, run through simpbuild.exe (SB_EXE) `run`. Stdout is captured to a file around every exec_build.
+// The executor (src/build/exec.h): graphs built with the graph.h API whose commands are small shell commands
+// (cmd.exe / sh) in scratch dirs, run through simpbuild (SB_EXE) `run`. Stdout is captured to a file around every exec_build.
 #include "build/exec.h"
 #include "build/manifest.h"
 #include "cache/store.h"
@@ -7,38 +7,14 @@
 #include "zc/test.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
-#include <windows.h>
+#include "test_util.h"
 #include <stdio.h>
-#include <stdlib.h>
 
 using namespace sb;
 
 namespace {
 
 constexpr u32 BUF = 2048;
-
-void env_set(const char* name, const char* value) {
-    wchar_t n[128], v[BUF];
-    wide_from_utf8(n, 128, name);
-    if (value) wide_from_utf8(v, BUF, value);
-    SetEnvironmentVariableW(n, value ? v : nullptr);
-}
-
-// Saves an environment variable on construction, restores it on destruction.
-struct EnvKeep {
-    wchar_t name[128];
-    wchar_t* value;
-    explicit EnvKeep(const char* n) {
-        wide_from_utf8(name, 128, n);
-        DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
-        value = len ? (wchar_t*)calloc(len, sizeof(wchar_t)) : nullptr;
-        if (value) GetEnvironmentVariableW(name, value, len);
-    }
-    ~EnvKeep() {
-        SetEnvironmentVariableW(name, value);
-        free(value);
-    }
-};
 
 // A scratch project: dir = source root = build dir = cwd of every command.
 struct Proj {
@@ -49,19 +25,12 @@ struct Proj {
     EnvKeep k1{"SIMPBUILD_DIR"}, k2{"SIMPBUILD_SLOT_NAME"}, k3{"SIMPBUILD_JOBS"}, k4{"SIMPBUILD_DISABLE"};
 
     explicit Proj(const char* name) {
-        char tmp[BUF];
-        test_temp_path8(name, tmp, BUF);
-        dir_create_all(tmp);
-        wchar_t w[BUF], lw[BUF];
-        wide_from_utf8(w, BUF, tmp);
-        DWORD n = GetLongPathNameW(w, lw, BUF);
-        if (n && n < BUF) utf8_from_wide(dir, BUF, lw);
-        else str_copy(dir, BUF, tmp);
+        test_dir(name, dir, BUF);
         path_normalize(dir);
-        snprintf(cache, BUF, "%s\\.cache", dir);
+        snprintf(cache, BUF, "%s" SB_SEP ".cache", dir);
         env_set("SIMPBUILD_DIR", cache);
         char slot[64];
-        snprintf(slot, sizeof(slot), "sbexec-%lu", GetCurrentProcessId());
+        snprintf(slot, sizeof(slot), "sbexec-%u", test_pid());
         env_set("SIMPBUILD_SLOT_NAME", slot);
         env_set("SIMPBUILD_JOBS", "8");
         env_set("SIMPBUILD_DISABLE", nullptr);
@@ -75,7 +44,7 @@ struct Proj {
         vec_free(&out);
     }
 
-    void path(const char* rel, char* p) const { snprintf(p, BUF, "%s\\%s", dir, rel); }
+    void path(const char* rel, char* p) const { snprintf(p, BUF, "%s" SB_SEP "%s", dir, rel); }
     u32 node(const char* rel) {
         char p[BUF];
         path(rel, p);
@@ -108,15 +77,7 @@ struct Proj {
     void set_mtime(const char* rel, u64 ft) {
         char p[BUF];
         path(rel, p);
-        wchar_t w[BUF];
-        wide_from_utf8(w, BUF, p);
-        HANDLE h = CreateFileW(w, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
-                               nullptr);
-        CHECKF(h != INVALID_HANDLE_VALUE, "open %s", p);
-        if (h == INVALID_HANDLE_VALUE) return;
-        FILETIME f = {(DWORD)ft, (DWORD)(ft >> 32)};
-        CHECK(SetFileTime(h, nullptr, nullptr, &f));
-        CloseHandle(h);
+        ::set_mtime(p, ft);
     }
     // An older mtime (going back in history must count as a change too).
     void touch_older(const char* rel) { set_mtime(rel, mtime(rel) - 3600ull * 10000000ull); }
@@ -152,14 +113,9 @@ struct Proj {
     bool build(ExecResult* r, u32 jobs = 4, bool keep_going = false, bool dry_run = false,
                const u32* targets = nullptr, u32 target_count = 0) {
         char cap_path[BUF];
-        snprintf(cap_path, BUF, "%s\\.stdout.txt", dir);
-        wchar_t w[BUF];
-        wide_from_utf8(w, BUF, cap_path);
-        SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-        HANDLE f = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
-        HANDLE old = GetStdHandle(STD_OUTPUT_HANDLE), old_err = GetStdHandle(STD_ERROR_HANDLE);
-        SetStdHandle(STD_OUTPUT_HANDLE, f);
-        SetStdHandle(STD_ERROR_HANDLE, f);
+        snprintf(cap_path, BUF, "%s" SB_SEP ".stdout.txt", dir);
+        StdoutTo redirected = {};
+        CHECK(stdout_to(&redirected, cap_path));
         ExecOpts o = {};
         o.self_exe = SB_EXE;
         o.jobs = jobs;
@@ -169,9 +125,7 @@ struct Proj {
         o.target_count = target_count;
         char err[1024] = "";
         bool ok = exec_build(&g, &o, r, err, sizeof(err));
-        SetStdHandle(STD_OUTPUT_HANDLE, old);
-        SetStdHandle(STD_ERROR_HANDLE, old_err);
-        CloseHandle(f);
+        stdout_back(&redirected);
         file_read(cap_path, &out);
         if (g_verbose && err[0]) printf("    exec_build: %s\n", err);
         return ok;
@@ -214,9 +168,9 @@ bool content_is(const Proj& p, const char* rel, const char* want) {
 // a.txt -> b.txt -> c.txt, a.txt -> d.txt
 void chain(Proj* p) {
     p->write("a.txt", "A\r\n");
-    p->edge(EDGE_CMD, "B", "cmd.exe /c type a.txt > b.txt", "a.txt", "b.txt");
-    p->edge(EDGE_CMD, "C", "cmd.exe /c type b.txt > c.txt", "b.txt", "c.txt");
-    p->edge(EDGE_CMD, "D", "cmd.exe /c type a.txt > d.txt", "a.txt", "d.txt");
+    p->edge(EDGE_CMD, "B", SH_COPY("a.txt", "b.txt"), "a.txt", "b.txt");
+    p->edge(EDGE_CMD, "C", SH_COPY("b.txt", "c.txt"), "b.txt", "c.txt");
+    p->edge(EDGE_CMD, "D", SH_COPY("a.txt", "d.txt"), "a.txt", "d.txt");
     p->def("c.txt");
     p->def("d.txt");
 }
@@ -245,9 +199,9 @@ TEST(test_exec_touch, "exec: a changed input (older mtime too) rebuilds exactly 
     Proj p("ex-touch");
     p.write("s1.txt", "1");
     p.write("s2.txt", "2");
-    p.edge(EDGE_CMD, "O1", "cmd.exe /c type s1.txt > o1.txt", "s1.txt", "o1.txt");
-    p.edge(EDGE_CMD, "O2", "cmd.exe /c type s2.txt > o2.txt", "s2.txt", "o2.txt");
-    p.edge(EDGE_CMD, "LINK", "cmd.exe /c copy /b o1.txt+o2.txt out.txt >nul", "o1.txt o2.txt", "out.txt");
+    p.edge(EDGE_CMD, "O1", SH_COPY("s1.txt", "o1.txt"), "s1.txt", "o1.txt");
+    p.edge(EDGE_CMD, "O2", SH_COPY("s2.txt", "o2.txt"), "s2.txt", "o2.txt");
+    p.edge(EDGE_CMD, "LINK", SH("copy /b o1.txt+o2.txt out.txt >nul", "cat o1.txt o2.txt > out.txt"), "o1.txt o2.txt", "out.txt");
     p.def("out.txt");
     ExecResult r;
     CHECK(p.build(&r) && r.ran == 3);
@@ -271,10 +225,10 @@ TEST(test_exec_command_change, "exec: a changed command reruns it and its depend
     chain(&p);
     ExecResult r;
     CHECK(p.build(&r) && r.ran == 3);
-    p.set_cmd(0, "cmd.exe /c (echo new)> b.txt");
+    p.set_cmd(0, SH("(echo new)> b.txt", "echo new > b.txt"));
     CHECK(p.build(&r));
     CHECKF(r.total == 2 && r.ran == 2, "total %u ran %u", r.total, r.ran);
-    CHECK(content_is(p, "c.txt", "new\r\n"));
+    CHECK(content_is(p, "c.txt", "new" EOL));
     CHECK(p.build(&r) && r.total == 0);
 }
 
@@ -285,18 +239,18 @@ TEST(test_exec_missing_output, "exec: a missing output reruns its edge and the d
     CHECK(p.build(&r) && r.ran == 3);
     char b[BUF];
     p.path("b.txt", b);
-    DeleteFileA(b);
+    file_delete(b);
     CHECK(p.build(&r));
     CHECKF(r.total == 2 && r.ran == 2, "total %u ran %u", r.total, r.ran);
     CHECK(p.exists("b.txt"));
     p.path("d.txt", b);
-    DeleteFileA(b);
+    file_delete(b);
     CHECK(p.build(&r) && r.ran == 1 && p.exists("d.txt"));
 }
 
 TEST(test_exec_missing_source, "exec: a missing source with no command is an error") {
     Proj p("ex-nosrc");
-    p.edge(EDGE_CMD, "B", "cmd.exe /c type a.txt > b.txt", "a.txt", "b.txt");
+    p.edge(EDGE_CMD, "B", SH_COPY("a.txt", "b.txt"), "a.txt", "b.txt");
     p.def("b.txt");
     ExecResult r;
     CHECK(!p.build(&r));
@@ -306,12 +260,13 @@ TEST(test_exec_missing_source, "exec: a missing source with no command is an err
 TEST(test_exec_depfile, "exec: dependencies discovered through a depfile trigger rebuilds") {
     Proj p("ex-dep");
     p.write("src.txt", "S");
-    p.write("inc\\hdr.h", "H");
+    p.write("inc" SB_SEP "hdr.h", "H");
     p.write("other.h", "O");
     // Writes the output and a Make-style depfile naming hdr.h (relative to the cwd) and other.h (absolute).
     char cmd[BUF], other[BUF];
     p.path("other.h", other);
-    snprintf(cmd, BUF, "cmd.exe /c type src.txt > out.txt & (echo out.txt: src.txt inc\\hdr.h \\& echo   %s)> out.d",
+    snprintf(cmd, BUF, SH("type src.txt > out.txt & (echo out.txt: src.txt inc\\hdr.h \\& echo   %s)> out.d",
+                         "cat src.txt > out.txt; printf 'out.txt: src.txt inc/hdr.h \\\\\\n  %%s\\n' %s > out.d"),
              other);
     u32 e = p.edge(EDGE_CMD, "DEP", cmd, "src.txt", "out.txt");
     p.set_depfile(e, "out.d");
@@ -320,7 +275,7 @@ TEST(test_exec_depfile, "exec: dependencies discovered through a depfile trigger
     CHECK(p.build(&r) && r.ran == 1);
     CHECK(!p.exists("out.d"));      // folded into the log and deleted
     CHECK(p.build(&r) && r.total == 0);
-    p.touch_older("inc\\hdr.h");
+    p.touch_older("inc" SB_SEP "hdr.h");
     CHECK(p.build(&r) && r.ran == 1);
     CHECK(p.build(&r) && r.total == 0);
     p.touch_older("other.h");
@@ -328,14 +283,14 @@ TEST(test_exec_depfile, "exec: dependencies discovered through a depfile trigger
     // A depfile dependency that disappears makes it dirty too.
     char h[BUF];
     p.path("other.h", h);
-    DeleteFileA(h);
+    file_delete(h);
     CHECK(p.build(&r) && r.ran == 1);
 }
 
 TEST(test_exec_depfile_missing, "exec: a command that doesn't write its depfile fails") {
     Proj p("ex-nodep");
     p.write("src.txt", "S");
-    u32 e = p.edge(EDGE_CMD, "NODEP", "cmd.exe /c type src.txt > out.txt", "src.txt", "out.txt");
+    u32 e = p.edge(EDGE_CMD, "NODEP", SH_COPY("src.txt", "out.txt"), "src.txt", "out.txt");
     p.set_depfile(e, "out.d");
     p.def("out.txt");
     ExecResult r;
@@ -350,8 +305,8 @@ TEST(test_exec_implicit_order_only, "exec: implicit inputs rebuild, order-only i
     p.write("imp.txt", "I");
     p.write("gen.in", "G");
     // gen.txt must exist before OUT runs (order-only), but changes to it don't rebuild OUT.
-    p.edge(EDGE_CMD, "GEN", "cmd.exe /c ping -n 1 127.0.0.1 >nul & type gen.in > gen.txt", "gen.in", "gen.txt");
-    p.edge(EDGE_CMD, "OUT", "cmd.exe /c type src.txt gen.txt > out.txt 2>nul", "src.txt", "out.txt", "imp.txt",
+    p.edge(EDGE_CMD, "GEN", SH("ping -n 1 127.0.0.1 >nul & type gen.in > gen.txt", "sleep 0.1; cat gen.in > gen.txt"), "gen.in", "gen.txt");
+    p.edge(EDGE_CMD, "OUT", SH("type src.txt gen.txt > out.txt 2>nul", "cat src.txt gen.txt > out.txt"), "src.txt", "out.txt", "imp.txt",
            "gen.txt");
     p.def("out.txt");
     ExecResult r;
@@ -369,15 +324,15 @@ TEST(test_exec_implicit_order_only, "exec: implicit inputs rebuild, order-only i
 TEST(test_exec_failure_stops, "exec: a failure stops starting edges (exit status, later edges not run)") {
     Proj p("ex-fail");
     p.write("a.txt", "A");
-    p.edge(EDGE_CMD, "BAD", "cmd.exe /c echo broken& exit 3", "a.txt", "bad.txt");
-    p.edge(EDGE_CMD, "AFTER", "cmd.exe /c type bad.txt > after.txt", "bad.txt", "after.txt");
-    p.edge(EDGE_CMD, "OTHER", "cmd.exe /c type a.txt > other.txt", "a.txt", "other.txt");
+    p.edge(EDGE_CMD, "BAD", SH("echo broken& exit 3", "echo broken; exit 3"), "a.txt", "bad.txt");
+    p.edge(EDGE_CMD, "AFTER", SH_COPY("bad.txt", "after.txt"), "bad.txt", "after.txt");
+    p.edge(EDGE_CMD, "OTHER", SH_COPY("a.txt", "other.txt"), "a.txt", "other.txt");
     p.def("after.txt");
     p.def("other.txt");
     ExecResult r;
     CHECK(!p.build(&r, 1));
     CHECKF(r.failed == 1 && r.ran == 1 && r.total == 3, "failed %u ran %u total %u", r.failed, r.ran, r.total);
-    CHECK(p.said("FAILED: BAD") && p.said("cmd.exe /c echo broken& exit 3") && p.said("broken"));
+    CHECK(p.said("FAILED: BAD") && p.said(SH("echo broken& exit 3", "echo broken; exit 3")) && p.said("broken"));
     CHECK(!p.exists("after.txt") && !p.exists("other.txt"));
 
     // -k: independent work still runs; dependents of the failure don't.
@@ -385,7 +340,7 @@ TEST(test_exec_failure_stops, "exec: a failure stops starting edges (exit status
     CHECKF(r.failed == 1 && r.ran == 2, "failed %u ran %u", r.failed, r.ran);
     CHECK(p.exists("other.txt") && !p.exists("after.txt"));
 
-    p.set_cmd(0, "cmd.exe /c type a.txt > bad.txt");
+    p.set_cmd(0, SH_COPY("a.txt", "bad.txt"));
     CHECK(p.build(&r, 1));
     CHECKF(r.ran == 2 && r.failed == 0, "ran %u", r.ran);
     CHECK(content_is(p, "after.txt", "A"));
@@ -394,7 +349,7 @@ TEST(test_exec_failure_stops, "exec: a failure stops starting edges (exit status
 TEST(test_exec_failed_output_left, "exec: an edge that failed leaving its output runs again") {
     Proj p("ex-partial");
     p.write("a.txt", "A");
-    p.edge(EDGE_CMD, "P", "cmd.exe /c type a.txt > p.txt & if exist fail.flag exit 1", "a.txt", "p.txt");
+    p.edge(EDGE_CMD, "P", SH("type a.txt > p.txt & if exist fail.flag exit 1", "cat a.txt > p.txt; test ! -e fail.flag"), "a.txt", "p.txt");
     p.def("p.txt");
     ExecResult r;
     CHECK(p.build(&r) && r.ran == 1);
@@ -402,12 +357,12 @@ TEST(test_exec_failed_output_left, "exec: an edge that failed leaving its output
     // input mtimes) must not make the edge look clean afterwards.
     char path[BUF];
     p.path("p.txt", path);
-    DeleteFileA(path);
+    file_delete(path);
     p.write("fail.flag", "1");
     CHECK(!p.build(&r) && r.failed == 1);
     CHECK(p.exists("p.txt"));
     p.path("fail.flag", path);
-    DeleteFileA(path);
+    file_delete(path);
     CHECK(p.build(&r) && r.ran == 1);
     CHECK(p.build(&r) && r.total == 0);
 }
@@ -415,7 +370,7 @@ TEST(test_exec_failed_output_left, "exec: an edge that failed leaving its output
 TEST(test_exec_output_printed, "exec: command output is printed after its line") {
     Proj p("ex-print");
     p.write("a.txt", "A");
-    p.edge(EDGE_CMD, "WARN", "cmd.exe /c echo warning: careful& type a.txt > w.txt", "a.txt", "w.txt");
+    p.edge(EDGE_CMD, "WARN", SH("echo warning: careful& type a.txt > w.txt", "echo warning: careful; cat a.txt > w.txt"), "a.txt", "w.txt");
     p.def("w.txt");
     ExecResult r;
     CHECK(p.build(&r));
@@ -428,7 +383,7 @@ TEST(test_exec_truncated_log, "exec: a truncated / garbage log line makes only t
     p.write("a.txt", "A");
     for (int i = 0; i < 4; i++) {
         char cmd[128], out[32], desc[16];
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c type a.txt > o%d.txt", i);
+        snprintf(cmd, sizeof(cmd), SH_COPY("a.txt", "o%d.txt"), i);
         snprintf(out, sizeof(out), "o%d.txt", i);
         snprintf(desc, sizeof(desc), "O%d", i);
         p.edge(EDGE_CMD, desc, cmd, "a.txt", out);
@@ -475,13 +430,13 @@ TEST(test_exec_truncated_log, "exec: a truncated / garbage log line makes only t
 TEST(test_exec_log_compaction, "exec: the log is compacted when it grows past twice its live size") {
     Proj p("ex-compact");
     p.write("a.txt", "A");
-    u32 e = p.edge(EDGE_CMD, "O", "cmd.exe /c type a.txt > o.txt", "a.txt", "o.txt");
+    u32 e = p.edge(EDGE_CMD, "O", SH_COPY("a.txt", "o.txt"), "a.txt", "o.txt");
     p.def("o.txt");
     ExecResult r;
     u64 max = 0;
     for (int i = 0; i < 16; i++) {
         char cmd[128];
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c type a.txt > o.txt & rem %d", i);
+        snprintf(cmd, sizeof(cmd), SH("type a.txt > o.txt & rem %d", "cat a.txt > o.txt # %d"), i);
         p.set_cmd(e, cmd);
         CHECK(p.build(&r) && r.ran == 1);
         Vec<char> log = {};
@@ -497,9 +452,9 @@ TEST(test_exec_log_compaction, "exec: the log is compacted when it grows past tw
 TEST(test_exec_rsp, "exec: response files are written before running, only when changed") {
     Proj p("ex-rsp");
     p.write("a.txt", "A");
-    u32 e = p.edge(EDGE_CMD, "RSP", "cmd.exe /c type rsp\\x.rsp > out.txt", "a.txt", "out.txt");
+    u32 e = p.edge(EDGE_CMD, "RSP", SH_COPY("rsp" SB_SEP "x.rsp", "out.txt"), "a.txt", "out.txt");
     char rsp[BUF];
-    p.path("rsp\\x.rsp", rsp);
+    p.path("rsp" SB_SEP "x.rsp", rsp);
     p.g.edges.data[e].rspfile = _strdup(rsp);
     p.g.edges.data[e].rsp = _strdup("one two");
     p.def("out.txt");
@@ -507,10 +462,10 @@ TEST(test_exec_rsp, "exec: response files are written before running, only when 
     CHECK(p.build(&r) && r.ran == 1);
     CHECK(content_is(p, "out.txt", "one two"));
     CHECK(p.build(&r) && r.total == 0);
-    u64 t = p.mtime("rsp\\x.rsp");
+    u64 t = p.mtime("rsp" SB_SEP "x.rsp");
     p.touch_older("a.txt");
     CHECK(p.build(&r) && r.ran == 1);
-    CHECK(p.mtime("rsp\\x.rsp") == t);      // same content: not rewritten
+    CHECK(p.mtime("rsp" SB_SEP "x.rsp") == t);      // same content: not rewritten
     free(p.g.edges.data[e].rsp);
     p.g.edges.data[e].rsp = _strdup("three");
     CHECK(p.build(&r) && r.ran == 1);       // the rsp content is part of the command hash
@@ -522,7 +477,7 @@ TEST(test_exec_parallel, "exec: independent edges run in parallel") {
     p.write("a.txt", "A");
     for (int i = 0; i < 4; i++) {
         char cmd[128], out[32], desc[16];
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c ping -n 2 127.0.0.1 >nul & type a.txt > s%d.txt", i);
+        snprintf(cmd, sizeof(cmd), SH_SLEEP_COPY("a.txt", "s%d.txt"), i);
         snprintf(out, sizeof(out), "s%d.txt", i);
         snprintf(desc, sizeof(desc), "S%d", i);
         p.edge(EDGE_CMD, desc, cmd, "a.txt", out);
@@ -580,31 +535,29 @@ TEST(test_exec_targets_phony, "exec: named targets build only what they need; ph
 
 TEST(test_exec_cycle, "exec: a cycle is reported before anything runs") {
     Proj p("ex-cycle");
-    p.edge(EDGE_CMD, "X", "cmd.exe /c type y.txt > x.txt", "y.txt", "x.txt");
-    p.edge(EDGE_CMD, "Y", "cmd.exe /c type x.txt > y.txt", "x.txt", "y.txt");
+    p.edge(EDGE_CMD, "X", SH_COPY("y.txt", "x.txt"), "y.txt", "x.txt");
+    p.edge(EDGE_CMD, "Y", SH_COPY("x.txt", "y.txt"), "x.txt", "y.txt");
     p.def("x.txt");
     ExecResult r;
     CHECK(!p.build(&r));
     CHECK(r.ran == 0);
 }
 
-static DWORD WINAPI stop_later(void*) {
-    Sleep(300);
+static void stop_later(void*) {
+    sleep_ms(300);
     exec_request_stop();
-    return 0;
 }
 
 TEST(test_exec_interrupt, "exec: an interrupted build records what finished, the rest runs next time") {
     Proj p("ex-int");
     p.write("a.txt", "A");
-    p.edge(EDGE_CMD, "SLOW", "cmd.exe /c ping -n 2 127.0.0.1 >nul & type a.txt > slow.txt", "a.txt", "slow.txt");
-    p.edge(EDGE_CMD, "NEXT", "cmd.exe /c type slow.txt > next.txt", "slow.txt", "next.txt");
+    p.edge(EDGE_CMD, "SLOW", SH_SLEEP_COPY("a.txt", "slow.txt"), "a.txt", "slow.txt");
+    p.edge(EDGE_CMD, "NEXT", SH_COPY("slow.txt", "next.txt"), "slow.txt", "next.txt");
     p.def("next.txt");
     ExecResult r;
-    HANDLE th = CreateThread(nullptr, 0, stop_later, nullptr, 0, nullptr);
+    void* th = thread_start(stop_later, nullptr, 0);
     CHECK(!p.build(&r, 1));
-    WaitForSingleObject(th, INFINITE);
-    CloseHandle(th);
+    if (th) thread_join(th);
     CHECKF(r.interrupted && r.ran == 1 && r.failed == 0, "interrupted %d ran %u", r.interrupted, r.ran);
     CHECK(p.said("simpbuild: interrupted"));
     CHECK(p.exists("slow.txt") && !p.exists("next.txt"));
@@ -637,14 +590,13 @@ TEST(test_exec_compdb, "exec: compile_commands.json is written only when it chan
 TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared discovered deps") {
     Proj p("ex-scale");
     char bench[8] = "";
-    GetEnvironmentVariableA("SB_BENCH", bench, sizeof(bench));
-    const bool big = bench[0] == '1';
+    const bool big = env_get("SB_BENCH", bench, sizeof(bench)) && bench[0] == '1';
     const u32 N = big ? 500 : 60, D = big ? 400 : 100;
     Vec<char> dep = {};
     vec_append_str(&dep, "x:");
     for (u32 i = 0; i < D; i++) {
         char rel[64], abs[BUF];
-        snprintf(rel, sizeof(rel), "sdk\\h%03u.h", i);
+        snprintf(rel, sizeof(rel), "sdk" SB_SEP "h%03u.h", i);
         p.write(rel, "h");
         p.path(rel, abs);
         vec_append_str(&dep, " \\\n  ");
@@ -657,11 +609,11 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
     vec_free(&dep);
     for (u32 i = 0; i < N; i++) {
         char rel[64], out[64], cmd[256], desc[32], d[64];
-        snprintf(rel, sizeof(rel), "src\\s%03u.c", i);
-        snprintf(out, sizeof(out), "obj\\s%03u.o", i);
-        snprintf(d, sizeof(d), "obj\\s%03u.d", i);
+        snprintf(rel, sizeof(rel), "src" SB_SEP "s%03u.c", i);
+        snprintf(out, sizeof(out), "obj" SB_SEP "s%03u.o", i);
+        snprintf(d, sizeof(d), "obj" SB_SEP "s%03u.d", i);
         snprintf(desc, sizeof(desc), "CC s%03u", i);
-        snprintf(cmd, sizeof(cmd), "cmd.exe /c copy /y deps.tmpl %s >nul & type %s > %s", d, rel, out);
+        snprintf(cmd, sizeof(cmd), SH("copy /y deps.tmpl %s >nul & type %s > %s", "cp deps.tmpl %s; cat %s > %s"), d, rel, out);
         p.write(rel, "s");
         u32 e = p.edge(EDGE_CMD, desc, cmd, rel, out);
         p.set_depfile(e, d);
@@ -674,12 +626,9 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
     // No-op, several times (first one includes a log compaction check, later ones are steady state).
     u64 best = ~0ull;
     for (int k = 0; k < 5; k++) {
-        LARGE_INTEGER f, a, b;
-        QueryPerformanceFrequency(&f);
-        QueryPerformanceCounter(&a);
+        const u64 a = now_filetime();
         CHECK(p.build(&r, 16) && r.total == 0);
-        QueryPerformanceCounter(&b);
-        u64 us = (u64)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
+        const u64 us = (now_filetime() - a) / 10;
         if (us < best) best = us;
     }
     Vec<char> log = {};
@@ -689,13 +638,13 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
                (unsigned long long)full, (unsigned long long)best, log.count);
     vec_free(&log);
     // One header changed: every edge reruns.
-    p.touch_older("sdk\\h007.h");
+    p.touch_older("sdk" SB_SEP "h007.h");
     CHECK(p.build(&r, 16) && r.ran == N);
 
     if (big) {
         // Per-edge cost of a trivial command through `simpbuild run`, sequentially, vs the command run directly.
         char cmd[BUF];
-        snprintf(cmd, BUF, "cmd.exe /c type nul > %s\\direct.txt", p.dir);
+        snprintf(cmd, BUF, SH("type nul > %s\\direct.txt", ": > %s/direct.txt"), p.dir);
         t0 = now_ms();
         for (int i = 0; i < 50; i++) {
             RunResult rr;
@@ -707,7 +656,7 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
         q.write("a.txt", "A");
         for (int i = 0; i < 50; i++) {
             char c2[128], out[32], desc[16];
-            snprintf(c2, sizeof(c2), "cmd.exe /c type nul > t%d.txt", i);
+            snprintf(c2, sizeof(c2), SH("type nul > t%d.txt", ": > t%d.txt"), i);
             snprintf(out, sizeof(out), "t%d.txt", i);
             snprintf(desc, sizeof(desc), "T%d", i);
             q.edge(EDGE_CMD, desc, c2, "a.txt", out);
@@ -716,7 +665,7 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
         t0 = now_ms();
         CHECK(q.build(&r, 1) && r.ran == 50);
         u64 via = now_ms() - t0;
-        printf("    spawn: cmd.exe direct %.1f ms/edge, through exec_build + simpbuild run (-j1) %.1f ms/edge\n",
+        printf("    spawn: the shell direct %.1f ms/edge, through exec_build + simpbuild run (-j1) %.1f ms/edge\n",
                direct / 50.0, via / 50.0);
     }
 }
@@ -724,26 +673,26 @@ TEST(test_exec_noop_scale, "exec: no-op build of a large graph with shared disco
 TEST(test_exec_multi_run, "exec: multi-run extra_cmds execute sequentially, stop on error, and hash into dirty check") {
     Proj p("ex-multi");
     p.write("a.txt", "1");
-    u32 e = p.edge(EDGE_CMD, "MULTI", "cmd.exe /c type a.txt > step1.txt", "a.txt", "out.txt");
-    vec_push(&p.g.edges.data[e].extra_cmds, _strdup("cmd.exe /c (echo 2)> step2.txt"));
-    vec_push(&p.g.edges.data[e].extra_cmds, _strdup("cmd.exe /c copy /b step1.txt+step2.txt out.txt >nul"));
+    u32 e = p.edge(EDGE_CMD, "MULTI", SH_COPY("a.txt", "step1.txt"), "a.txt", "out.txt");
+    vec_push(&p.g.edges.data[e].extra_cmds, _strdup(SH("(echo 2)> step2.txt", "echo 2 > step2.txt")));
+    vec_push(&p.g.edges.data[e].extra_cmds, _strdup(SH("copy /b step1.txt+step2.txt out.txt >nul", "cat step1.txt step2.txt > out.txt")));
     p.def("out.txt");
     ExecResult r;
     CHECK(p.build(&r) && r.ran == 1 && r.failed == 0);
-    CHECK(content_is(p, "out.txt", "12\r\n"));
+    CHECK(content_is(p, "out.txt", "12" EOL));
     CHECK(p.build(&r) && r.total == 0);
 
     // Changing an extra_cmds entry invalidates the edge hash and reruns it.
     free(p.g.edges.data[e].extra_cmds.data[0]);
-    p.g.edges.data[e].extra_cmds.data[0] = _strdup("cmd.exe /c (echo 3)> step2.txt");
+    p.g.edges.data[e].extra_cmds.data[0] = _strdup(SH("(echo 3)> step2.txt", "echo 3 > step2.txt"));
     CHECK(p.build(&r) && r.ran == 1 && r.failed == 0);
-    CHECK(content_is(p, "out.txt", "13\r\n"));
+    CHECK(content_is(p, "out.txt", "13" EOL));
 
     // Stopping on first non-zero exit: step 1 fails, step 2 never runs.
     free(p.g.edges.data[e].extra_cmds.data[0]);
-    p.g.edges.data[e].extra_cmds.data[0] = _strdup("cmd.exe /c echo step-failed & exit 2");
+    p.g.edges.data[e].extra_cmds.data[0] = _strdup(SH("echo step-failed & exit 2", "echo step-failed; exit 2"));
     free(p.g.edges.data[e].extra_cmds.data[1]);
-    p.g.edges.data[e].extra_cmds.data[1] = _strdup("cmd.exe /c echo nope > should_not_exist.txt");
+    p.g.edges.data[e].extra_cmds.data[1] = _strdup(SH("echo nope > should_not_exist.txt", "echo nope > should_not_exist.txt"));
     CHECK(!p.build(&r) && r.failed == 1);
     CHECK(p.said("step-failed"));
     CHECK(!p.exists("should_not_exist.txt"));
@@ -752,26 +701,26 @@ TEST(test_exec_multi_run, "exec: multi-run extra_cmds execute sequentially, stop
 TEST(test_exec_gen_files, "exec: deferred gen_files are written by exec_build (not dry_run) with stable mtime") {
     Proj p("ex-gen");
     char gp[BUF];
-    p.path("gen\\t\\pch.h", gp);
+    p.path("gen" SB_SEP "t" SB_SEP "pch.h", gp);
     GenFile* gf = vec_push(&p.g.gen_files);
     gf->path = _strdup(gp);
     gf->content = _strdup("#pragma once\n");
-    p.edge(EDGE_CMD, "USEGEN", "cmd.exe /c type gen\\t\\pch.h > out.txt", "gen\\t\\pch.h", "out.txt");
+    p.edge(EDGE_CMD, "USEGEN", SH_COPY("gen" SB_SEP "t" SB_SEP "pch.h", "out.txt"), "gen" SB_SEP "t" SB_SEP "pch.h", "out.txt");
     p.def("out.txt");
     // Dry run must NOT write gen_files to disk, and must not fail on the missing generated input.
     ExecResult r;
     CHECK(p.build(&r, 1, false, true));
-    CHECK(!p.exists("gen\\t\\pch.h"));
+    CHECK(!p.exists("gen" SB_SEP "t" SB_SEP "pch.h"));
     // Real build writes gen_files and runs the edge.
     CHECK(p.build(&r, 1));
     CHECKF(r.ran == 1 && r.failed == 0, "ran %u failed %u", r.ran, r.failed);
-    CHECK(p.exists("gen\\t\\pch.h"));
+    CHECK(p.exists("gen" SB_SEP "t" SB_SEP "pch.h"));
     CHECK(content_is(p, "out.txt", "#pragma once\n"));
     // Second build leaves gen_files untouched (stable mtime) and is a no-op.
-    u64 m1 = p.mtime("gen\\t\\pch.h");
-    Sleep(20);
+    u64 m1 = p.mtime("gen" SB_SEP "t" SB_SEP "pch.h");
+    sleep_ms(20);
     CHECK(p.build(&r, 1) && r.total == 0);
-    CHECK(p.mtime("gen\\t\\pch.h") == m1);
+    CHECK(p.mtime("gen" SB_SEP "t" SB_SEP "pch.h") == m1);
 }
 
 TEST(test_exec_clean_containment, "exec: exec_clean refuses outputs outside build_dir") {
@@ -782,7 +731,7 @@ TEST(test_exec_clean_containment, "exec: exec_clean refuses outputs outside buil
     Edge* e = graph_add_edge(&p.g, EDGE_CMD);
     u32 idx = p.g.edges.count - 1;
     e->desc = _strdup("ESCAPE");
-    e->cmdline = _strdup("cmd.exe /c echo x");
+    e->cmdline = _strdup(SH("echo x", "echo x"));
     e->cwd = _strdup(p.dir);
     vec_push(&e->outs, graph_node(&p.g, outside));
     char err[512] = "";
@@ -798,8 +747,8 @@ TEST(test_exec_compdb_utf8, "exec: graph_compdb sanitizes invalid UTF-8 bytes") 
     graph_init(&g);
     Edge* e = graph_add_edge(&g, EDGE_CC);
     e->cmdline = _strdup("clang-cl \xFF\xFE ok");
-    e->cwd = _strdup("C:\\proj\\build");
-    e->source = _strdup("C:\\proj\\a.cpp");
+    e->cwd = _strdup(np("C:" SB_SEP "proj" SB_SEP "build"));
+    e->source = _strdup(np("C:" SB_SEP "proj" SB_SEP "a.cpp"));
     Vec<char> json = {};
     graph_compdb(&g, &json);
     CHECKF(json.data && strstr(json.data, "clang-cl ?? ok") != nullptr, "%s", json.data ? json.data : "(null)");
@@ -807,15 +756,32 @@ TEST(test_exec_compdb_utf8, "exec: graph_compdb sanitizes invalid UTF-8 bytes") 
     graph_free(&g);
 }
 
+#ifdef _WIN32
+#define COMPILER "clang-cl"
+#define OBJ_EXT ".obj"
+#define LIB_CORE "core.lib"
+#define LIB_EMPTY "empty.lib"
+// A `run` line of a manifest.
+#define SH_IN_SB(win, posix) "cmd.exe /c " win
+#define WHOLE_CORE "/WHOLEARCHIVE:$(out:core)"
+#else
+#define COMPILER "clang++"
+#define OBJ_EXT ".o"
+#define LIB_CORE "libcore.a"
+#define LIB_EMPTY "libempty.a"
+#define SH_IN_SB(win, posix) "/bin/sh -c '" posix "'"
+#define WHOLE_CORE "-Wl,--whole-archive $(out:core) -Wl,--no-whole-archive"
+#endif
+
 TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and generated-header invalidation") {
     char clang[BUF];
-    if (!find_program("clang-cl", clang, sizeof(clang))) return;
+    if (!find_program(COMPILER, clang, sizeof(clang))) return;
 
     Proj p("ex-inproc-cc");
     char bdir[BUF], mf_path[BUF], val_in[BUF];
-    snprintf(bdir, sizeof(bdir), "%s\\build", p.dir);
-    snprintf(mf_path, sizeof(mf_path), "%s\\simpbuild.sb", p.dir);
-    snprintf(val_in, sizeof(val_in), "%s\\val.in", p.dir);
+    snprintf(bdir, sizeof(bdir), "%s" SB_SEP "build", p.dir);
+    snprintf(mf_path, sizeof(mf_path), "%s" SB_SEP "simpbuild.sb", p.dir);
+    snprintf(val_in, sizeof(val_in), "%s" SB_SEP "val.in", p.dir);
 
     p.write(".git", "gitdir: .\n");
     // Header mentions __TIME__ inside a comment and TOK___DATE__ as an identifier (must STILL be cached!).
@@ -831,7 +797,7 @@ TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and ge
             "command gen\n"
             "    in val.in\n"
             "    out gen/gen_val.h\n"
-            "    run cmd.exe /c type ..\\val.in > gen\\gen_val.h\n"
+            "    run " SH_IN_SB("type .." SB_SEP "val.in > gen" SB_SEP "gen_val.h", "cat ../val.in > gen/gen_val.h") "\n"
             "exe app\n"
             "    src a.cpp main.cpp\n"
             "    include . $(build)/gen\n"
@@ -877,17 +843,17 @@ TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and ge
     ExecResult r = {};
     CHECK(run_mf(&g, &r) && r.failed == 0);
     // No temporary depfiles left behind.
-    CHECK(!p.exists("build\\obj\\app\\a.cpp.obj.d") && !p.exists("build\\obj\\app\\main.cpp.obj.d"));
+    CHECK(!p.exists("build" SB_SEP "obj" SB_SEP "app" SB_SEP "a.cpp" OBJ_EXT ".d") && !p.exists("build" SB_SEP "obj" SB_SEP "app" SB_SEP "main.cpp" OBJ_EXT ".d"));
 
     char exe[BUF];
-    snprintf(exe, sizeof(exe), "%s\\app.exe", bdir);
+    snprintf(exe, sizeof(exe), "%s" SB_SEP "app" SB_EXE_EXT, bdir);
     i32 ec = -1;
     char rerr[256] = "";
     CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 0);
 
     // Wait > 120 ms so gen_val.h is older than the 100 ms margin, touch a.cpp (backdated), rebuild to store a.cpp, then
     // --clean and verify both a.cpp and main.cpp hit the cache in-process!
-    Sleep(150);
+    sleep_ms(150);
     p.set_mtime("a.cpp", past - 10000000ull);
     graph_free(&g);
     if (!load_mf(&g)) return;
@@ -903,7 +869,7 @@ TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and ge
     CHECK(exec_clean(&g, rerr, sizeof(rerr)));
     graph_free(&g);
     if (!load_mf(&g)) return;
-    Sleep(150);
+    sleep_ms(150);
     // Pre-seed gen_val.h age: after gen runs on clean build, gen_val.h gets a fresh mtime with identical content, so
     // a.cpp still hits by content hash!
     CHECK(run_mf(&g, &r) && r.failed == 0);
@@ -924,13 +890,13 @@ TEST(test_exec_inproc_cc_and_pch, "exec: in-process cc misses, hits, PCH, and ge
 
 TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->thin transition, and incremental relink") {
     char clang[BUF];
-    if (!find_program("clang-cl", clang, sizeof(clang))) return;
+    if (!find_program(COMPILER, clang, sizeof(clang))) return;
 
     Proj p("ex-thin-lib");
     char bdir[BUF], mf_path[BUF], exe[BUF];
-    snprintf(bdir, sizeof(bdir), "%s\\build", p.dir);
-    snprintf(mf_path, sizeof(mf_path), "%s\\simpbuild.sb", p.dir);
-    snprintf(exe, sizeof(exe), "\"%s\\app.exe\"", bdir);
+    snprintf(bdir, sizeof(bdir), "%s" SB_SEP "build", p.dir);
+    snprintf(mf_path, sizeof(mf_path), "%s" SB_SEP "simpbuild.sb", p.dir);
+    snprintf(exe, sizeof(exe), "\"%s" SB_SEP "app" SB_EXE_EXT "\"", bdir);
 
     p.write(".git", "gitdir: .\n");
     p.write("a b.cpp", "int foo() { return 41; }\n");
@@ -948,7 +914,7 @@ TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->t
     p.write("simpbuild.sb",
             "lib core fat\n"
             "    src \"a b.cpp\" reg.cpp\n"
-            "    public ldflags /WHOLEARCHIVE:$(out:core)\n"
+            "    public ldflags " WHOLE_CORE "\n"
             "lib empty\n"
             "    src nope/*.cpp\n"
             "exe app\n"
@@ -981,7 +947,7 @@ TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->t
     CHECKF(p.build(&r) && r.failed == 0 && r.ran == 6, "ran=%u failed=%u out=%s", r.ran, r.failed,
            p.out.data ? p.out.data : "");
     Vec<char> core_bytes = {};
-    CHECK(p.read("build\\core.lib", &core_bytes));
+    CHECK(p.read("build" SB_SEP LIB_CORE, &core_bytes));
     CHECKF(core_bytes.count > 8 && memcmp(core_bytes.data, "!<thin>\n", 8) != 0, "count=%u", core_bytes.count);
     const u32 fat_size = core_bytes.count;
     vec_free(&core_bytes);
@@ -994,7 +960,7 @@ TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->t
     p.write("simpbuild.sb",
             "lib core\n"
             "    src \"a b.cpp\" reg.cpp\n"
-            "    public ldflags /WHOLEARCHIVE:$(out:core)\n"
+            "    public ldflags " WHOLE_CORE "\n"
             "lib empty\n"
             "    src nope/*.cpp\n"
             "exe app\n"
@@ -1003,16 +969,16 @@ TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->t
     if (!load_mf()) return;
     CHECKF(p.build(&r) && r.failed == 0 && r.total == 2 && r.ran == 2, "total=%u ran=%u failed=%u out=%s", r.total,
            r.ran, r.failed, p.out.data ? p.out.data : "");
-    CHECK(p.said("LIB core.lib") && p.said("LINK app.exe"));
+    CHECK(p.said("LIB " LIB_CORE) && p.said("LINK app" SB_EXE_EXT));
 
     core_bytes = {};
-    CHECK(p.read("build\\core.lib", &core_bytes));
+    CHECK(p.read("build" SB_SEP LIB_CORE, &core_bytes));
     CHECKF(core_bytes.count >= 8 && memcmp(core_bytes.data, "!<thin>\n", 8) == 0, "count=%u", core_bytes.count);
     CHECKF(core_bytes.count < fat_size, "thin=%u fat=%u", core_bytes.count, fat_size);
     vec_free(&core_bytes);
 
     Vec<char> empty_bytes = {};
-    CHECK(p.read("build\\empty.lib", &empty_bytes));
+    CHECK(p.read("build" SB_SEP LIB_EMPTY, &empty_bytes));
     CHECKF(empty_bytes.count == 8 && memcmp(empty_bytes.data, "!<thin>\n", 8) == 0, "empty count=%u",
            empty_bytes.count);
     vec_free(&empty_bytes);
@@ -1025,7 +991,7 @@ TEST(test_exec_thin_lib, "exec: thin static lib, wholearchive, empty lib, fat->t
     if (!load_mf()) return;
     CHECKF(p.build(&r) && r.failed == 0 && r.total == 3 && r.ran == 3, "total=%u ran=%u failed=%u out=%s", r.total,
            r.ran, r.failed, p.out.data ? p.out.data : "");
-    CHECK(p.said("CC a b.cpp") && p.said("LIB core.lib") && p.said("LINK app.exe"));
+    CHECK(p.said("CC a b.cpp") && p.said("LIB " LIB_CORE) && p.said("LINK app" SB_EXE_EXT));
     CHECK(run_inherit(exe, bdir, &ec, rerr, sizeof(rerr)) && ec == 1);
 
     // Steady-state no-op afterwards.

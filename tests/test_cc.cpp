@@ -1,18 +1,18 @@
 // simpbuild cc / run: unit tests of the cmd helpers (raw command-line tail, result blob, depfile on a hit) and
-// end-to-end runs of simpbuild.exe (SB_EXE) with clang-cl from PATH, a scratch cache and scratch "worktrees".
+// end-to-end runs of simpbuild (SB_EXE) with clang-cl (Linux: clang++) from PATH, a scratch cache and scratch "worktrees".
 #include "cmd/cmd_util.h"
 #include "zc/test.h"
 #include "zc/proc.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
+#include "os/os.h"
+#include "test_util.h"
+#include <stdio.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
-#include <stdio.h>
-#include <stdlib.h>
-
 #pragma comment(lib, "shell32.lib")
-
-
+#endif
 
 namespace {
 
@@ -45,6 +45,7 @@ const char* const SPLIT_CASES[] = {
     "x -clang:-MFobj\\a.d \"-IC:\\Program Files\\x\" -- \"K:\\my src\\a.cpp\"",
 };
 
+#ifdef _WIN32
 TEST(test_cmdline_split_like_shell32, "cmd: command line splits like CommandLineToArgvW") {
     for (const char* line : SPLIT_CASES) {
         wchar_t w[512];
@@ -68,6 +69,36 @@ TEST(test_cmdline_split_like_shell32, "cmd: command line splits like CommandLine
         CHECKF(k == n, "[%s]: %d args, CommandLineToArgvW %d", line, k, n);
         vec_free(&v);
         LocalFree(av);
+    }
+}
+#endif
+
+// On Windows a command line starts with a program path, where '\' and '"' work differently.
+#ifdef _WIN32
+constexpr bool FIRST_IS_A_PATH = true;
+#else
+constexpr bool FIRST_IS_A_PATH = false;
+#endif
+
+// The two splitters agree: cmdline_split (what runs a command) and cmdline_next_arg (what cuts our own line).
+TEST(test_cmdline_split_same, "cmd: cmdline_split and cmdline_next_arg agree") {
+    for (const char* line : SPLIT_CASES) {
+        Vec<char*> all = {};
+        CHECK(sb::cmdline_split(line, &all));
+        const char* s = line;
+        Vec<char> v = {};
+        u32 k = 0;
+        for (;; k++) {
+            v.count = 0;
+            const char* next = sb::cmdline_next_arg(s, FIRST_IS_A_PATH && k == 0, &v);
+            if (!next) break;
+            CHECKF(k < all.count && !strcmp(all.data[k], v.data), "[%s] arg %u: [%s] / [%s]", line, k, v.data,
+                   k < all.count ? all.data[k] : "(none)");
+            s = next;
+        }
+        CHECKF(k == all.count, "[%s]: %u / %u args", line, k, all.count);
+        vec_free(&v);
+        sb::str_list_free(&all);
     }
 }
 
@@ -132,11 +163,11 @@ TEST(test_blob_roundtrip, "cmd: result blob encode / decode") {
 }
 
 TEST(test_depfile_from_deps, "cmd: depfile written on a hit") {
-    const char deps[] = "<root>\\src\\a.cpp\n<root>\\src\\inc\\h.h\nC:\\Program Files\\sdk\\x.h\n";
+    const char* deps = np("<root>\\src\\a.cpp\n<root>\\src\\inc\\h.h\nC:\\Program Files\\sdk\\x.h\n");
     Vec<char> d = {};
-    CHECK(sb::depfile_from_deps(&d, "obj\\a.cpp.obj", deps, (u32)strlen(deps), "K:\\my wt"));
-    const char* want = "obj\\a.cpp.obj: K:\\my\\ wt\\src\\a.cpp \\\n  K:\\my\\ wt\\src\\inc\\h.h \\\n"
-                       "  C:\\Program\\ Files\\sdk\\x.h\n";
+    CHECK(sb::depfile_from_deps(&d, np("obj\\a.cpp.obj"), deps, (u32)strlen(deps), np("K:\\my wt")));
+    const char* want = np("obj\\a.cpp.obj: K:\\my\\ wt\\src\\a.cpp \\\n  K:\\my\\ wt\\src\\inc\\h.h \\\n"
+                       "  C:\\Program\\ Files\\sdk\\x.h\n");
     CHECKF(d.data && strcmp(d.data, want) == 0, "%s", d.data ? d.data : "(null)");
 
     // It parses back to the expanded paths.
@@ -144,9 +175,9 @@ TEST(test_depfile_from_deps, "cmd: depfile written on a hit") {
     CHECK(sb::depfile_parse(d.data, d.count, &parsed));
     CHECKF(parsed.count == 3, "%u deps", parsed.count);
     if (parsed.count == 3) {
-        CHECK(strcmp(parsed.data[0], "K:\\my wt\\src\\a.cpp") == 0);
-        CHECK(strcmp(parsed.data[1], "K:\\my wt\\src\\inc\\h.h") == 0);
-        CHECK(strcmp(parsed.data[2], "C:\\Program Files\\sdk\\x.h") == 0);
+        CHECK(strcmp(parsed.data[0], np("K:\\my wt\\src\\a.cpp")) == 0);
+        CHECK(strcmp(parsed.data[1], np("K:\\my wt\\src\\inc\\h.h")) == 0);
+        CHECK(strcmp(parsed.data[2], np("C:\\Program Files\\sdk\\x.h")) == 0);
     }
     sb::str_list_free(&parsed);
 
@@ -154,11 +185,11 @@ TEST(test_depfile_from_deps, "cmd: depfile written on a hit") {
     d.count = 0;
     CHECK(!sb::depfile_from_deps(&d, "a.obj", deps, (u32)strlen(deps), nullptr));
     d.count = 0;
-    CHECK(sb::depfile_from_deps(&d, "a.obj", "C:\\x.h\n", 7, nullptr));
+    CHECK(sb::depfile_from_deps(&d, "a.obj", np("C:\\x.h\n"), 7, nullptr));
     d.count = 0;
-    CHECK(!sb::depfile_from_deps(&d, "a.obj", "C:\\x.h\n\n", 8, nullptr));
+    CHECK(!sb::depfile_from_deps(&d, "a.obj", np("C:\\x.h\n\n"), 8, nullptr));
     d.count = 0;
-    CHECK(!sb::depfile_from_deps(&d, "a.obj", "", 0, "K:\\w"));
+    CHECK(!sb::depfile_from_deps(&d, "a.obj", "", 0, np("K:\\w")));
     vec_free(&d);
 }
 
@@ -173,17 +204,10 @@ struct Ctx {
 
 bool ctx_init(Ctx* c, const char* name) {
     *c = {};
-    char tmp[BUF];
-    test_temp_path8(name, tmp, BUF);
-    if (!tmp[0] || !dir_create_all(tmp)) return false;
-    // %TEMP% may be an 8.3 name: simpbuild finds the root in long form, and the command must spell it the same way.
-    wchar_t w[BUF], lw[BUF];
-    if (!wide_from_utf8(w, BUF, tmp)) return false;
-    DWORD n = GetLongPathNameW(w, lw, BUF);
-    if (n == 0 || n >= BUF || !utf8_from_wide(c->base, BUF, lw)) return false;
-    snprintf(c->cache, BUF, "%s\\cache", c->base);
+    if (!test_dir(name, c->base, BUF)) return false;
+    snprintf(c->cache, BUF, "%s" SB_SEP "cache", c->base);
     snprintf(c->cache_env, sizeof(c->cache_env), "SIMPBUILD_DIR=%s", c->cache);
-    snprintf(c->slot_env, sizeof(c->slot_env), "SIMPBUILD_SLOT_NAME=sbtest-%lu", GetCurrentProcessId());
+    snprintf(c->slot_env, sizeof(c->slot_env), "SIMPBUILD_SLOT_NAME=sbtest-%u", test_pid());
     return true;
 }
 
@@ -192,7 +216,8 @@ bool sb_run(const Ctx* c, const char* cwd, const char* const* args, u32 n, ProcR
             const char* extra_env = nullptr, const char* raw = nullptr) {
     const char* env[] = {c->cache_env,        c->slot_env,   "SIMPBUILD_ROOT=", "SIMPBUILD_DISABLE=",
                          "SIMPBUILD_REMAP=",  "SIMPBUILD_MAX_SIZE=", "SIMPBUILD_JOBS=4", "CL=", "_CL_=",
-                         "CCC_OVERRIDE_OPTIONS=", extra_env ? extra_env : "SIMPBUILD_DISABLE="};
+                         "CCC_OVERRIDE_OPTIONS=", "CPATH=", "CPLUS_INCLUDE_PATH=", "DEPENDENCIES_OUTPUT=",
+                         "SUNPRO_DEPENDENCIES=", "COMPILER_PATH=", extra_env ? extra_env : "SIMPBUILD_DISABLE="};
     ProcOpts o = {};
     o.exe = SB_EXE;
     o.args = args;
@@ -209,13 +234,6 @@ bool sb_run(const Ctx* c, const char* cwd, const char* const* args, u32 n, ProcR
     return r->started;
 }
 
-u64 unix_ms_now() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    u64 t = (u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
-    return (t - 116444736000000000ull) / 10000ull;
-}
-
 // Writes a file and dates it a minute back (older than simpbuild's 2 s "being edited" window).
 bool put(const char* path, const char* text) {
     char dir[BUF];
@@ -228,7 +246,7 @@ bool put(const char* path, const char* text) {
 // Last event of the cache's log ("hit", "miss", ...), its detail, and the number of lines.
 u32 last_event(const Ctx* c, char* ev, u32 ev_cap, char* detail = nullptr, u32 detail_cap = 0) {
     char path[BUF];
-    snprintf(path, BUF, "%s\\log\\events.log", c->cache);
+    snprintf(path, BUF, "%s" SB_SEP "log" SB_SEP "events.log", c->cache);
     ev[0] = 0;
     if (detail) detail[0] = 0;
     u32 len = 0;
@@ -272,45 +290,62 @@ bool event_is(const Ctx* c, const char* want) {
     return false;
 }
 
-char lower(char ch) { return (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch; }
-
-// Case-insensitive, '/' == '\'.
+// path_same of some part of hay.
 bool has_path(const char* hay, const char* needle) {
     if (!hay) return false;
     size_t n = strlen(needle);
     for (const char* s = hay; *s; s++) {
-        size_t i = 0;
-        for (; i < n && s[i]; i++) {
-            char a = s[i] == '/' ? '\\' : lower(s[i]);
-            char b = needle[i] == '/' ? '\\' : lower(needle[i]);
-            if (a != b) break;
-        }
-        if (i == n) return true;
+        if (strlen(s) < n) return false;
+        if (sb::path_same_n(s, needle, (u32)n)) return true;
     }
     return false;
 }
 
 // A scratch worktree: <base>\<name>\{.git, src\a.cpp, src\inc\h.h, build\obj\}. git_file: ".git" is a file.
 bool make_tree(const Ctx* c, const char* name, bool git_file, const char* header, char* wt) {
-    snprintf(wt, BUF, "%s\\%s", c->base, name);
+    snprintf(wt, BUF, "%s" SB_SEP "%s", c->base, name);
     char p[BUF];
-    snprintf(p, BUF, "%s\\.git", wt);
+    snprintf(p, BUF, "%s" SB_SEP ".git", wt);
     bool ok = git_file ? put(p, "gitdir: x\n") : dir_create_all(p);
-    snprintf(p, BUF, "%s\\src\\a.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "a.cpp", wt);
     ok = ok && put(p, "#include \"h.h\"\nint f() { return H_VALUE; }\n");
-    snprintf(p, BUF, "%s\\src\\inc\\h.h", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt);
     ok = ok && put(p, header);
-    snprintf(p, BUF, "%s\\src\\warn.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "warn.cpp", wt);
     ok = ok && put(p, "#warning simpbuild-test-warning\nint w() { return 0; }\n");
-    snprintf(p, BUF, "%s\\src\\bad.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "bad.cpp", wt);
     ok = ok && put(p, "int b( { return 0; }\n");
-    snprintf(p, BUF, "%s\\src\\date.cpp", wt);
+    snprintf(p, BUF, "%s" SB_SEP "src" SB_SEP "date.cpp", wt);
     ok = ok && put(p, "const char* d() { return __DATE__; }\n");
-    snprintf(p, BUF, "%s\\build\\obj", wt);
+    snprintf(p, BUF, "%s" SB_SEP "build" SB_SEP "obj", wt);
     ok = ok && dir_create_all(p);
     if (!ok) check_failed(__FILE__, __LINE__, "can't create %s", wt);
     return ok;
 }
+
+// The compiler of the end-to-end tests and its options.
+#ifdef _WIN32
+#define COMPILER "clang-cl"
+#define CC_START COMPILER, "/nologo", "-TP"
+#define DEBUG_INFO "/Z7"
+#define MD "-clang:-MD"
+#define MT "-clang:-MT"
+#define MF "-clang:-MF"
+#define FO "/Fo"
+#define PREPROCESS "/E"
+const char* const ENV_CASES[] = {"CL=/nologo", "_CL_=/nologo", "CCC_OVERRIDE_OPTIONS=+-w"};
+#else
+#define COMPILER "clang++"
+#define CC_START COMPILER, "-Wall"
+#define DEBUG_INFO "-g"
+#define MD "-MD"
+#define MT "-MT"
+#define MF "-MF"
+#define FO "-o"
+#define PREPROCESS "-E"
+const char* const ENV_CASES[] = {"CCC_OVERRIDE_OPTIONS=+-w", "CPATH=/nowhere", "CPLUS_INCLUDE_PATH=/nowhere",
+                                 "DEPENDENCIES_OUTPUT=all.d", "SUNPRO_DEPENDENCIES=all.d", "COMPILER_PATH=/nowhere"};
+#endif
 
 // A CMake-style compile of <wt>\src\<src> to obj\<src>.obj, in <wt>\build.
 struct Compile {
@@ -321,17 +356,17 @@ struct Compile {
 
 void compile_init(Compile* k, const char* wt, const char* src, const char* root_opt = nullptr) {
     *k = {};
-    snprintf(k->cwd, BUF, "%s\\build", wt);
-    snprintf(k->inc, BUF, "-I%s\\src\\inc", wt);
-    snprintf(k->mt, BUF, "-clang:-MTobj\\%s.obj", src);
-    snprintf(k->mf, BUF, "-clang:-MFobj\\%s.obj.d", src);
-    snprintf(k->fo, BUF, "/Foobj\\%s.obj", src);
-    snprintf(k->src, BUF, "%s\\src\\%s", wt, src);
-    snprintf(k->obj_abs, BUF, "%s\\obj\\%s.obj", k->cwd, src);
-    snprintf(k->dep_abs, BUF, "%s\\obj\\%s.obj.d", k->cwd, src);
+    snprintf(k->cwd, BUF, "%s" SB_SEP "build", wt);
+    snprintf(k->inc, BUF, "-I%s" SB_SEP "src" SB_SEP "inc", wt);
+    snprintf(k->mt, BUF, MT "obj" SB_SEP "%s.obj", src);
+    snprintf(k->mf, BUF, MF "obj" SB_SEP "%s.obj.d", src);
+    snprintf(k->fo, BUF, FO "obj" SB_SEP "%s.obj", src);
+    snprintf(k->src, BUF, "%s" SB_SEP "src" SB_SEP "%s", wt, src);
+    snprintf(k->obj_abs, BUF, "%s" SB_SEP "obj" SB_SEP "%s.obj", k->cwd, src);
+    snprintf(k->dep_abs, BUF, "%s" SB_SEP "obj" SB_SEP "%s.obj.d", k->cwd, src);
     k->args[k->n++] = "cc";
     if (root_opt) k->args[k->n++] = root_opt;
-    const char* rest[] = {"clang-cl", "/nologo", "-TP", k->inc, "/Z7", "-clang:-MD", k->mt, k->mf, k->fo,
+    const char* rest[] = {CC_START, k->inc, DEBUG_INFO, MD, k->mt, k->mf, k->fo,
                           "-c", "--", k->src};
     for (const char* a : rest) k->args[k->n++] = a;
 }
@@ -374,7 +409,7 @@ TEST(test_cc_e2e_hit_across_worktrees, "cc e2e: miss, hit, copied worktree, head
     u32 dlen = 0;
     char* dep1 = read_all(k.dep_abs, &dlen);
     char h1[BUF];
-    snprintf(h1, BUF, "%s\\src\\inc\\h.h", wt1);
+    snprintf(h1, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt1);
     CHECKF(has_path(dep1, h1), "miss depfile: %s", dep1 ? dep1 : "(none)");
     free(dep1);
 
@@ -399,19 +434,20 @@ TEST(test_cc_e2e_hit_across_worktrees, "cc e2e: miss, hit, copied worktree, head
     CHECK(same_file(k2.obj_abs, obj1, obj_len));
     char* dep2 = read_all(k2.dep_abs, &dlen);
     char h2[BUF], a2[BUF];
-    snprintf(h2, BUF, "%s\\src\\inc\\h.h", wt2);
-    snprintf(a2, BUF, "%s\\src\\a.cpp", wt2);
+    snprintf(h2, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt2);
+    snprintf(a2, BUF, "%s" SB_SEP "src" SB_SEP "a.cpp", wt2);
     Vec<char> h2e = {};
     sb::depfile_escape(&h2e, h2);
-    CHECKF(dep2 && has_path(dep2, h2e.data) && !has_path(dep2, "\\wt1\\"), "wt2 depfile: %s", dep2 ? dep2 : "(none)");
+    CHECKF(dep2 && has_path(dep2, h2e.data) && !has_path(dep2, SB_SEP "wt1" SB_SEP), "wt2 depfile: %s", dep2 ? dep2 : "(none)");
     vec_free(&h2e);
     free(dep2);
 
+#ifdef _WIN32
     // Link the hit object: /PDBSOURCEPATH resolves the root-relative source names under wt2.
     {
         char out[BUF], pdb[BUF], psp[BUF];
-        snprintf(out, BUF, "/OUT:%s\\a.dll", k2.cwd);
-        snprintf(pdb, BUF, "/PDB:%s\\a.pdb", k2.cwd);
+        snprintf(out, BUF, "/OUT:%s" SB_SEP "a.dll", k2.cwd);
+        snprintf(pdb, BUF, "/PDB:%s" SB_SEP "a.pdb", k2.cwd);
         snprintf(psp, BUF, "/PDBSOURCEPATH:%s", wt2);
         const char* largs[] = {"/nologo", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/DEBUG", psp, out, pdb, k2.obj_abs};
         ProcOpts o = {};
@@ -427,7 +463,7 @@ TEST(test_cc_e2e_hit_across_worktrees, "cc e2e: miss, hit, copied worktree, head
         proc_result_free(&lr);
         if (linked) {
             char pdb_path[BUF];
-            snprintf(pdb_path, BUF, "%s\\a.pdb", k2.cwd);
+            snprintf(pdb_path, BUF, "%s" SB_SEP "a.pdb", k2.cwd);
             const char* pargs[] = {"dump", "-files", pdb_path};
             ProcOpts po = {};
             po.exe = "llvm-pdbutil";
@@ -437,15 +473,19 @@ TEST(test_cc_e2e_hit_across_worktrees, "cc e2e: miss, hit, copied worktree, head
             po.timeout_ms = 60000;
             ProcResult pr = {};
             CHECKF(proc_run(&po, &pr), "llvm-pdbutil: %s", pr.error);
-            CHECKF(has_path(pr.out.data, a2) && !has_path(pr.out.data, "\\wt1\\"), "pdb files:\n%s",
+            CHECKF(has_path(pr.out.data, a2) && !has_path(pr.out.data, SB_SEP "wt1" SB_SEP), "pdb files:\n%s",
                    pr.out.data ? pr.out.data : "");
             proc_result_free(&pr);
         }
     }
+#else
+    // Nothing of wt1 in the object, its debug info included.
+    CHECK(!memmem(obj1, obj_len, "/wt1", 4));
+#endif
 
     // Header edit in wt1: miss, then hit again.
     char hp[BUF];
-    snprintf(hp, BUF, "%s\\src\\inc\\h.h", wt1);
+    snprintf(hp, BUF, "%s" SB_SEP "src" SB_SEP "inc" SB_SEP "h.h", wt1);
     CHECK(put(hp, "#define H_VALUE 2\n"));
     if (!run_ok(&c, &k, &r)) return;
     proc_result_free(&r);
@@ -520,7 +560,7 @@ TEST(test_cc_e2e_warning_replayed, "cc e2e: warnings are replayed on a hit, with
     CHECK(event_is(&c, "hit"));
     if (!run_ok(&c, &k2, &r)) return;
     CHECKF(r.out.data && strstr(r.out.data, "simpbuild-test-warning") && has_path(r.out.data, k2.src) &&
-               !has_path(r.out.data, "\\wt1\\"),
+               !has_path(r.out.data, SB_SEP "wt1" SB_SEP),
            "wt2 hit: %s", r.out.data ? r.out.data : "");
     proc_result_free(&r);
     CHECK(event_is(&c, "hit"));
@@ -536,7 +576,7 @@ TEST(test_cc_e2e_passthrough_nostore_disable, "cc e2e: /E passthrough, __DATE__ 
     // /E: preprocessed output on stdout, logged as a passthrough.
     Compile k;
     compile_init(&k, wt, "a.cpp");
-    const char* eargs[] = {"cc", "clang-cl", "/nologo", "-TP", k.inc, "/E", k.src};
+    const char* eargs[] = {"cc", CC_START, k.inc, PREPROCESS, k.src};
     if (sb_run(&c, k.cwd, eargs, ARRAY_COUNT(eargs), &r)) {
         CHECKF(r.exit_code == 0 && r.out.data && strstr(r.out.data, "int f()") && !strstr(r.out.data, "H_VALUE"),
                "exit %u: %s", r.exit_code, r.out.data ? r.out.data : "");
@@ -590,10 +630,9 @@ TEST(test_cc_e2e_security_regressions, "cc e2e: SIMPBUILD_REMAP=0 __DATE__, CL/_
     // Omit `--` before k.src so clang-cl parses `_CL_=/nologo` (appended after argv) as an option, not a filename.
     Compile k;
     compile_init(&k, wt, "a.cpp");
-    const char* env_args[] = {"cc", "clang-cl", "/nologo", "-TP", k.inc, "/Z7", "-clang:-MD", k.mt, k.mf, k.fo,
+    const char* env_args[] = {"cc", CC_START, k.inc, DEBUG_INFO, MD, k.mt, k.mf, k.fo,
                               "-c", k.src};
-    const char* const env_cases[] = {"CL=/nologo", "_CL_=/nologo", "CCC_OVERRIDE_OPTIONS=+-w"};
-    for (const char* ev : env_cases) {
+    for (const char* ev : ENV_CASES) {
         if (!sb_run(&c, k.cwd, env_args, ARRAY_COUNT(env_args), &r, ev)) return;
         CHECKF(r.exit_code == 0, "env %s exit %u: %s", ev, r.exit_code, r.out.data ? r.out.data : "");
         proc_result_free(&r);
@@ -601,7 +640,7 @@ TEST(test_cc_e2e_security_regressions, "cc e2e: SIMPBUILD_REMAP=0 __DATE__, CL/_
     }
 
     // 3. "--" end-of-options separator works in simpbuild cc.
-    const char* dd_args[] = {"cc", "--", "clang-cl", "/nologo", "-TP", k.inc, "/Z7", "-clang:-MD", k.mt, k.mf, k.fo,
+    const char* dd_args[] = {"cc", "--", CC_START, k.inc, DEBUG_INFO, MD, k.mt, k.mf, k.fo,
                              "-c", "--", k.src};
     if (sb_run(&c, k.cwd, dd_args, ARRAY_COUNT(dd_args), &r)) {
         CHECKF(r.exit_code == 0, "exit %u: %s", r.exit_code, r.out.data ? r.out.data : "");
@@ -618,9 +657,13 @@ TEST(test_cc_e2e_security_regressions, "cc e2e: SIMPBUILD_REMAP=0 __DATE__, CL/_
 TEST(test_run_raw_tail, "run e2e: the command runs verbatim under a slot") {
     Ctx c;
     CHECK(ctx_init(&c, "run"));
-    // cmd.exe re-parses its own line: re-quoting the arguments would turn this into `"echo a" b`.
     char line[BUF];
+#ifdef _WIN32
+    // cmd.exe re-parses its own line: re-quoting the arguments would turn this into `"echo a" b`.
     snprintf(line, BUF, "\"%s\" run -- cmd.exe /C \"echo \"a  b\"&& exit 3\"", SB_EXE);
+#else
+    snprintf(line, BUF, "\"%s\" run -- /bin/sh -c \"echo '\\\"a  b\\\"'; exit 3\"", SB_EXE);
+#endif
     ProcResult r;
     if (!sb_run(&c, c.base, nullptr, 0, &r, nullptr, line)) return;
     CHECKF(r.exit_code == 3, "exit %u", r.exit_code);
