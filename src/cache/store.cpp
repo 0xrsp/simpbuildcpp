@@ -174,10 +174,11 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
             return false;
         }
         if (!disk_create_private_dir(p)) {
-            if (disk_kind(p) == DK_DIR)
-                snprintf(err, cap, "%s: belongs to another user, or everybody can write to it", p);
-            else
-                snprintf(err, cap, "%s: can't create the folder", p);
+            const char* what = "can't create the folder";
+#ifndef _WIN32
+            if (disk_kind(p) == DK_DIR) what = "belongs to another user, or everybody can write to it";
+#endif
+            snprintf(err, cap, "%s: %s", p, what);
             s->dir[0] = 0;
             return false;
         }

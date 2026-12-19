@@ -408,15 +408,11 @@ bool disk_move_temp(void* h, const char* tmp8, const char* to, u32* code) {
 
 u32 disk_clone_unit(const char* path) {
     u32 unit = 0;
-    wchar_t w[WCAP];
-    if (!to_wide(path, w)) return 0;
-    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    HANDLE h = (HANDLE)disk_open_shared(path, 0, nullptr);      // attributes only; retries while somebody has it locked
+    if (h == (HANDLE)DISK_NONE) return 0;
     FSCTL_GET_INTEGRITY_INFORMATION_BUFFER integ = {};
     DWORD ret = 0;
-    if (is_plain_file(h) && DeviceIoControl(h, FSCTL_GET_INTEGRITY_INFORMATION, nullptr, 0, &integ, sizeof(integ), &ret,
-                                            nullptr)) {
+    if (DeviceIoControl(h, FSCTL_GET_INTEGRITY_INFORMATION, nullptr, 0, &integ, sizeof(integ), &ret, nullptr)) {
         const u32 c = (u32)integ.ClusterSizeInBytes;
         if (c >= 512 && (c & (c - 1)) == 0) unit = c;
     }
