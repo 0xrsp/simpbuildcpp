@@ -1,7 +1,7 @@
 # simpbuild, built by simpbuild (simpbuild.exe, simpbuild-tests.exe; no .exe on Linux):
 #     simpbuild build [-c debug|release]
-# Needs a simpbuild to start from: an installed one on PATH, one built from the `bootstrap` branch (CMake) on Windows,
-# or on Linux the one tools/bootstrap.sh makes.
+# Needs a simpbuild that knows `when` to start from: an installed one newer than release 0.3.1, or on Linux the one
+# tools/bootstrap.sh makes. Windows with only 0.3.1 or the `bootstrap` branch: README.md.
 project simpbuild
 
 # The CPU baseline on Linux: x86-64-v2, or the architecture's own.

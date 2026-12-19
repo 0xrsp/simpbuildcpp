@@ -19,9 +19,19 @@ Requires Windows x64, [LLVM](https://github.com/llvm/llvm-project/releases) (`cl
 MSVC headers/libraries + Windows SDK. [libzcomms](https://github.com/0xrsp/libzcomms) is a git submodule — clone with
 `--recursive` or run `git submodule update --init`.
 
-simpbuild builds itself from [simpbuild.sb](simpbuild.sb), so it needs a `simpbuild.exe` to start from: a release
-binary on `PATH`, or one built with CMake + Ninja from the `bootstrap` branch (`cmake --preset release`,
-`cmake --build --preset release`, then use `build\release\simpbuild.exe`).
+simpbuild builds itself from [simpbuild.sb](simpbuild.sb), so it needs a `simpbuild.exe` to start from, and one that
+knows the manifest's `when` lines: release 0.3.1 and the `bootstrap` branch (CMake + Ninja: `cmake --preset release`,
+`cmake --build --preset release`, then `build\release\simpbuild.exe`) are too old and stop with "unknown statement
+'when'". From those, go through commit 731beb3, which knows `when` without using it:
+
+```
+git checkout 731beb3
+git submodule update --init
+simpbuild build -c release
+```
+
+Keep the `build\sb-release\simpbuild.exe` this makes (it says 0.3.1 too), go back to your branch, run
+`git submodule update` again and build with that one:
 
 ```
 simpbuild build -c release

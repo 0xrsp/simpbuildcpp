@@ -425,8 +425,9 @@ finds `wmain` in the archive). multi-acc-ade (CEF packaging) and peregrine-decom
 simpbuild itself builds from `simpbuild.sb` at the root (since 0.3.0; `require libzcomms third_party/libzcomms`,
 same flags and targets as the former CMakeLists.txt, warning-free debug and release, tests pass). Starting it needs a
 `simpbuild.exe` already: an installed one, or a CMake + Ninja build of the `bootstrap` branch (the last CMake
-version, kept for that); on Linux `tools/bootstrap.sh` makes one (§13). A build can't replace the `simpbuild.exe` it runs from (the image is locked), so it builds
-into `build\sb-<config>` and installing is a copy.
+version, kept for that); on Linux `tools/bootstrap.sh` makes one (§13). Since the manifests here and in libzcomms use
+`when`, release 0.3.1 and `bootstrap` can't build them directly: they build commit 731beb3, and that builds this.
+A build can't replace the `simpbuild.exe` it runs from (the image is locked), so it builds into `build\sb-<config>` and installing is a copy.
 
 PCH per target (§10.4), measured as the sum of compile times of a sequential debug build, back to back on the same
 (shared) machine, plain clang-cl:
