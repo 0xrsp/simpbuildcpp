@@ -4,11 +4,18 @@
 #include "cache/store.h"
 #include "os/os.h"
 #include "zc/str.h"
-#include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
 
 namespace sb {
+
+#ifdef _WIN32
+#define CLONE_FILE_SYSTEM "ReFS"
+static const char COMPILER[] = "clang-cl";
+#else
+#define CLONE_FILE_SYSTEM "Btrfs, XFS..."
+static const char COMPILER[] = "clang++";
+#endif
 
 static PRINTF_FMT(1, 2) void out_printf(const char* fmt, ...) {
     char buf[2048];
@@ -32,19 +39,6 @@ static bool no_args(const char* cmd, int argc) {
     if (argc == 0) return true;
     err_printf("usage: simpbuild %s\n", cmd);
     return false;
-}
-
-// "2026-12-05 14:03" (local time) from unix ms.
-static void format_local_time(u64 unix_ms, char* out, u32 cap) {
-    u64 ft = unix_ms * 10000ull + 116444736000000000ull;
-    FILETIME f = {(DWORD)ft, (DWORD)(ft >> 32)};
-    SYSTEMTIME utc, local;
-    if (!FileTimeToSystemTime(&f, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
-        snprintf(out, cap, "?");
-        return;
-    }
-    snprintf(out, cap, "%04u-%02u-%02u %02u:%02u", local.wYear, local.wMonth, local.wDay, local.wHour,
-             local.wMinute);
 }
 
 static void format_duration(u64 ms, char* out, u32 cap) {
@@ -160,11 +154,11 @@ int cmd_config(int argc, char** argv) {
     out_printf("max size         %s\n", a);
     if (s.clone_cluster > 0) {
         format_size(s.clone_cluster, csz, sizeof(csz));
-        out_printf("block clone      ReFS (%s clusters)\n", csz);
+        out_printf("block clone      " CLONE_FILE_SYSTEM " (%s clusters)\n", csz);
     } else if (cmd_env("SIMPBUILD_CLONE", csz, sizeof(csz)) && strcmp(csz, "0") == 0) {
         out_printf("block clone      off (SIMPBUILD_CLONE=0)\n");
     } else {
-        out_printf("block clone      off (not ReFS)\n");
+        out_printf("block clone      off (not " CLONE_FILE_SYSTEM ")\n");
     }
     out_printf("job slots        %u\n", slots_count());
 
@@ -179,14 +173,17 @@ int cmd_config(int argc, char** argv) {
     if (cmd_env_flag("SIMPBUILD_DISABLE")) out_printf("disabled         SIMPBUILD_DISABLE is set\n");
 
     char cc[PATH_CAP];
-    if (!find_program("clang-cl", cc, sizeof(cc))) {
-        out_printf("clang-cl         not found on PATH\n");
+    if (!find_program(COMPILER, cc, sizeof(cc))) {
+        out_printf("%-16s not found on PATH\n", COMPILER);
         return 0;
     }
-    out_printf("clang-cl         %s\n", cc);
+    out_printf("%-16s %s\n", COMPILER, cc);
     Digest fp;
     char err[512];
-    if (toolchain_fingerprint(s.dir, cc, &fp, err, sizeof(err))) {
+    ToolchainSpec spec = {};
+    spec.gnu = strcmp(COMPILER, "clang-cl") != 0;
+    spec.lang = 1;
+    if (toolchain_fingerprint_ex(s.dir, cc, spec.gnu ? &spec : nullptr, &fp, err, sizeof(err))) {
         char hex[65];
         digest_hex(fp, hex);
         out_printf("toolchain        %s\n", hex);

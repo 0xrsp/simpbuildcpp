@@ -205,15 +205,7 @@ static bool lex_file(Mf* m, u32 file, const char* text, u32 len) {
 
 static bool resolve_target_fields(const char* raw, char* slug, u32 scap, char* triple, u32 tcap, char* os, u32 ocap,
                                   char* arch, u32 acap, char* abi, u32 abicap, bool* is_linux) {
-    if (!raw || !*raw) {
-        str_copy(slug, scap, "windows-x64");
-        str_copy(triple, tcap, "x86_64-pc-windows-msvc");
-        str_copy(os, ocap, "windows");
-        str_copy(arch, acap, "x64");
-        str_copy(abi, abicap, "msvc");
-        *is_linux = false;
-        return true;
-    }
+    if (!raw || !*raw) raw = HOST_TARGET;
     const u32 len = (u32)strlen(raw);
     if (len >= 120 || raw[0] == '.' || raw[0] == '-' || raw[len - 1] == '.' || raw[len - 1] == '-') return false;
     char low[128];
@@ -448,8 +440,8 @@ static bool parse_import(Mf* m, u32 li, u32 stmt_tok, u32 stmt_ntok) {
         return mf_fail(m, li, "import: network or device paths are not allowed");
     // Imported already (diamond): fine with the same base, an error with another one (names would clash).
     for (u32 i = 0; i < m->files.count; i++) {
-        if (!str_ieq(m->files.data[i].path, path)) continue;
-        if (str_ieq(m->files.data[i].base, base)) return true;
+        if (!path_same(m->files.data[i].path, path)) continue;
+        if (path_same(m->files.data[i].base, base)) return true;
         return mf_fail(m, li, "%s is imported again with another base dir", path);
     }
     if (m->import_depth >= 32) return mf_fail(m, li, "imports nested too deep");
@@ -518,13 +510,13 @@ static bool register_requires(Mf* m, u32 file, u32 from, u32 to) {
         const i32 k = find_pkg(m, name);
         if (k >= 0) {
             const Pkg* p = &m->pkgs.data[k];
-            if (p->file_idx == file && !str_ieq(p->dir, dir))
+            if (p->file_idx == file && !path_same(p->dir, dir))
                 return mf_fail(m, li, "package '%s' is already required from %s", name, p->dir);
             continue;
         }
         char path[PATH_CAP];
         const u32 dlen = (u32)strlen(dir);
-        const char* sep = (dlen > 0 && is_sep(dir[dlen - 1])) ? "" : "\\";
+        const char* sep = (dlen > 0 && is_sep(dir[dlen - 1])) ? "" : SB_SEP;
         if (snprintf(path, sizeof(path), "%s%s%s.sb", dir, sep, name) >= (int)sizeof(path))
             return mf_fail(m, li, "require: path too long");
         const char* ddup = mf_strdup(m, dir);
@@ -548,8 +540,8 @@ static bool parse_require(Mf* m, u32 li, u32 stmt_tok, u32 stmt_ntok) {
     const Pkg p = m->pkgs.data[k];
     // Imported by path already: the same file with the same base is the same package.
     for (u32 i = 0; i < m->files.count; i++) {
-        if (!str_ieq(m->files.data[i].path, p.file)) continue;
-        if (str_ieq(m->files.data[i].base, p.dir)) return true;
+        if (!path_same(m->files.data[i].path, p.file)) continue;
+        if (path_same(m->files.data[i].base, p.dir)) return true;
         return mf_fail(m, li, "%s is imported with another base dir", p.file);
     }
     if (!path_is_file(p.file)) {

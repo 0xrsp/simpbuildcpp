@@ -1,5 +1,4 @@
 #include "sb/base.h"
-#include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -74,7 +73,21 @@ static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; 
 
 static bool path_char_eq(char a, char b) {
     if (is_sep(a) && is_sep(b)) return true;
-    return lower(a) == lower(b);
+    return path_fold(a) == path_fold(b);
+}
+
+bool path_same(const char* a, const char* b) {
+    for (; *a && *b; a++, b++)
+        if (!path_char_eq(*a, *b)) return false;
+    return *a == *b;
+}
+
+bool path_same_n(const char* a, const char* b, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        if (!path_char_eq(a[i], b[i])) return false;
+        if (!a[i]) break;
+    }
+    return true;
 }
 
 bool path_under(const char* path, const char* dir, u32* rest_off) {
@@ -97,10 +110,11 @@ bool path_under(const char* path, const char* dir, u32* rest_off) {
 void path_normalize(char* p) {
     u32 len = (u32)strlen(p);
     if (!len) return;
+    // Prefix that is never touched by segment processing: "C:\", "\\server\share\" (UNC) or "\"; "/" on Linux.
+    u32 pre = 0;
+#ifdef _WIN32
     for (u32 i = 0; i < len; i++)
         if (p[i] == '/') p[i] = '\\';
-    // Prefix that is never touched by segment processing: "C:\", "\\server\share\" (UNC) or "\".
-    u32 pre = 0;
     if (len >= 2 && p[1] == ':') {
         if (p[0] >= 'a' && p[0] <= 'z') p[0] = (char)(p[0] - 32);
         pre = (len >= 3 && p[2] == '\\') ? 3 : 2;
@@ -118,21 +132,25 @@ void path_normalize(char* p) {
         pre = 1;
     }
     bool absolute = pre > 0 && (pre != 2 || p[1] != ':');
+#else
+    if (p[0] == SEP) pre = 1;
+    const bool absolute = pre > 0;
+#endif
     // Split the rest into segments and rebuild (backward scan for ".." handles any depth without a fixed array).
     char* out = p + pre;
     u32 w = 0;                        // write offset in out
     u32 r = pre;
     while (r < len) {
-        while (r < len && p[r] == '\\') r++;
+        while (r < len && p[r] == SEP) r++;
         if (r >= len) break;
         u32 s = r;
-        while (r < len && p[r] != '\\') r++;
+        while (r < len && p[r] != SEP) r++;
         u32 sl = r - s;
         if (sl == 1 && p[s] == '.') continue;
         if (sl == 2 && p[s] == '.' && p[s + 1] == '.') {
             if (w > 0) {
                 u32 last = w;
-                while (last > 0 && out[last - 1] != '\\') last--;
+                while (last > 0 && out[last - 1] != SEP) last--;
                 bool prev_is_dotdot = (w - last == 2 && out[last] == '.' && out[last + 1] == '.');
                 if (!prev_is_dotdot) {
                     w = last > 0 ? last - 1 : 0;   // drop the separator before it
@@ -141,7 +159,7 @@ void path_normalize(char* p) {
             }
             if (absolute) continue;   // "C:\.." == "C:\"
         }
-        if (w > 0) out[w++] = '\\';
+        if (w > 0) out[w++] = SEP;
         memmove(out + w, p + s, sl);
         w += sl;
     }
@@ -165,9 +183,15 @@ bool vec_append_str(Vec<char>* out, const char* s) { return vec_append(out, s, (
 
 bool path_is_device(const char* p) {
     if (!p) return false;
+#ifdef _WIN32
     if (is_sep(p[0]) && is_sep(p[1]) && (p[2] == '.' || p[2] == '?') && is_sep(p[3])) return true;
     if (is_sep(p[0]) && p[1] == '?' && p[2] == '?' && is_sep(p[3])) return true;
     return false;
+#else
+    // What's in there can't be identified by its content (/dev/stdin, /dev/fd/63 are gone once read).
+    if (path_under(p, "/dev", nullptr)) return !path_under(p, "/dev/shm", nullptr);
+    return path_under(p, "/proc", nullptr) || path_under(p, "/sys", nullptr);
+#endif
 }
 
 bool path_has_ctrl(const char* s) {
@@ -198,6 +222,9 @@ bool path_is_reserved_name(const char* name) {
 
 bool path_has_reserved_component(const char* p) {
     if (!p) return false;
+#ifndef _WIN32
+    return false;
+#else
     const char* s = p;
     if (s[0] && s[1] == ':') s += 2;
     while (*s) {
@@ -215,6 +242,7 @@ bool path_has_reserved_component(const char* p) {
         s = e;
     }
     return false;
+#endif
 }
 
 bool vec_append_sanitized(Vec<char>* out, const char* s, u32 len) {
@@ -494,17 +522,36 @@ static u32 match_path_at(const char* text, u32 len, u32 i, const char* from, u32
     return t - i;
 }
 
+// A Windows path starts with a drive or "\\", which can't be in the middle of one. "/a/b" can: not after a character that
+// looks like the end of a longer path.
+static bool may_start_at(const char* text, u32 i) {
+#ifdef _WIN32
+    (void)text;
+    (void)i;
+    return true;
+#else
+    if (i == 0 || text[i] != '/') return true;      // replacing ROOT_TOKEN back
+    const char c = text[i - 1];
+    return !(is_path_char(c) || c == '/') || c == '=' || c == '[' || c == '`' || c == '{';
+#endif
+}
+
 bool text_replace_path(Vec<char>* out, const char* text, u32 len, const char* from, const char* to) {
     u32 flen = (u32)strlen(from);
+#ifdef _WIN32
     // Keep the trailing separator on a bare drive root ("K:\") so it never matches words like "check:".
     while (flen > 0 && is_sep(from[flen - 1]) && !(flen == 3 && from[1] == ':')) flen--;
+#else
+    while (flen > 1 && is_sep(from[flen - 1])) flen--;
+    if (!strcmp(to, ROOT_TOKEN) && len && memmem(text, len, ROOT_TOKEN, sizeof(ROOT_TOKEN) - 1)) return false;
+#endif
     bool has_space = memchr(from, ' ', flen) != nullptr;
     u32 tlen = (u32)strlen(to);
     if (len < 0xFFFFFFFFu - out->count) (void)vec_reserve(out, out->count + len + 1);
     u32 start = 0;
     for (u32 i = 0; i < len;) {
         u32 m = 0;
-        if (flen && path_char_eq(text[i], from[0])) {
+        if (flen && path_char_eq(text[i], from[0]) && may_start_at(text, i)) {
             m = match_path_at(text, len, i, from, flen, false);
             if (!m && has_space) m = match_path_at(text, len, i, from, flen, true);
         }
@@ -520,21 +567,7 @@ bool text_replace_path(Vec<char>* out, const char* text, u32 len, const char* fr
 }
 
 // ---- output ------------------------------------------------------------------------------------------------------
-
-static void handle_write(DWORD which, const void* p, u32 n) {
-    HANDLE h = GetStdHandle(which);
-    if (!h || h == INVALID_HANDLE_VALUE) return;
-    const u8* b = (const u8*)p;
-    while (n) {
-        DWORD w = 0;
-        if (!WriteFile(h, b, n, &w, nullptr) || w == 0) return;
-        b += w;
-        n -= w;
-    }
-}
-
-void out_write(const void* p, u32 n) { handle_write(STD_OUTPUT_HANDLE, p, n); }
-void err_write(const void* p, u32 n) { handle_write(STD_ERROR_HANDLE, p, n); }
+// out_write, err_write, now_ms, now_filetime: src/os/console.cpp.
 
 void err_printf(const char* fmt, ...) {
     char buf[2048];
@@ -545,14 +578,6 @@ void err_printf(const char* fmt, ...) {
     if (n < 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     err_write(buf, (u32)n);
-}
-
-u64 now_ms() { return GetTickCount64(); }
-
-u64 now_filetime() {
-    FILETIME ft;
-    GetSystemTimePreciseAsFileTime(&ft);
-    return (u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
 }
 
 }   // namespace sb

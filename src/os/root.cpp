@@ -1,11 +1,20 @@
-// Paths and the worktree root: cwd_get, path_long, path_absolute, root_detect.
+// Paths and the worktree root: cwd_get, path_full, path_long, path_absolute, path_dep, exe_path, root_detect.
 #include "os/os.h"
 #include "os/internal.h"
 #include "zc/str.h"
-#include <windows.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <limits.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sb {
+
+#ifdef _WIN32
 
 bool cwd_get(char* out, u32 cap) {
     if (cap) out[0] = 0;
@@ -53,6 +62,16 @@ bool path_long(const char* in, char* out, u32 cap) {
     return true;
 }
 
+bool path_full(const char* in, char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    wchar_t w[WPATH_CAP], full[WPATH_CAP];
+    if (!in || !in[0] || !wide_from_utf8(w, WPATH_CAP, in)) return false;
+    const DWORD n = GetFullPathNameW(w, WPATH_CAP, full, nullptr);
+    if (n == 0 || n >= WPATH_CAP || !utf8_from_wide(out, cap, full)) return false;
+    path_normalize(out);
+    return true;
+}
+
 void path_absolute(const char* path, const char* base, char* out, u32 cap) {
     if (cap) out[0] = 0;
     if (!path || !cap) return;
@@ -72,6 +91,19 @@ void path_absolute(const char* path, const char* base, char* out, u32 cap) {
     path_normalize(out);
 }
 
+bool path_real(const char* in, char* out, u32 cap) { return path_long(in, out, cap); }
+
+void path_dep(const char* path, const char* base, char* out, u32 cap, bool* through_link) {
+    *through_link = false;
+    path_absolute(path, base, out, cap);
+}
+
+bool exe_path(char* out, u32 cap) {
+    wchar_t w[PATH_CAP];
+    const DWORD n = GetModuleFileNameW(nullptr, w, PATH_CAP);
+    return n && n < PATH_CAP && utf8_from_wide(out, cap, w) > 0;
+}
+
 static bool path_exists(const char* path) {
     wchar_t w[WPATH_CAP];
     return os_wide(path, w, WPATH_CAP) && GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
@@ -88,6 +120,82 @@ static u32 root_prefix_len(const char* p) {
     }
     return 0;
 }
+
+#else
+
+bool cwd_get(char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    if (!cap || !getcwd(out, cap)) return false;
+    if (out[0] == '/') return true;
+    out[0] = 0;                 // "(unreachable)..."
+    return false;
+}
+
+bool path_full(const char* in, char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    char cwd[PATH_CAP];
+    if (!in || !in[0]) return false;
+    if (in[0] != '/' && !cwd_get(cwd, sizeof(cwd))) return false;
+    path_absolute(in, cwd, out, cap);
+    return out[0] != 0;
+}
+
+static bool path_exists(const char* path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+bool path_long(const char* in, char* out, u32 cap) {
+    if (path_full(in, out, cap) && path_exists(out)) return true;
+    if (cap) out[0] = 0;
+    return false;
+}
+
+void path_absolute(const char* path, const char* base, char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    if (!path || !cap) return;
+    int k;
+    if (path[0] == '/' || !base || !base[0])
+        k = snprintf(out, cap, "%s", path);
+    else
+        k = snprintf(out, cap, "%s/%s", base, path);
+    if (k < 0 || (u32)k >= cap) {
+        out[0] = 0;
+        return;
+    }
+    path_normalize(out);
+}
+
+bool path_real(const char* in, char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    char real[PATH_MAX];
+    return in && in[0] && realpath(in, real) && str_copy(out, cap, real) == strlen(real);
+}
+
+void path_dep(const char* path, const char* base, char* out, u32 cap, bool* through_link) {
+    *through_link = false;
+    path_absolute(path, base, out, cap);
+    if (!out[0] || !strstr(path, "..")) return;
+    char raw[2 * PATH_CAP], real[PATH_MAX];
+    const int k = path[0] == '/' ? snprintf(raw, sizeof(raw), "%s", path)
+                                 : snprintf(raw, sizeof(raw), "%s/%s", base && base[0] ? base : ".", path);
+    struct stat a, b;
+    if (k < 0 || (u32)k >= sizeof(raw) || stat(raw, &a) != 0) return;
+    if (stat(out, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return;
+    *through_link = true;
+    if (!realpath(raw, real) || str_copy(out, cap, real) != strlen(real)) out[0] = 0;
+}
+
+bool exe_path(char* out, u32 cap) {
+    const ssize_t n = cap ? readlink("/proc/self/exe", out, cap - 1) : 0;
+    if (cap) out[n > 0 && (u32)n < cap - 1 ? n : 0] = 0;
+    return cap && out[0] == '/';
+}
+
+// Length of the part of a normalized absolute path that is never stripped: "/".
+static u32 root_prefix_len(const char* p) { return p[0] == '/' ? 1 : 0; }
+
+#endif
 
 bool root_detect(const char* explicit_root, const char* cwd, char* out, u32 cap) {
     if (cap) out[0] = 0;
@@ -106,8 +214,8 @@ bool root_detect(const char* explicit_root, const char* cwd, char* out, u32 cap)
     if (min == 0) return false;
     char probe[PATH_CAP + 8];
     for (;;) {
-        const bool sep = len && dir[len - 1] == '\\';
-        int k = snprintf(probe, sizeof(probe), "%.*s%s.git", (int)len, dir, sep ? "" : "\\");
+        const bool sep = len && dir[len - 1] == SEP;
+        int k = snprintf(probe, sizeof(probe), "%.*s%s.git", (int)len, dir, sep ? "" : SB_SEP);
         if (k > 0 && (u32)k < sizeof(probe) && path_exists(probe)) {
             if (len >= cap) return false;
             memcpy(out, dir, len);
@@ -116,7 +224,7 @@ bool root_detect(const char* explicit_root, const char* cwd, char* out, u32 cap)
         }
         if (len <= min) return false;
         u32 i = len;
-        while (i > 0 && dir[i - 1] != '\\') i--;
+        while (i > 0 && dir[i - 1] != SEP) i--;
         if (i == 0) return false;
         len = i - 1;                                     // drop "\name"
         if (len < min) len = min;                        // "C:\x" -> "C:\" (keeps its separator)

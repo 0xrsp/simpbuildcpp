@@ -39,31 +39,30 @@ static bool rel_path(const char* path, const char* base, char* out, u32 cap) {
         str_copy(out, cap, path + off);
         return true;
     }
-    // Common leading segments (case-insensitive).
+    // Common leading segments.
     u32 i = 0, last_sep = 0;
     while (path[i] && base[i]) {
-        char a = path[i], b = base[i];
-        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
-        if (a != b) break;
-        if (a == '\\') last_sep = i;
+        if (path_fold(path[i]) != path_fold(base[i])) break;
+        if (path[i] == SEP) last_sep = i;
         i++;
     }
     out[0] = 0;
-    if (!base[i] && path[i] == '\\') last_sep = i;
+    if (!base[i] && path[i] == SEP) last_sep = i;
+#ifdef _WIN32
     if (last_sep == 0 || (path[1] == ':' && base[1] == ':' && (path[0] | 32) != (base[0] | 32))) {
         // Nothing in common (another drive / share).
         const int k = path[1] == ':' ? snprintf(out, cap, "_%c%s", path[0], path + 2)
                                      : snprintf(out, cap, "_unc%s", path + 1);
         return k > 0 && (u32)k < cap;
     }
+#endif
     u32 ups = 0;
     for (const char* p = base + last_sep; *p; p++)
-        if (*p == '\\') ups++;
+        if (*p == SEP) ups++;
     u32 k = 0;
     for (u32 u = 0; u < ups; u++) {
         if (k + 3 >= cap) return false;
-        memcpy(out + k, "..\\", 3);
+        memcpy(out + k, ".." SB_SEP, 3);
         k += 3;
     }
     const char* rest = path + last_sep + 1;
@@ -76,15 +75,15 @@ static bool rel_path(const char* path, const char* base, char* out, u32 cap) {
 // Object-path form of a relative path: ".." segments become "__".
 static void dotdot_to_underscores(char* p) {
     for (char* s = p; *s;) {
-        if (s[0] == '.' && s[1] == '.' && (s[2] == '\\' || !s[2]) && (s == p || s[-1] == '\\')) s[0] = s[1] = '_';
-        while (*s && *s != '\\') s++;
+        if (s[0] == '.' && s[1] == '.' && (s[2] == SEP || !s[2]) && (s == p || s[-1] == SEP)) s[0] = s[1] = '_';
+        while (*s && *s != SEP) s++;
         if (*s) s++;
     }
 }
 
 static void fwd(char* p) {
     for (; *p; p++)
-        if (*p == '\\') *p = '/';
+        if (is_sep(*p)) *p = '/';
 }
 
 struct Cmd {
@@ -115,9 +114,16 @@ static void argf(Cmd* c, const char* fmt, ...) {
     arg(c, buf);
 }
 
+#ifdef _WIN32
+constexpr const char* RSP_QUOTING = "--rsp-quoting=windows";
+#else
+constexpr const char* RSP_QUOTING = nullptr;
+#endif
+
 struct Lower {
     Mf* m;
     Graph* g;
+    bool lld;                   // Linux targets: link with ld.lld (else with what the compiler picks, the system's ld)
     char clang_cl[PATH_CAP], lld_link[PATH_CAP], llvm_lib[PATH_CAP], llvm_rc[PATH_CAP];
     char clang[PATH_CAP], clangxx[PATH_CAP], llvm_ar[PATH_CAP];
 };
@@ -132,8 +138,8 @@ static bool cmd_check(Lower* L, const Cmd* c) {
 static bool finish_edge(Lower* L, u32 e) { return graph_link_outputs(L->g, e, L->m->err, L->m->cap); }
 
 static bool abs_in_build(Lower* L, const char* rel, char* out) {
-    if (snprintf(out, PATH_CAP, "%s\\%s", L->m->build, rel) >= (int)PATH_CAP)
-        return mf_fail_plain(L->m, "path too long: %s\\%s", L->m->build, rel);
+    if (snprintf(out, PATH_CAP, "%s" SB_SEP "%s", L->m->build, rel) >= (int)PATH_CAP)
+        return mf_fail_plain(L->m, "path too long: %s" SB_SEP "%s", L->m->build, rel);
     return true;
 }
 
@@ -194,7 +200,12 @@ static bool lower_run_cmd(Lower* L, u32 line, const char* target_name, const Tar
         return mf_fail(m, line, "command '%s': batch scripts (.bat/.cmd) are not allowed in `run`: %s", target_name,
                        prog);
     char exe[PATH_CAP];
-    if (strpbrk(prog, "\\/:")) {
+#ifdef _WIN32
+    const bool is_path = strpbrk(prog, "\\/:") != nullptr;
+#else
+    const bool is_path = strchr(prog, '/') != nullptr;
+#endif
+    if (is_path) {
         if (!mf_path(m, line, prog, exe, sizeof(exe))) return false;
     } else if (!find_program(prog, exe, sizeof(exe))) {
         return mf_fail(m, line, "command '%s': program '%s' not found on PATH", target_name, prog);
@@ -449,10 +460,25 @@ static bool rc_edge(Lower* L, u32 ti, const char* source, const char* res, const
     return finish_edge(L, ei);
 }
 
-// Response file line: one path, quoted when needed (Windows rules, like the command line).
+// Response file line: one path, quoted when needed: by Windows rules (like the command line; the tools are told with
+// --rsp-quoting=windows), on Linux by GNU ones, the only ones the system's ar and ld know.
 static bool rsp_line(Vec<char>* rsp, const char* path) {
     Vec<char> q = {};
+#ifdef _WIN32
     cmdline_arg(&q, path);
+#else
+    if (!path[0] || strpbrk(path, " \t\"'\\")) {
+        bool put = vec_append(&q, "\"", 1);
+        for (const char* p = path; put && *p; p++)
+            put = ((*p != '"' && *p != '\\') || vec_append(&q, "\\", 1)) && vec_append(&q, p, 1);
+        if (!put || !vec_append(&q, "\"", 1)) {
+            vec_free(&q);
+            return false;
+        }
+    } else if (!vec_append_str(&q, path)) {
+        return false;
+    }
+#endif
     bool ok = q.data && vec_append(rsp, q.data, q.count) && vec_append(rsp, "\n", 1);
     vec_free(&q);
     return ok;
@@ -625,10 +651,10 @@ static bool lower_target(Lower* L, u32 ti) {
         if (!hok) {
             vec_free(&h);
             ok = mf_fail_plain(m, "out of memory");
-        } else if (snprintf(dir, sizeof(dir), "%s\\gen\\%s", m->build, name) >= (int)sizeof(dir) ||
-                   snprintf(pch_h, sizeof(pch_h), "%s\\pch.h", dir) >= (int)sizeof(pch_h) ||
-                   snprintf(pch_cpp, sizeof(pch_cpp), "%s\\pch.cpp", dir) >= (int)sizeof(pch_cpp) ||
-                   snprintf(pch_rel, sizeof(pch_rel), "obj\\%s\\%s.pch", name, name) >= (int)sizeof(pch_rel)) {
+        } else if (snprintf(dir, sizeof(dir), "%s" SB_SEP "gen" SB_SEP "%s", m->build, name) >= (int)sizeof(dir) ||
+                   snprintf(pch_h, sizeof(pch_h), "%s" SB_SEP "pch.h", dir) >= (int)sizeof(pch_h) ||
+                   snprintf(pch_cpp, sizeof(pch_cpp), "%s" SB_SEP "pch.cpp", dir) >= (int)sizeof(pch_cpp) ||
+                   snprintf(pch_rel, sizeof(pch_rel), "obj" SB_SEP "%s" SB_SEP "%s.pch", name, name) >= (int)sizeof(pch_rel)) {
             vec_free(&h);
             ok = mf_fail_plain(m, "path too long: %s", dir);
         } else {
@@ -652,7 +678,7 @@ static bool lower_target(Lower* L, u32 ti) {
                 }
             } else {
                 char obj[PATH_CAP];
-                if (ok && snprintf(obj, sizeof(obj), "obj\\%s\\pch.cpp.obj", name) >= (int)sizeof(obj))
+                if (ok && snprintf(obj, sizeof(obj), "obj" SB_SEP "%s" SB_SEP "pch.cpp.obj", name) >= (int)sizeof(obj))
                     ok = mf_fail_plain(m, "path too long: %s", name);
                 if (ok)
                     ok = compile_edge(L, ti, pch_cpp, obj, &reqs, LANG_CXX, EDGE_PCH, -1, pch_rel, pch_h,
@@ -683,7 +709,7 @@ static bool lower_target(Lower* L, u32 ti) {
         }
         dotdot_to_underscores(rel);
         const char* oext = s.lang == LANG_RC ? "res" : (m->target_is_linux ? "o" : "obj");
-        if (snprintf(obj, sizeof(obj), "obj\\%s\\%s.%s", name, rel, oext) >= (int)sizeof(obj)) {
+        if (snprintf(obj, sizeof(obj), "obj" SB_SEP "%s" SB_SEP "%s.%s", name, rel, oext) >= (int)sizeof(obj)) {
             ok = mf_fail_plain(m, "path too long: %s", s.path);
             break;
         }
@@ -717,9 +743,9 @@ static bool lower_target(Lower* L, u32 ti) {
     // lib / link.
     const char* out_path = t->out_path;
     char out_file[PATH_CAP], rsp_path[PATH_CAP], desc[300] = "";
-    const char* slash = strrchr(out_path, '\\');
+    const char* slash = strrchr(out_path, SEP);
     str_copy(out_file, sizeof(out_file), slash ? slash + 1 : out_path);
-    if (snprintf(rsp_path, sizeof(rsp_path), "%s\\rsp\\%s.rsp", m->build, out_file) >= (int)sizeof(rsp_path)) {
+    if (snprintf(rsp_path, sizeof(rsp_path), "%s" SB_SEP "rsp" SB_SEP "%s.rsp", m->build, out_file) >= (int)sizeof(rsp_path)) {
         vec_free(&objs);
         vec_free(&compile_order);
         vec_free(&final_order);
@@ -751,7 +777,7 @@ static bool lower_target(Lower* L, u32 ti) {
             arg(&c, L->llvm_ar);
             arg(&c, "rcsD");
             if (!t->fat) arg(&c, "--thin");
-            arg(&c, "--rsp-quoting=windows");
+            if (RSP_QUOTING) arg(&c, RSP_QUOTING);
             arg(&c, out_file);
             argf(&c, "@%s", rsp_path);
         } else {
@@ -785,8 +811,8 @@ static bool lower_target(Lower* L, u32 ti) {
                 arg(&c, need_cxx ? L->clangxx : L->clang);
                 argf(&c, "--target=%s", m->target_triple);
                 if (m->sysroot[0]) argf(&c, "--sysroot=%s", m->sysroot);
-                arg(&c, "-fuse-ld=lld");
-                arg(&c, "--rsp-quoting=windows");
+                if (L->lld) arg(&c, "-fuse-ld=lld");
+                if (RSP_QUOTING) arg(&c, RSP_QUOTING);
                 if (t->kind == TK_DLL) {
                     arg(&c, "-shared");
                     argf(&c, "-Wl,-soname,%s", out_file);
@@ -842,7 +868,7 @@ static bool lower_target(Lower* L, u32 ti) {
                     arg(&c, "/dll");
                     argf(&c, "/implib:%s.lib", base);
                     char implib[PATH_CAP];
-                    if (snprintf(implib, sizeof(implib), "%s\\%s.lib", m->build, base) >= (int)sizeof(implib)) {
+                    if (snprintf(implib, sizeof(implib), "%s" SB_SEP "%s.lib", m->build, base) >= (int)sizeof(implib)) {
                         ok = mf_fail_plain(m, "path too long: %s", base);
                     } else {
                         const u32 imp_node = graph_node(g, implib);
@@ -880,8 +906,9 @@ static bool lower_target(Lower* L, u32 ti) {
                     }
                     if (!rel_path(lib_path, m->build, lib_rel, sizeof(lib_rel))) str_copy(lib_rel, sizeof(lib_rel), lib_path);
                     // Prefix relative .lib paths with ".\" so lld-link never treats them as @rsp or -flags.
-                    if (!path_is_absolute(lib_rel) && !str_starts_with(lib_rel, ".\\") && !str_starts_with(lib_rel, "..\\"))
-                        argf(&c, ".\\%s", lib_rel);
+                    if (!path_is_absolute(lib_rel) && !str_starts_with(lib_rel, "." SB_SEP) &&
+                        !str_starts_with(lib_rel, ".." SB_SEP))
+                        argf(&c, "." SB_SEP "%s", lib_rel);
                     else
                         arg(&c, lib_rel);
                     const u32 ln = graph_node(g, lib_path);
@@ -938,16 +965,27 @@ static bool lower_target(Lower* L, u32 ti) {
     return ok;
 }
 
+static bool tool_path(const Mf* m, const char* name, char* out) {
+    return snprintf(out, PATH_CAP, "%s" SB_SEP "%s" SB_EXE_EXT, m->tools, name) < (int)PATH_CAP;
+}
+
 bool mf_lower(Mf* m, Graph* g) {
-    Lower L = {m, g, {}, {}, {}, {}, {}, {}, {}};
+    Lower L = {};
+    L.m = m;
+    L.g = g;
     str_copy(L.clang_cl, sizeof(L.clang_cl), m->o->clang_cl);
-    if (snprintf(L.lld_link, PATH_CAP, "%s\\lld-link.exe", m->tools) >= (int)PATH_CAP ||
-        snprintf(L.llvm_lib, PATH_CAP, "%s\\llvm-lib.exe", m->tools) >= (int)PATH_CAP ||
-        snprintf(L.llvm_rc, PATH_CAP, "%s\\llvm-rc.exe", m->tools) >= (int)PATH_CAP ||
-        snprintf(L.clang, PATH_CAP, "%s\\clang.exe", m->tools) >= (int)PATH_CAP ||
-        snprintf(L.clangxx, PATH_CAP, "%s\\clang++.exe", m->tools) >= (int)PATH_CAP ||
-        snprintf(L.llvm_ar, PATH_CAP, "%s\\llvm-ar.exe", m->tools) >= (int)PATH_CAP)
+    if (!tool_path(m, "lld-link", L.lld_link) || !tool_path(m, "llvm-lib", L.llvm_lib) ||
+        !tool_path(m, "llvm-rc", L.llvm_rc) || !tool_path(m, "clang", L.clang) ||
+        !tool_path(m, "clang++", L.clangxx) || !tool_path(m, "llvm-ar", L.llvm_ar))
         return mf_fail_plain(m, "path too long: %s", m->tools);
+#ifdef _WIN32
+    L.lld = true;
+#else
+    // Distributions package lld and the LLVM tools apart from clang: without them the system's ar and ld do.
+    char lld[PATH_CAP], ar[PATH_CAP];
+    L.lld = (tool_path(m, "ld.lld", lld) && path_is_file(lld)) || find_program("ld.lld", lld, sizeof(lld));
+    if (!path_is_file(L.llvm_ar) && find_program("ar", ar, sizeof(ar))) str_copy(L.llvm_ar, sizeof(L.llvm_ar), ar);
+#endif
     for (u32 i = 0; i < m->targets.count; i++) {
         const Target* t = &m->targets.data[i];
         if (t->kind == TK_FLAGS || !t->live) continue;
@@ -964,6 +1002,12 @@ bool mf_lower(Mf* m, Graph* g) {
 }
 
 // ---- entry point ---------------------------------------------------------------------------------------------------
+
+// The active target is this machine's own (linux, linux-x64 and x86_64-linux-gnu are the same one).
+static bool host_target(const Mf* m) {
+    Mf host = {};
+    return mf_init_target(&host, nullptr) && !strcmp(host.target_triple, m->target_triple);
+}
 
 bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
     if (cap) err[0] = 0;
@@ -998,18 +1042,27 @@ bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
             path_dir_of(m.root, sizeof(m.root), file);
         if (o->build_dir && o->build_dir[0]) {
             path_absolute(o->build_dir, nullptr, m.build, sizeof(m.build));
-        } else if (m.target_is_linux) {
-            if (snprintf(m.build, sizeof(m.build), "%s\\build\\sb-%s-%s", m.root, m.target_slug, m.config) <
+        } else if (!host_target(&m)) {
+            if (snprintf(m.build, sizeof(m.build), "%s" SB_SEP "build" SB_SEP "sb-%s-%s", m.root, m.target_slug, m.config) <
                 (int)sizeof(m.build))
                 path_normalize(m.build);
             else
                 m.build[0] = 0;
-        } else if (snprintf(m.build, sizeof(m.build), "%s\\build\\sb-%s", m.root, m.config) < (int)sizeof(m.build)) {
+        } else if (snprintf(m.build, sizeof(m.build), "%s" SB_SEP "build" SB_SEP "sb-%s", m.root, m.config) <
+                   (int)sizeof(m.build)) {
             path_normalize(m.build);
         } else {
             m.build[0] = 0;
         }
         path_dir_of(m.tools, sizeof(m.tools), o->clang_cl ? o->clang_cl : "");
+#ifndef _WIN32
+        // /usr/bin/clang is a link to /usr/lib/llvm-19/bin/clang: llvm-ar and the others are there.
+        char real[PATH_CAP], dir[PATH_CAP], cxx[PATH_CAP];
+        if (o->clang_cl && path_real(o->clang_cl, real, sizeof(real))) {
+            path_dir_of(dir, sizeof(dir), real);
+            if (path_join(cxx, sizeof(cxx), dir, "clang++") && path_is_file(cxx)) str_copy(m.tools, sizeof(m.tools), dir);
+        }
+#endif
         if (!m.root[0] || !m.build[0]) ok = mf_fail_plain(&m, "source root / build dir path too long");
         else if (!o->clang_cl || !m.tools[0]) ok = mf_fail_plain(&m, "no compiler path");
     }

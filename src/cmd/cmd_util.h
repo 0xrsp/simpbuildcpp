@@ -215,7 +215,8 @@ inline bool depfile_from_deps(Vec<char>* out, const char* target, const char* de
 }
 
 // ---- exe-only (main.cpp) ---------------------------------------------------------------------------------------
-// The whole UTF-8 command line of this process (GetCommandLineW); null before wmain set it.
+// The whole UTF-8 command line of this process (GetCommandLineW); null before wmain set it, and on Linux, where a
+// process only has an argv.
 extern const char* g_cmdline;
 // Command line for argv[first..argc) of a command (argv as passed to cmd_*, i.e. after the command name): the raw
 // tail of g_cmdline when it splits into exactly those arguments, else re-quoted from argv.

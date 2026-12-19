@@ -5,11 +5,7 @@
 #include "os/os.h"
 #include "zc/harden.h"
 #include "zc/str.h"
-#include <windows.h>
-#include <shellapi.h>
 #include <stdlib.h>
-
-#pragma comment(lib, "shell32.lib")
 
 namespace sb {
 
@@ -28,33 +24,7 @@ void cmd_command_tail(int argc, char** argv, int first, Vec<char>* out) {
     cmdline_from_argv(out, argc - first, argv + first);
 }
 
-bool cmd_env_vec(const char* name, Vec<char>* out, bool* is_set) {
-    if (is_set) *is_set = false;
-    wchar_t wname[128];
-    if (!wide_from_utf8(wname, ARRAY_COUNT(wname), name)) return false;
-    SetLastError(0);
-    DWORD n = GetEnvironmentVariableW(wname, nullptr, 0);
-    if (n == 0) {
-        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
-        if (is_set) *is_set = true;
-        return vec_append(out, "", 0);
-    }
-    if (n > 1024 * 1024) return false;
-    wchar_t* wbuf = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
-    if (!wbuf) return false;
-    DWORD got = GetEnvironmentVariableW(wname, wbuf, n);
-    if (got == 0 || got >= n) {
-        free(wbuf);
-        return false;
-    }
-    char* u = utf8_dup(wbuf);
-    free(wbuf);
-    if (!u) return false;
-    bool ok = vec_append_str(out, u);
-    free(u);
-    if (ok && is_set) *is_set = true;
-    return ok;
-}
+bool cmd_env_vec(const char* name, Vec<char>* out, bool* is_set) { return env_read(name, out, is_set); }
 
 bool cmd_env(const char* name, char* out, u32 cap) {
     out[0] = 0;
@@ -131,31 +101,29 @@ static int dispatch(int argc, char** argv) {
 
 }   // namespace sb
 
+#ifdef _WIN32
+
 int wmain(int, wchar_t**) {
     using namespace sb;
     harden_dll_search();
     harden_process(HARDEN_DEFAULT);
-    const wchar_t* wcl = GetCommandLineW();
     int argc = 0;
-    wchar_t** wargv = CommandLineToArgvW(wcl, &argc);
-    if (!wargv || argc < 1) {
-        err_printf("simpbuild: can't read the command line\n");
+    char** argv = nullptr;
+    char* cmdline = nullptr;
+    const char* err = args_get(&argc, &argv, &cmdline);
+    if (err) {
+        err_printf("simpbuild: %s\n", err);
         return 2;
     }
-    char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));
-    if (!argv) return 2;
-    for (int i = 0; i < argc; i++) {
-        if (wargv[i][0] == 0) {
-            argv[i] = (char*)calloc(1, 1);
-        } else {
-            argv[i] = utf8_dup(wargv[i]);
-        }
-        if (!argv[i]) {
-            err_printf("simpbuild: invalid UTF-16 argument or out of memory\n");
-            return 2;
-        }
-    }
-    LocalFree(wargv);
-    g_cmdline = utf8_dup(wcl);
+    g_cmdline = cmdline;
     return dispatch(argc, argv);
 }
+
+#else
+
+int main(int argc, char** argv) {
+    harden_process(HARDEN_DEFAULT);
+    return sb::dispatch(argc, argv);
+}
+
+#endif

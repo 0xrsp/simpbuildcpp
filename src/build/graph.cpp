@@ -16,10 +16,7 @@ static char* dup_str(const char* s) {
 static u64 path_hash(const char* p) {
     char buf[PATH_CAP];
     u32 i = 0;
-    for (; p[i] && i < PATH_CAP - 1; i++) {
-        char c = p[i];
-        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
-    }
+    for (; p[i] && i < PATH_CAP - 1; i++) buf[i] = path_fold(p[i]);
     buf[i] = 0;
     return hash64(buf, i);
 }
@@ -63,17 +60,6 @@ void graph_free(Graph* g) {
     memset(g, 0, sizeof(*g));
 }
 
-// ASCII case-insensitive equality (paths are normalized, so separators already agree).
-static bool path_eq(const char* a, const char* b) {
-    for (;; a++, b++) {
-        char x = *a, y = *b;
-        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-        if (x != y) return false;
-        if (!x) return true;
-    }
-}
-
 u32 graph_node(Graph* g, const char* path) {
     char norm[PATH_CAP];
     str_copy(norm, sizeof(norm), path);
@@ -100,7 +86,7 @@ u32 graph_node(Graph* g, const char* path) {
             }
             return id;
         }
-        if (path_eq(g->nodes.data[idx].path, norm)) return idx;
+        if (path_same(g->nodes.data[idx].path, norm)) return idx;
     }
 }
 

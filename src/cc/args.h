@@ -10,7 +10,7 @@ namespace sb {
 enum CcLang : u8 { LANG_C, LANG_CXX };
 enum CcFlavor : u8 {
     CC_CL,                      // clang-cl (MSVC-style driver)
-    CC_GNU,                     // clang / clang++ (GNU-style driver, e.g. Linux cross-compilation)
+    CC_GNU,                     // clang / clang++ (GNU-style driver: Linux, or cross-compiling for it)
 };
 enum CcPch : u8 {
     PCH_NONE,
@@ -43,7 +43,7 @@ struct CcArgs {
 };
 
 // Parses argv[0..argc) (argv[0] = compiler). `@file` response files are expanded (path relative to cwd; UTF-8 or
-// UTF-16 LE with BOM; Windows quoting rules), recursively up to depth 8. Options may use '/' or '-'; clang driver
+// UTF-16 LE with BOM; Windows quoting rules, on Linux GNU ones for the GNU driver), recursively up to depth 8. Options may use '/' or '-'; clang driver
 // options may come wrapped as /clang:<opt> or -clang:<opt> (e.g. "-clang:-MD", "-clang:-MF<file>",
 // "-clang:-MT<target>"). Everything after "--" is an input. Fills `cacheable` / `why` per DESIGN.md §4, `pch` /
 // `pch_path` per §9.2 (/Y-, /Yc or /Yu without /Fp, /Fp alone, both /Yc and /Yu: passthrough).
@@ -116,10 +116,10 @@ struct CcShared {
     char default_root[PATH_CAP];
     IdCtx ids;                          // thread-safe shared file identities
 
-    void* tc_lock;                      // SRWLOCK protecting cached toolchain lookup
+    RwLock tc_lock;                     // protects the cached toolchain lookup
     Vec<TcCacheEntry> tc_cache;
 
-    void* log_lock;                     // SRWLOCK protecting batched event log lines
+    RwLock log_lock;                    // protects the batched event log lines
     Vec<char> log_buf;
 };
 
@@ -131,7 +131,7 @@ void cc_shared_free(CcShared* s);
 struct CcExecReq {
     const char* root_opt;               // --root=<dir>, or null
     const char* cwd;                    // working directory (null = current process cwd)
-    int argc;                           // compiler argv (0 = split raw_cmdline with CommandLineToArgvW)
+    int argc;                           // compiler argv (0 = split raw_cmdline with cmdline_split)
     const char* const* argv;
     const char* raw_cmdline;            // raw compiler command line (for passthrough)
     const char* caller_depfile_abs;     // optional: stale depfile to delete before a real compile / passthrough

@@ -5,20 +5,25 @@
 #include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
-#include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 namespace sb {
+
+#ifdef _WIN32
+constexpr bool HOST_LINUX = false;
+#else
+constexpr bool HOST_LINUX = true;
+#endif
 
 static const char BUILD_USAGE[] =
     "usage: simpbuild build [options] [targets...]\n"
     "\n"
     "  -f <manifest>      default simpbuild.sb in the current directory\n"
     "  -S <source root>   default: the manifest's directory\n"
-    "  -B <build dir>     default <source root>\\build\\sb-[<target>-]<config>\n"
+    "  -B <build dir>     default <source root>" SB_SEP "build" SB_SEP "sb-[<target>-]<config>\n"
     "  -c <config>        debug (default), release or a manifest config\n"
-    "  -t, --target <t>   target (default: windows-x64; e.g. linux-x64, linux-x64-musl,\n"
+    "  -t, --target <t>   target (default: this machine's; e.g. linux-x64, linux-x64-musl,\n"
     "                     linux-arm64, x86_64-linux-gnu)\n"
     "  --sysroot <dir>    Linux sysroot directory (or env SIMPBUILD_SYSROOT)\n"
     "  -j <N>             parallel commands (default: job slots)\n"
@@ -138,16 +143,17 @@ int cmd_build(int argc, char** argv) {
         vec_free(&names);
         return 1;
     }
-    const bool wants_linux = target && target[0] && !str_ieq(target, "windows") && !str_ieq(target, "windows-x64") &&
-                             !str_ieq(target, "win64") && !str_ieq(target, "x86_64-pc-windows-msvc") &&
-                             !str_ieq(target, "x86_64-windows-msvc");
-    if (!sysroot && wants_linux) {
-        wchar_t wenv[PATH_CAP];
-        DWORD en = GetEnvironmentVariableW(L"SIMPBUILD_SYSROOT", wenv, ARRAY_COUNT(wenv));
-        if (en > 0 && en < ARRAY_COUNT(wenv) && utf8_from_wide(env_sysroot, sizeof(env_sysroot), wenv) &&
-            env_sysroot[0])
-            sysroot = env_sysroot;
+    const bool wants_windows = target && (str_ieq(target, "windows") || str_ieq(target, "windows-x64") ||
+                                          str_ieq(target, "win64") || str_ieq(target, "x86_64-pc-windows-msvc") ||
+                                          str_ieq(target, "x86_64-windows-msvc"));
+    const bool wants_linux = target && target[0] ? !wants_windows : HOST_LINUX;
+    if (HOST_LINUX && wants_windows) {
+        err_printf("simpbuild: programs for Windows can only be built on Windows\n");
+        vec_free(&names);
+        return 1;
     }
+    if (!sysroot && wants_linux && env_get("SIMPBUILD_SYSROOT", env_sysroot, sizeof(env_sysroot)) && env_sysroot[0])
+        sysroot = env_sysroot;
     path_absolute(file, cwd, file_abs, sizeof(file_abs));
     if (src) path_absolute(src, cwd, src_abs, sizeof(src_abs));
     if (bdir) path_absolute(bdir, cwd, bdir_abs, sizeof(bdir_abs));
@@ -249,10 +255,8 @@ int cmd_build(int argc, char** argv) {
             break;
         }
 
-        wchar_t wself[PATH_CAP];
         char self[PATH_CAP];
-        DWORD wn = GetModuleFileNameW(nullptr, wself, PATH_CAP);
-        if (wn == 0 || wn >= PATH_CAP || !utf8_from_wide(self, sizeof(self), wself)) {
+        if (!exe_path(self, sizeof(self))) {
             err_printf("simpbuild: can't find its own exe\n");
             code = 1;
             break;

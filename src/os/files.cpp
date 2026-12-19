@@ -1,28 +1,61 @@
-// Small file / environment helpers: temp_path, file_read, file_stat, owner SD (+ the internal ones in internal.h).
+// Small file / environment helpers: temp_path, file_read, file_stat, env_*, owner SD (+ the internal ones in
+// internal.h).
 #include "os/os.h"
+#include "os/disk.h"
 #include "os/internal.h"
 #include "zc/fileio.h"
 #include "zc/rand.h"
 #include "zc/str.h"
-#include <windows.h>
-#include <sddl.h>
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <sddl.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sb {
 
-bool os_wide(const char* path, wchar_t* out, u32 cap) { return path && path[0] && path_wide_long(path, out, cap); }
+static constexpr u32 ENV_READ_MAX = 1024 * 1024;
 
-bool os_stat(const char* path, u64* mtime, u64* size, bool* is_dir) {
-    wchar_t w[WPATH_CAP];
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!os_wide(path, w, WPATH_CAP) || !GetFileAttributesExW(w, GetFileExInfoStandard, &a)) return false;
-    if (mtime) *mtime = (u64)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
-    if (size) *size = (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
-    if (is_dir) *is_dir = (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+static bool handle_read_capped(void* h, u64 size_hint, u32 max_bytes, Vec<char>* out) {
+    out->count = 0;
+    const u32 limit = max_bytes < 0xFFFFFFF0u ? max_bytes : 0xFFFFFFF0u;
+    if (size_hint > limit) return false;
+    if (!vec_reserve(out, (u32)size_hint + 2)) return false;      // +1 NUL, +1 so the EOF read needs no growth
+    for (;;) {
+        if (out->count > limit) return false;
+        const u32 rem = limit - out->count + 1;                   // +1 to detect a file growing past limit
+        if (out->cap - out->count < 2) {
+            u64 grow = (u64)out->cap + ((u64)out->cap >> 1) + 64 * 1024;
+            u64 cap_max = (u64)limit + 2;
+            if (grow > cap_max) grow = cap_max;
+            if (grow <= out->cap || !vec_reserve(out, (u32)grow)) return false;
+        }
+        u32 want = out->cap - out->count - 1;
+        if (want > rem) want = rem;
+        u32 got = 0;
+        if (!disk_read(h, out->data + out->count, want, &got)) return false;
+        if (got == 0) break;
+        out->count += got;
+        if (out->count > limit) return false;
+    }
+    out->data[out->count] = 0;
     return true;
 }
+
+bool handle_read_all(void* h, u64 size_hint, Vec<char>* out) {
+    return handle_read_capped(h, size_hint, 0xFFFFFFF0u, out);
+}
+
+#ifdef _WIN32
+
+bool os_wide(const char* path, wchar_t* out, u32 cap) { return path && path[0] && path_wide_long(path, out, cap); }
 
 bool env_get(const char* name, char* out, u32 cap) {
     if (cap) out[0] = 0;
@@ -65,49 +98,52 @@ bool env_get_vec(const char* name, Vec<char>* out) {
     return true;
 }
 
-static bool handle_read_capped(void* h, u64 size_hint, u32 max_bytes, Vec<char>* out) {
+bool env_read(const char* name, Vec<char>* out, bool* is_set) {
     out->count = 0;
-    const u32 limit = max_bytes < 0xFFFFFFF0u ? max_bytes : 0xFFFFFFF0u;
-    if (size_hint > limit) return false;
-    if (!vec_reserve(out, (u32)size_hint + 2)) return false;      // +1 NUL, +1 so the EOF read needs no growth
-    for (;;) {
-        if (out->count > limit) return false;
-        const u32 rem = limit - out->count + 1;                   // +1 to detect a file growing past limit
-        if (out->cap - out->count < 2) {
-            u64 grow = (u64)out->cap + ((u64)out->cap >> 1) + 64 * 1024;
-            u64 cap_max = (u64)limit + 2;
-            if (grow > cap_max) grow = cap_max;
-            if (grow <= out->cap || !vec_reserve(out, (u32)grow)) return false;
-        }
-        DWORD want = out->cap - out->count - 1;
-        if (want > rem) want = rem;
-        DWORD got = 0;
-        if (!ReadFile((HANDLE)h, out->data + out->count, want, &got, nullptr)) return false;
-        if (got == 0) break;
-        out->count += got;
-        if (out->count > limit) return false;
+    if (is_set) *is_set = false;
+    wchar_t wname[128];
+    if (!wide_from_utf8(wname, ARRAY_COUNT(wname), name)) return false;
+    SetLastError(0);
+    DWORD n = GetEnvironmentVariableW(wname, nullptr, 0);
+    if (n == 0) {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
+        if (is_set) *is_set = true;
+        return vec_append(out, "", 0);
     }
-    out->data[out->count] = 0;
-    return true;
+    if (n > ENV_READ_MAX) return false;
+    wchar_t* wbuf = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
+    if (!wbuf) return false;
+    DWORD got = GetEnvironmentVariableW(wname, wbuf, n);
+    if (got == 0 || got >= n) {
+        free(wbuf);
+        return false;
+    }
+    char* u = utf8_dup(wbuf);
+    free(wbuf);
+    if (!u) return false;
+    bool ok = vec_append_str(out, u);
+    free(u);
+    if (ok && is_set) *is_set = true;
+    return ok;
 }
 
-bool handle_read_all(void* h, u64 size_hint, Vec<char>* out) {
-    return handle_read_capped(h, size_hint, 0xFFFFFFF0u, out);
+// The base name (ignoring trailing dots/spaces Windows strips) ends with ".exe" or ".com".
+bool os_is_program(const char* p) {
+    const char* base = p;
+    for (const char* q = p; *q; q++)
+        if (is_sep(*q)) base = q + 1;
+    size_t n = strlen(base);
+    while (n > 0 && (base[n - 1] == '.' || base[n - 1] == ' ')) n--;
+    if (n < 5) return false;
+    return _strnicmp(base + n - 4, ".exe", 4) == 0 || _strnicmp(base + n - 4, ".com", 4) == 0;
 }
 
-void temp_path(char* out, u32 cap, const char* dir, const char* prefix) {
-    static std::atomic<u32> counter;
-    const u32 dl = (u32)strlen(dir);
-    const bool sep = dl && is_sep(dir[dl - 1]);
-    char rhex[17];
-    if (!rand_hex(rhex, sizeof(rhex), 8)) {
-        LARGE_INTEGER qpc = {};
-        QueryPerformanceCounter(&qpc);
-        u64 mix = GetTickCount64() ^ (u64)qpc.QuadPart ^ ((u64)(++counter) << 32);
-        snprintf(rhex, sizeof(rhex), "%016llx", (unsigned long long)mix);
-    }
-    int k = snprintf(out, cap, "%s%s%s.%lu.%s.tmp", dir, sep ? "" : "\\", prefix, GetCurrentProcessId(), rhex);
-    if ((k < 0 || (u32)k >= cap) && cap) out[0] = 0;
+static unsigned long process_id() { return GetCurrentProcessId(); }
+
+u64 os_weak_random() {
+    LARGE_INTEGER qpc = {};
+    QueryPerformanceCounter(&qpc);
+    return GetTickCount64() ^ (u64)qpc.QuadPart ^ ((u64)GetCurrentProcessId() << 16);
 }
 
 bool file_read_capped(const char* path, u32 max_bytes, Vec<char>* out) {
@@ -127,13 +163,6 @@ bool file_read_capped(const char* path, u32 max_bytes, Vec<char>* out) {
         if (out->data) out->data[0] = 0;
     }
     return ok;
-}
-
-bool file_read(const char* path, Vec<char>* out) { return file_read_capped(path, 0xFFFFFFF0u, out); }
-
-bool file_stat(const char* path, u64* mtime, u64* size) {
-    bool dir = false;
-    return os_stat(path, mtime, size, &dir) && !dir;
 }
 
 bool os_user_sid(char* out, u32 cap) {
@@ -179,6 +208,91 @@ bool os_owner_sd(void** out_sd) {
 
 void os_free_sd(void* sd) {
     if (sd) LocalFree(sd);
+}
+
+#else
+
+// Values aren't checked for UTF-8: paths on Linux are bytes.
+bool env_get(const char* name, char* out, u32 cap) {
+    if (cap) out[0] = 0;
+    const char* v = getenv(name);
+    const size_t n = v ? strlen(v) : 0;
+    if (!v || n >= cap) return false;
+    memcpy(out, v, n + 1);
+    return true;
+}
+
+bool env_get_vec(const char* name, Vec<char>* out) {
+    out->count = 0;
+    const char* v = getenv(name);
+    return vec_append_str(out, v ? v : "") && v;
+}
+
+bool env_read(const char* name, Vec<char>* out, bool* is_set) {
+    out->count = 0;
+    if (is_set) *is_set = false;
+    const char* v = getenv(name);
+    if (!v) return true;
+    if (strlen(v) > ENV_READ_MAX || !vec_append_str(out, v)) return false;
+    if (is_set) *is_set = true;
+    return true;
+}
+
+bool os_is_program(const char* path) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0 && errno != EACCES) return false;        // executable but not readable is fine
+    struct stat st;
+    bool ok = (fd >= 0 ? fstat(fd, &st) : stat(path, &st)) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+    char head[2];
+    if (ok && fd >= 0 && pread(fd, head, 2, 0) == 2 && head[0] == '#' && head[1] == '!') ok = false;
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static unsigned long process_id() { return (unsigned long)getpid(); }
+
+u64 os_weak_random() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64)t.tv_sec * 1000000007ull ^ (u64)t.tv_nsec ^ ((u64)getpid() << 40);
+}
+
+bool file_read_capped(const char* path, u32 max_bytes, Vec<char>* out) {
+    out->count = 0;
+    if (out->data) out->data[0] = 0;
+    const int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+    if (fd < 0) return false;
+    struct stat st;
+    const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (u64)st.st_size <= max_bytes &&
+                    handle_read_capped((void*)(intptr_t)fd, (u64)st.st_size, max_bytes, out);
+    close(fd);
+    if (!ok) {
+        out->count = 0;
+        if (out->data) out->data[0] = 0;
+    }
+    return ok;
+}
+
+#endif
+
+void temp_path(char* out, u32 cap, const char* dir, const char* prefix) {
+    static std::atomic<u32> counter;
+    const u32 dl = (u32)strlen(dir);
+    const bool sep = dl && is_sep(dir[dl - 1]);
+    char rhex[17];
+    if (!rand_hex(rhex, sizeof(rhex), 8)) {
+        u64 mix = os_weak_random() ^ ((u64)(++counter) << 32);
+        snprintf(rhex, sizeof(rhex), "%016llx", (unsigned long long)mix);
+    }
+    int k = snprintf(out, cap, "%s%s%s.%lu.%s.tmp", dir, sep ? "" : SB_SEP, prefix, process_id(), rhex);
+    if ((k < 0 || (u32)k >= cap) && cap) out[0] = 0;
+}
+
+bool file_read(const char* path, Vec<char>* out) { return file_read_capped(path, 0xFFFFFFF0u, out); }
+
+bool file_stat(const char* path, u64* mtime, u64* size) {
+    bool dir = false;
+    return disk_stat(path, mtime, size, &dir) && !dir;
 }
 
 }   // namespace sb

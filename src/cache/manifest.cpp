@@ -16,7 +16,7 @@ constexpr char MANIFEST_HEADER[] = "simpbuild-manifest 1";
 static bool manifest_path(const Store* s, const Digest& key1, char* out) {
     char hex[65], sub[80];
     digest_hex(key1, hex);
-    snprintf(sub, sizeof(sub), "m\\%.2s\\%s", hex, hex);
+    snprintf(sub, sizeof(sub), "m" SB_SEP "%.2s" SB_SEP "%s", hex, hex);
     store_path(s, out, PATH_CAP, sub);
     return out[0] != 0;
 }
@@ -112,7 +112,7 @@ bool store_manifest_load(Store* s, const Digest& key1, Manifest* m) {
     char path[PATH_CAP];
     if (!manifest_path(s, key1, path)) return false;
     u32 size = 0;
-    char* data = read_file_shared(path, MANIFEST_MAX_BYTES, &size);
+    char* data = disk_read_all(path, MANIFEST_MAX_BYTES, &size);
     if (!data) return false;
     bool ok = parse_manifest(data, size, m);
     free(data);
@@ -170,7 +170,7 @@ bool store_manifest_add(Store* s, const Digest& key1, const ManifestEntry& e) {
         kept++;
     }
     manifest_free(&old);
-    if (ok) ok = write_file_atomic(path, text.data, text.count, nullptr, 0);
+    if (ok) ok = disk_write_atomic(path, text.data, text.count, nullptr, 0);
     vec_free(&text);
     return ok;
 }

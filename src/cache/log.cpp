@@ -3,7 +3,6 @@
 #include "zc/fileio.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <wchar.h>
 
 namespace sb {
 
@@ -16,26 +15,6 @@ const char* const EVENT_NAMES[EV_COUNT] = { "hit", "miss", "passthrough", "error
 }   // namespace
 
 const char* event_name(u8 ev) { return ev < EV_COUNT ? EVENT_NAMES[ev] : "unknown"; }
-
-static bool is_reparse_point_w(const wchar_t* w) {
-    DWORD a = GetFileAttributesW(w);
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-}
-
-static HANDLE open_log(const wchar_t* w, bool with_delete) {
-    DWORD access = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | (with_delete ? DELETE : 0);
-    HANDLE h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-    FILE_ATTRIBUTE_TAG_INFO info = {};
-    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) ||
-        (info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-        CloseHandle(h);
-        SetLastError(ERROR_REPARSE_TAG_INVALID);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
-}
 
 static u32 format_log_line(char* line, u32 cap, u8 ev, u32 ms, const char* detail) {
     u64 ft = now_filetime();
@@ -68,41 +47,36 @@ void store_log_append_line(Vec<char>* buf, u8 ev, u32 ms, const char* detail) {
 void store_log_flush(Store* s, const char* data, u32 len) {
     if (!s || !data || !len) return;
     char p8[PATH_CAP], p1[PATH_CAP], log_dir[PATH_CAP];
-    wchar_t w[WCAP], w1[WCAP], wroot[WCAP], wdir[WCAP];
     store_path(s, log_dir, sizeof(log_dir), "log");
-    store_path(s, p8, sizeof(p8), "log\\events.log");
-    store_path(s, p1, sizeof(p1), "log\\events.1.log");
-    if (!log_dir[0] || !p8[0] || !p1[0] || !to_wide(s->dir, wroot) || !to_wide(log_dir, wdir) || !to_wide(p8, w) ||
-        !fs_wide(p1, w1, WCAP))
-        return;
-    if (is_reparse_point_w(wroot) || is_reparse_point_w(wdir)) return;
-    bool with_delete = true;
-    HANDLE h = open_log(w, true);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        if (e == ERROR_REPARSE_TAG_INVALID) return;
-        if (e == ERROR_PATH_NOT_FOUND) {
+    store_path(s, p8, sizeof(p8), "log" SB_SEP "events.log");
+    store_path(s, p1, sizeof(p1), "log" SB_SEP "events.1.log");
+    if (!log_dir[0] || !p8[0] || !p1[0] || disk_kind(s->dir) == DK_LINK || disk_kind(log_dir) == DK_LINK) return;
+    bool can_rename = true;
+    u32 code = 0;
+    void* h = disk_open_append(p8, true, &code);
+    if (h == DISK_NONE) {
+        if (code == DISK_REFUSED) return;
+        if (disk_missing(code)) {
             dir_create_all(log_dir);
-            if (is_reparse_point_w(wdir)) return;
-        } else if (e == ERROR_ACCESS_DENIED) {
-            with_delete = false;
+            if (disk_kind(log_dir) == DK_LINK) return;
+        } else if (disk_denied(code)) {
+            can_rename = false;
         }
-        h = open_log(w, with_delete);
-        if (h == INVALID_HANDLE_VALUE) return;
+        h = disk_open_append(p8, can_rename, &code);
+        if (h == DISK_NONE) return;
     }
-    LARGE_INTEGER size = {};
-    if (with_delete && GetFileSizeEx(h, &size) && (u64)size.QuadPart >= g_log_rotate_bytes) {
+    u64 size = 0;
+    if (can_rename && disk_size(h, &size) && size >= g_log_rotate_bytes) {
         // Rename the open file itself (not whatever has the name now): when two processes decide to rotate the same
         // full log, both rename that one file and a fresh events.log started meanwhile is never pushed out.
-        if (rename_handle(h, w1, true) || rename_handle(h, w1, false)) {    // else: keep appending to the old one
-            CloseHandle(h);
-            h = open_log(w, false);
-            if (h == INVALID_HANDLE_VALUE) return;
+        if (disk_rename_open(h, p8, p1)) {      // else: keep appending to the old one
+            disk_close(h);
+            h = disk_open_append(p8, false, &code);
+            if (h == DISK_NONE) return;
         }
     }
-    DWORD written = 0;
-    WriteFile(h, data, len, &written, nullptr);
-    CloseHandle(h);
+    file_write_all(h, data, len);
+    disk_close(h);
 }
 
 void store_log(Store* s, u8 ev, u32 ms, const char* detail) {
@@ -149,7 +123,7 @@ static void count_line(const char* p, const char* end, Stats* st) {
 
 static void count_log(const char* path8, Stats* st) {
     u32 len = 0;
-    char* data = read_file_shared(path8, LOG_READ_MAX, &len);
+    char* data = disk_read_all(path8, LOG_READ_MAX, &len);
     if (!data) return;
     const char* p = data;
     const char* end = data + len;
@@ -169,13 +143,13 @@ struct SizeWalk {
     bool results;
 };
 
-static void size_cb(void* user, const wchar_t* sub, const wchar_t* full, const WIN32_FIND_DATAW* fd) {
+static void size_cb(void* user, const char* sub, const char*, const DiskEntry* e) {
     SizeWalk* w = (SizeWalk*)user;
-    u64 size = fd_size(fd);
+    const u64 size = e->size;
     w->st->total_bytes += size;
-    if (name_ends_with(fd->cFileName, L".tmp")) return;
+    if (name_ends_with(e->name, ".tmp")) return;
     if (w->results) {
-        if (name_ends_with(fd->cFileName, L".obj")) {
+        if (name_ends_with(e->name, ".obj")) {
             w->st->objects++;
             w->st->object_bytes += size;
         }
@@ -187,9 +161,9 @@ static void size_cb(void* user, const wchar_t* sub, const wchar_t* full, const W
 bool store_stats(Store* s, Stats* st) {
     memset(st, 0, sizeof(*st));
     char p[PATH_CAP];
-    store_path(s, p, sizeof(p), "log\\events.1.log");
+    store_path(s, p, sizeof(p), "log" SB_SEP "events.1.log");
     if (p[0]) count_log(p, st);
-    store_path(s, p, sizeof(p), "log\\events.log");
+    store_path(s, p, sizeof(p), "log" SB_SEP "events.log");
     if (p[0]) count_log(p, st);
     SizeWalk w = { st, true };
     store_path(s, p, sizeof(p), "r");

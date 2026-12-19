@@ -38,7 +38,7 @@ bool append_unique(Vec<char*>* found, Vec<char*>* deps) {
         return false;
     }
     for (u32 i = 0; i < n; i++) refs[i] = {found->data[i], i};
-    qsort(refs, n, sizeof(DepRef), dep_cmp);
+    if (n) qsort(refs, n, sizeof(DepRef), dep_cmp);
     for (u32 i = 1; i < n; i++)     // sorted by (text, position): the first of each run is the one kept
         if (!strcmp(refs[i].s, refs[i - 1].s)) found->data[refs[i].idx] = nullptr;
     for (u32 i = 0; i < n; i++)

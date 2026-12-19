@@ -142,9 +142,18 @@ struct Mf {
     u32 cap;
 };
 
+// What a build without a target makes: programs for this machine. Its build dir has no target in its name.
+#ifdef _WIN32
+constexpr char HOST_TARGET[] = "windows-x64";
+#elif defined(__aarch64__)
+constexpr char HOST_TARGET[] = "linux-arm64";
+#else
+constexpr char HOST_TARGET[] = "linux-x64";
+#endif
+
 // ---- helpers (manifest_parse.cpp) --------------------------------------------------------------------------------
 bool mf_valid_name(const char* s);
-// Resolves target spec (null / "" = native windows-x64, aliases like "linux-x64", or a *-linux-* triple) into m.
+// Resolves target spec (null / "" = the host's, aliases like "linux-x64", or a *-linux-* triple) into m.
 bool mf_init_target(Mf* m, const char* raw_target);
 // Evaluates a `when <cond>` predicate against m's active target (supports OS, arch, abi, triple, aliases, and '!').
 bool mf_eval_when(const Mf* m, const char* cond, bool* valid);
@@ -162,7 +171,7 @@ void mf_free(Mf* m);
 
 // ---- globs (manifest_glob.cpp) -----------------------------------------------------------------------------------
 bool glob_has_wild(const char* s);
-// Case-insensitive (ASCII) match of an absolute normalized path against an absolute normalized pattern: `*` and `?`
+// Match (case-insensitive ASCII on Windows) of an absolute normalized path against an absolute normalized pattern: `*` and `?`
 // within one segment, a `**` segment = any number of segments (zero included).
 bool glob_match(const char* pat, const char* path);
 // Every existing file matching the absolute normalized pattern, appended to *out sorted (byte order) and unique.

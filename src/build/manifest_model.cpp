@@ -43,7 +43,7 @@ static bool append_char(Mf* m, u32 line, Vec<char>* b, char c) {
 
 static bool append_fwd(Mf* m, u32 line, Vec<char>* b, const char* s) {
     for (; *s; s++)
-        if (!append_char(m, line, b, *s == '\\' ? '/' : *s)) return false;
+        if (!append_char(m, line, b, is_sep(*s) ? '/' : *s)) return false;
     return true;
 }
 
@@ -234,13 +234,13 @@ static bool out_path(Mf* m, u32 ti, u32 line) {
         t = &m->targets.data[ti];
         t->out_name = name;
         if (m->target_is_linux) {
-            const int kn = t->kind == TK_LIB ? snprintf(path, sizeof(path), "%s\\lib%s.a", m->build, name)
-                         : t->kind == TK_DLL ? snprintf(path, sizeof(path), "%s\\lib%s.so", m->build, name)
-                                             : snprintf(path, sizeof(path), "%s\\%s", m->build, name);
+            const int kn = t->kind == TK_LIB ? snprintf(path, sizeof(path), "%s" SB_SEP "lib%s.a", m->build, name)
+                         : t->kind == TK_DLL ? snprintf(path, sizeof(path), "%s" SB_SEP "lib%s.so", m->build, name)
+                                             : snprintf(path, sizeof(path), "%s" SB_SEP "%s", m->build, name);
             if (kn < 0 || (u32)kn >= sizeof(path)) return mf_fail(m, t->decl, "path too long: %s", name);
         } else {
             const char* ext = t->kind == TK_LIB ? ".lib" : t->kind == TK_EXE ? ".exe" : ".dll";
-            if (snprintf(path, sizeof(path), "%s\\%s%s", m->build, name, ext) >= (int)sizeof(path))
+            if (snprintf(path, sizeof(path), "%s" SB_SEP "%s%s", m->build, name, ext) >= (int)sizeof(path))
                 return mf_fail(m, t->decl, "path too long: %s", name);
         }
     }
@@ -254,7 +254,7 @@ static bool out_path(Mf* m, u32 ti, u32 line) {
 
 static u8 lang_of(const char* path) {
     const char* dot = strrchr(path, '.');
-    if (!dot || strchr(dot, '\\')) return LANG_NONE;
+    if (!dot || strchr(dot, SEP)) return LANG_NONE;
     if (str_ieq(dot, ".c")) return LANG_C;
     if (str_ieq(dot, ".cpp") || str_ieq(dot, ".cc") || str_ieq(dot, ".cxx")) return LANG_CXX;
     if (str_ieq(dot, ".rc")) return LANG_RC;
@@ -267,7 +267,7 @@ static bool is_generated(const Mf* m, const char* path) {
         const Target* t = &m->targets.data[i];
         if (t->kind != TK_CMD) continue;
         for (u32 k = 0; k < t->outs.count; k++)
-            if (str_ieq(t->outs.data[k], path)) return true;
+            if (path_same(t->outs.data[k], path)) return true;
     }
     return false;
 }
@@ -277,7 +277,7 @@ static bool add_src(Mf* m, u32 ti, u32 line, const char* path) {
     if (lang == LANG_NONE) return true;     // headers and other files in a source list are ignored (like CMake)
     Target* t = &m->targets.data[ti];
     for (u32 i = 0; i < t->srcs.count; i++)
-        if (str_ieq(t->srcs.data[i].path, path)) return true;
+        if (path_same(t->srcs.data[i].path, path)) return true;
     Src* s = vec_push(&t->srcs);
     if (!s) return mf_fail(m, line, "out of memory");
     s->path = path;
@@ -457,7 +457,7 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
                     }
                     for (u32 k = 0; k < found.count && ok; k++) {
                         bool dup = false;
-                        for (u32 j = 0; j < t->ins.count && !dup; j++) dup = str_ieq(t->ins.data[j], found.data[k]);
+                        for (u32 j = 0; j < t->ins.count && !dup; j++) dup = path_same(t->ins.data[j], found.data[k]);
                         if (!dup && !vec_push(&t->ins, found.data[k])) ok = mf_fail(m, p.line, "out of memory");
                     }
                 } else {
@@ -467,7 +467,7 @@ static bool resolve_target(Mf* m, Vec<Target>* list, u32 ti) {
                         break;
                     }
                     bool dup = false;
-                    for (u32 j = 0; j < t->ins.count && !dup; j++) dup = str_ieq(t->ins.data[j], dup_s);
+                    for (u32 j = 0; j < t->ins.count && !dup; j++) dup = path_same(t->ins.data[j], dup_s);
                     if (!dup && !vec_push(&t->ins, dup_s)) ok = mf_fail(m, p.line, "out of memory");
                 }
             }

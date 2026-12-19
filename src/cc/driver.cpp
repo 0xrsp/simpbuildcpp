@@ -5,8 +5,6 @@
 #include "cmd/cmd_util.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
-#include <windows.h>
-#include <shellapi.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +12,6 @@
 namespace sb {
 
 namespace {
-
-static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must fit in void*");
 
 constexpr u64 FILETIME_PER_SEC = 10000000ull;
 constexpr u32 LOG_BATCH_FLUSH_BYTES = 16 * 1024;
@@ -30,43 +26,23 @@ const char* const PASSTHROUGH_ENV[] = {
     "CC_PRINT_OPTIONS_FILE",
     "CC_LOG_DIAGNOSTICS",
     "CC_LOG_DIAGNOSTICS_FILE",
+#ifndef _WIN32
+    // Where the compiler looks for headers and its own programs, besides the arguments: a hit can't notice that a
+    // header would be found somewhere else now.
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+    "DEPENDENCIES_OUTPUT",
+    "SUNPRO_DEPENDENCIES",
+#endif
 };
-
-SRWLOCK* srw(void** p) { return (SRWLOCK*)p; }
-
-bool read_env_vec(const char* name, Vec<char>* out, bool* is_set) {
-    out->count = 0;
-    if (is_set) *is_set = false;
-    wchar_t wname[128];
-    if (!wide_from_utf8(wname, ARRAY_COUNT(wname), name)) return false;
-    SetLastError(0);
-    DWORD n = GetEnvironmentVariableW(wname, nullptr, 0);
-    if (n == 0) {
-        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return true;
-        if (is_set) *is_set = true;
-        return vec_append(out, "", 0);
-    }
-    if (n > 1024 * 1024) return false;
-    wchar_t* wbuf = (wchar_t*)malloc((size_t)n * sizeof(wchar_t));
-    if (!wbuf) return false;
-    DWORD got = GetEnvironmentVariableW(wname, wbuf, n);
-    if (got == 0 || got >= n) {
-        free(wbuf);
-        return false;
-    }
-    char* u = utf8_dup(wbuf);
-    free(wbuf);
-    if (!u) return false;
-    bool ok = vec_append_str(out, u);
-    free(u);
-    if (ok && is_set) *is_set = true;
-    return ok;
-}
 
 bool read_env_flag(const char* name) {
     Vec<char> v = {};
     bool is_set = false;
-    bool ok = read_env_vec(name, &v, &is_set);
+    bool ok = env_read(name, &v, &is_set);
     bool on = ok && is_set && v.count > 0 && strcmp(v.data, "0") != 0;
     vec_free(&v);
     return on;
@@ -75,7 +51,7 @@ bool read_env_flag(const char* name) {
 bool read_remap_enabled() {
     Vec<char> v = {};
     bool is_set = false;
-    bool ok = read_env_vec("SIMPBUILD_REMAP", &v, &is_set);
+    bool ok = env_read("SIMPBUILD_REMAP", &v, &is_set);
     bool off = ok && is_set && v.data && strcmp(v.data, "0") == 0;
     vec_free(&v);
     return !off;
@@ -85,7 +61,7 @@ bool eval_passthrough_env(char* why, u32 cap) {
     for (const char* name : PASSTHROUGH_ENV) {
         Vec<char> v = {};
         bool is_set = false;
-        bool ok = read_env_vec(name, &v, &is_set);
+        bool ok = env_read(name, &v, &is_set);
         bool blocked = !ok || (is_set && v.count > 0);
         vec_free(&v);
         if (blocked) {
@@ -94,45 +70,6 @@ bool eval_passthrough_env(char* why, u32 cap) {
         }
     }
     return true;
-}
-
-bool split_cmdline_argv(const char* cmdline, int* out_argc, char*** out_argv) {
-    *out_argc = 0;
-    *out_argv = nullptr;
-    if (!cmdline || !cmdline[0]) return false;
-    wchar_t* wcl = wide_dup(cmdline);
-    if (!wcl) return false;
-    int argc = 0;
-    wchar_t** wargv = CommandLineToArgvW(wcl, &argc);
-    free(wcl);
-    if (!wargv || argc < 1) {
-        if (wargv) LocalFree(wargv);
-        return false;
-    }
-    char** argv = (char**)calloc((size_t)argc + 1, sizeof(char*));
-    if (!argv) {
-        LocalFree(wargv);
-        return false;
-    }
-    for (int i = 0; i < argc; i++) {
-        argv[i] = wargv[i][0] ? utf8_dup(wargv[i]) : (char*)calloc(1, 1);
-        if (!argv[i]) {
-            for (int k = 0; k < i; k++) free(argv[k]);
-            free(argv);
-            LocalFree(wargv);
-            return false;
-        }
-    }
-    LocalFree(wargv);
-    *out_argc = argc;
-    *out_argv = argv;
-    return true;
-}
-
-void free_split_argv(int argc, char** argv) {
-    if (!argv) return;
-    for (int i = 0; i < argc; i++) free(argv[i]);
-    free(argv);
 }
 
 struct Cc {
@@ -224,7 +161,7 @@ void hash_key_env(const Cc* c, Hasher* h) {
         Vec<char> v = {};
         bool is_set = false;
         hasher_str(h, name);
-        if (!read_env_vec(name, &v, &is_set)) {
+        if (!env_read(name, &v, &is_set)) {
             h->ok = false;
             vec_free(&v);
             return;
@@ -236,7 +173,12 @@ void hash_key_env(const Cc* c, Hasher* h) {
 }
 
 bool resolve_compiler_path(const char* arg0, const char* cwd, char* out, u32 cap) {
-    if (arg0 && strpbrk(arg0, "\\/:") && !path_is_absolute(arg0) && !path_is_network(arg0) && !path_is_device(arg0)) {
+#ifdef _WIN32
+    const bool is_path = arg0 && strpbrk(arg0, "\\/:");
+#else
+    const bool is_path = arg0 && strchr(arg0, '/');
+#endif
+    if (is_path && !path_is_absolute(arg0) && !path_is_network(arg0) && !path_is_device(arg0)) {
         char abs[PATH_CAP];
         path_absolute(arg0, cwd, abs, sizeof(abs));
         if (!abs[0]) return false;
@@ -259,7 +201,7 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
 
     if (c->shared) {
         CcShared* s = c->shared;
-        AcquireSRWLockShared(srw(&s->tc_lock));
+        rw_lock_shared(&s->tc_lock);
         for (u32 i = 0; i < s->tc_cache.count; i++) {
             const TcCacheEntry& e = s->tc_cache.data[i];
             if (e.gnu == (u8)gnu && e.lang == lang && strcmp(e.arg0, c->argv[0]) == 0 &&
@@ -267,11 +209,11 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
                 strcmp(e.stdlib, stdlib) == 0 && strcmp(e.gcc_toolchain, gcctc) == 0) {
                 str_copy(c->compiler, sizeof(c->compiler), e.compiler);
                 c->toolchain = e.digest;
-                ReleaseSRWLockShared(srw(&s->tc_lock));
+                rw_unlock_shared(&s->tc_lock);
                 return true;
             }
         }
-        ReleaseSRWLockShared(srw(&s->tc_lock));
+        rw_unlock_shared(&s->tc_lock);
     }
 
     if (!resolve_compiler_path(c->argv[0], c->cwd, c->compiler, sizeof(c->compiler))) {
@@ -294,7 +236,7 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
 
     if (c->shared && strlen(c->argv[0]) < PATH_CAP) {
         CcShared* s = c->shared;
-        AcquireSRWLockExclusive(srw(&s->tc_lock));
+        rw_lock(&s->tc_lock);
         bool exists = false;
         for (u32 i = 0; i < s->tc_cache.count; i++) {
             const TcCacheEntry& e = s->tc_cache.data[i];
@@ -321,7 +263,7 @@ bool resolve_toolchain(Cc* c, char* err, u32 cap) {
                 e->digest = c->toolchain;
             }
         }
-        ReleaseSRWLockExclusive(srw(&s->tc_lock));
+        rw_unlock(&s->tc_lock);
     }
     return true;
 }
@@ -357,7 +299,7 @@ bool record_dep(const Cc* c, const char* abs, char* out, u32 cap) {
     u32 off = 0;
     int n;
     if (c->has_root && path_under(abs, c->root, &off))
-        n = abs[off] ? snprintf(out, cap, "%s\\%s", ROOT_TOKEN, abs + off) : snprintf(out, cap, "%s", ROOT_TOKEN);
+        n = abs[off] ? snprintf(out, cap, "%s" SB_SEP "%s", ROOT_TOKEN, abs + off) : snprintf(out, cap, "%s", ROOT_TOKEN);
     else
         n = snprintf(out, cap, "%s", abs);
     return n >= 0 && (u32)n < cap;
@@ -537,7 +479,13 @@ bool store_result(Cc* c, const RunResult& rr, bool dep_written, bool deps_ok, co
     bool ok = true;
     char abs[PATH_CAP], rec[PATH_CAP];
     for (u32 i = 0; i < deps.count && ok; i++) {
-        path_absolute(deps.data[i], c->cwd, abs, sizeof(abs));
+        bool through_link = false;
+        path_dep(deps.data[i], c->cwd, abs, sizeof(abs), &through_link);
+        if (through_link) {     // another target of the link would go unnoticed
+            snprintf(why, cap, "dependency path through a symlink: %s", deps.data[i]);
+            ok = false;
+            break;
+        }
         Digest id;
         u32 flags = 0;
         if (!abs[0] || !file_identity_at(c->ids, abs, false, c->not_after, &id, &flags)) {
@@ -681,7 +629,8 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
             char abs[PATH_CAP];
             bool all_ok = true;
             for (u32 i = 0; i < deps.count; i++) {
-                path_absolute(deps.data[i], c->cwd, abs, sizeof(abs));
+                bool through_link;
+                path_dep(deps.data[i], c->cwd, abs, sizeof(abs), &through_link);
                 char* p = abs[0] ? (char*)malloc(strlen(abs) + 1) : nullptr;
                 if (p && vec_push(&c->rec_deps, p)) {
                     strcpy(p, abs);
@@ -727,6 +676,9 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
     c->args_ok = true;
     if (!cc_parse(&c->args, c->argc, c->argv, c->cwd, err, sizeof(err)))
         return why_false(why, cap, "response file: %s", err);
+#ifndef _WIN32
+    if (c->args.flavor != CC_GNU) return why_false(why, cap, "clang-cl");    // '/' starts options and paths alike
+#endif
     const bool pch_create = c->args.pch == PCH_CREATE;
     if ((!c->args.cacheable && !pch_create) || c->args.src_index < 0 ||
         (u32)c->args.src_index >= c->args.argv.count)
@@ -753,7 +705,7 @@ bool cc_cached(Cc* c, i32* exit_code, char* why, u32 cap) {
             c->has_root = root_detect(c->root_opt, c->cwd, c->root, sizeof(c->root));
         }
     }
-    if (c->has_root && (strlen(c->root) <= 3 || strchr(c->root, '=') != nullptr))
+    if (c->has_root && (strlen(c->root) <= PATH_ROOT_MAX || strchr(c->root, '=') != nullptr))
         c->has_root = false;
     if (c->has_root) {
         u32 n = (u32)strlen(c->root);
@@ -879,7 +831,7 @@ void cc_shared_init(CcShared* s, const char* root_opt, const char* base_cwd) {
     s->remap_enabled = read_remap_enabled();
     s->passthrough_env_ok = eval_passthrough_env(s->passthrough_env_why, sizeof(s->passthrough_env_why));
     for (u32 i = 0; i < 4; i++) {
-        s->key_env[i].ok = read_env_vec(KEY_ENV[i], &s->key_env[i].val, &s->key_env[i].is_set);
+        s->key_env[i].ok = env_read(KEY_ENV[i], &s->key_env[i].val, &s->key_env[i].is_set);
     }
     if (!s->disabled) {
         s->store_ok = store_open(&s->store, nullptr, s->store_err, sizeof(s->store_err));
@@ -890,7 +842,7 @@ void cc_shared_init(CcShared* s, const char* root_opt, const char* base_cwd) {
         if (base_cwd && base_cwd[0]) str_copy(cwd, sizeof(cwd), base_cwd);
         else cwd_get(cwd, sizeof(cwd));
         if (cwd[0]) s->has_default_root = root_detect(root_opt, cwd, s->default_root, sizeof(s->default_root));
-        if (s->has_default_root && (strlen(s->default_root) <= 3 || strchr(s->default_root, '=') != nullptr)) {
+        if (s->has_default_root && (strlen(s->default_root) <= PATH_ROOT_MAX || strchr(s->default_root, '=') != nullptr)) {
             s->has_default_root = false;
             s->default_root[0] = 0;
         }
@@ -901,13 +853,13 @@ void cc_shared_init(CcShared* s, const char* root_opt, const char* base_cwd) {
 void cc_shared_log(CcShared* s, u8 ev, u32 ms, const char* detail) {
     if (!s || !s->store_ok) return;
     Vec<char> flush = {};
-    AcquireSRWLockExclusive(srw(&s->log_lock));
+    rw_lock(&s->log_lock);
     store_log_append_line(&s->log_buf, ev, ms, detail);
     if (s->log_buf.count >= LOG_BATCH_FLUSH_BYTES) {
         flush = s->log_buf;
         s->log_buf = {};
     }
-    ReleaseSRWLockExclusive(srw(&s->log_lock));
+    rw_unlock(&s->log_lock);
     if (flush.count) {
         store_log_flush(&s->store, flush.data, flush.count);
         vec_free(&flush);
@@ -917,10 +869,10 @@ void cc_shared_log(CcShared* s, u8 ev, u32 ms, const char* detail) {
 void cc_shared_flush_logs(CcShared* s) {
     if (!s || !s->store_ok) return;
     Vec<char> flush = {};
-    AcquireSRWLockExclusive(srw(&s->log_lock));
+    rw_lock(&s->log_lock);
     flush = s->log_buf;
     s->log_buf = {};
-    ReleaseSRWLockExclusive(srw(&s->log_lock));
+    rw_unlock(&s->log_lock);
     if (flush.count) {
         store_log_flush(&s->store, flush.data, flush.count);
         vec_free(&flush);
@@ -943,25 +895,25 @@ int cc_exec(CcShared* shared, const CcExecReq* req, CcExecOut* out) {
     }
     if (!req) return 2;
 
-    int split_argc = 0;
-    char** split_argv = nullptr;
+    Vec<char*> split = {};
     int argc = req->argc;
     const char* const* argv = req->argv;
     if (argc <= 0) {
-        if (!split_cmdline_argv(req->raw_cmdline, &split_argc, &split_argv)) {
+        if (!req->raw_cmdline || !cmdline_split(req->raw_cmdline, &split) || !split.count) {
+            str_list_free(&split);
             if (out) {
                 out->spawn_failed = true;
                 snprintf(out->err, sizeof(out->err), "bad command line");
             }
             return 2;
         }
-        argc = split_argc;
-        argv = (const char* const*)split_argv;
+        argc = (int)split.count;
+        argv = split.data;
     }
 
     Cc* c = (Cc*)calloc(1, sizeof(Cc));
     if (!c) {
-        free_split_argv(split_argc, split_argv);
+        str_list_free(&split);
         return 2;
     }
     c->t0 = now_ms();
@@ -995,7 +947,7 @@ int cc_exec(CcShared* shared, const CcExecReq* req, CcExecOut* out) {
     if (c->own_ids_ok) id_free(&c->own_ids);
     if (c->args_ok) cc_free(&c->args);
     free(c);
-    free_split_argv(split_argc, split_argv);
+    str_list_free(&split);
     return code;
 }
 

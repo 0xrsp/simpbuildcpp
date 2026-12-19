@@ -1,20 +1,29 @@
-# simpbuild, built by simpbuild (simpbuild.exe, simpbuild-tests.exe):
+# simpbuild, built by simpbuild (simpbuild.exe, simpbuild-tests.exe; no .exe on Linux):
 #     simpbuild build [-c debug|release]
-# Needs a simpbuild.exe to start from: an installed one on PATH, or one built from the `bootstrap` branch (CMake).
+# Needs a simpbuild to start from: an installed one on PATH, one built from the `bootstrap` branch (CMake) on Windows,
+# or on Linux the one tools/bootstrap.sh makes.
 project simpbuild
+
+# The CPU baseline on Linux: x86-64-v2, or the architecture's own.
+when x64 set sb_march -march=x86-64-v2 -mtune=generic
+when !x64 set sb_march
 
 # Compile flags for all our code (baseline x86-64-v2, no exceptions / RTTI, UTF-8, CFG, reproducible output).
 flags sb_flags
-    cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf /Brepro
-    defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    when windows cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf /Brepro
+    when windows defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    when linux cflags -fno-exceptions -fno-rtti -fstack-protector-strong $(sb_march)
     include src
 
 flags sb_warnings
-    cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+    when windows cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
+    when linux cflags -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter
 
 # Hardening of our exes: CFG, CET shadow-stack compatible, static imports from System32 only, reproducible output.
+# Linux: position independent (the compiler's default), read-only relocations.
 flags sb_exe_flags
-    ldflags /GUARD:CF /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /DEPENDENTLOADFLAG:0x800 /Brepro
+    when linux ldflags -Wl,-z,relro -Wl,-z,now
+    when windows ldflags /GUARD:CF /CETCOMPAT /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /DEPENDENTLOADFLAG:0x800 /Brepro
 
 # libzcomms (git submodule; in a new worktree: `git submodule update --init`). Only the areas used here are built.
 require libzcomms third_party/libzcomms
@@ -28,7 +37,7 @@ lib sb_core
 exe simpbuild
     src src/cmd/*.cpp
     use sb_core sb_flags sb_warnings sb_exe_flags
-    ldflags /MANIFEST:NO
+    when windows ldflags /MANIFEST:NO
 
 # Unit + end-to-end tests: they run the simpbuild.exe built next to them.
 exe simpbuild-tests

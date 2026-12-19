@@ -1,15 +1,18 @@
 // File identity (DESIGN.md §2): content hash under the root, H(path, size, mtime) elsewhere; memoized and thread-safe.
 #include "os/os.h"
 #include "os/internal.h"
+#include "os/disk.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sb {
 
-static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must fit in IdCtx::lock");
-
 static constexpr u32 ID_TORN = 8;   // internal: modified while being read (always maps to ID_TOO_NEW)
-
-static SRWLOCK* id_lock(IdCtx* c) { return (SRWLOCK*)&c->lock; }
 
 void id_init(IdCtx* c, const char* root, u64 not_after) {
     *c = {};
@@ -29,26 +32,12 @@ void id_free(IdCtx* c) {
     strpool_free(&c->paths);
 }
 
-static u64 ft64(const FILETIME& f) { return (u64)f.dwHighDateTime << 32 | f.dwLowDateTime; }
-
 // Content identity: one open, one info query, one read (+ a last-write recheck after it).
+static bool read_whole(const char* path, Vec<char>* data, u32* fl, u64* mtime);
+
 static bool identify_content(const char* path, Digest* out, u32* fl, u64* mtime) {
-    wchar_t w[WPATH_CAP];
-    if (!os_wide(path, w, WPATH_CAP)) return false;
-    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    BY_HANDLE_FILE_INFORMATION info;
     Vec<char> data = {};
-    bool ok = GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-              handle_read_all(h, (u64)info.nFileSizeHigh << 32 | info.nFileSizeLow, &data);
-    if (ok) {
-        *mtime = ft64(info.ftLastWriteTime);
-        FILETIME after;
-        // Written while we read: the content may be torn. Never store anything built from it.
-        if (!GetFileTime(h, nullptr, nullptr, &after) || ft64(after) != *mtime) *fl |= ID_TORN;
-    }
-    CloseHandle(h);
+    bool ok = read_whole(path, &data, fl, mtime);
     if (ok) {
         Hasher hs;
         hasher_begin(&hs);
@@ -63,32 +52,92 @@ static bool identify_content(const char* path, Digest* out, u32* fl, u64* mtime)
     return ok;
 }
 
-static bool identify_stat(const char* path, const char* lower_path, Digest* out, u64* mtime) {
-    u64 size = 0;
+#ifdef _WIN32
+
+static u64 ft64(const FILETIME& f) { return (u64)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+
+static bool read_whole(const char* path, Vec<char>* data, u32* fl, u64* mtime) {
+    wchar_t w[WPATH_CAP];
+    if (!os_wide(path, w, WPATH_CAP)) return false;
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(h, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+              handle_read_all(h, (u64)info.nFileSizeHigh << 32 | info.nFileSizeLow, data);
+    if (ok) {
+        *mtime = ft64(info.ftLastWriteTime);
+        FILETIME after;
+        // Written while we read: the content may be torn. Never store anything built from it.
+        if (!GetFileTime(h, nullptr, nullptr, &after) || ft64(after) != *mtime) *fl |= ID_TORN;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+// Size and last-write time of a file; adds to the hash what else the system knows about it (nothing here).
+static bool stat_identity(const char* path, Hasher*, u64* size, u64* mtime) {
     bool dir = false;
-    if (!os_stat(path, mtime, &size, &dir) || dir) return false;
+    return disk_stat(path, mtime, size, &dir) && !dir;
+}
+
+#else
+
+static bool read_whole(const char* path, Vec<char>* data, u32* fl, u64* mtime) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st, after;
+    const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                    handle_read_all((void*)(intptr_t)fd, (u64)st.st_size, data);
+    if (ok) {
+        *mtime = os_filetime(st.st_mtim);
+        // Written while we read: the content may be torn. Never store anything built from it.
+        if (fstat(fd, &after) != 0 || os_filetime(after.st_mtim) != *mtime || after.st_size != st.st_size)
+            *fl |= ID_TORN;
+    }
+    close(fd);
+    return ok;
+}
+
+// Package managers and `cp -p` set any last-write time they like; the inode change time is the system's own. It goes
+// into the hash, and the later one of the two is what "modified as the compile started" looks at.
+static bool stat_identity(const char* path, Hasher* hs, u64* size, u64* mtime) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    const u64 m = os_filetime(st.st_mtim), c = os_filetime(st.st_ctim);
+    hasher_u64(hs, m);
+    hasher_u64(hs, c);
+    *size = (u64)st.st_size;
+    *mtime = m > c ? m : c;
+    return true;
+}
+
+#endif
+
+static bool identify_stat(const char* path, const char* folded_path, Digest* out, u64* mtime) {
+    u64 size = 0;
     Hasher hs;
     hasher_begin(&hs);
     hasher_bytes(&hs, "s", 1);
-    hasher_str(&hs, lower_path);
+    const bool ok = stat_identity(path, &hs, &size, mtime);
+    hasher_str(&hs, folded_path);
     hasher_u64(&hs, size);
     hasher_u64(&hs, *mtime);
     *out = hasher_end(&hs);
-    return !digest_is_zero(*out);
+    return ok && !digest_is_zero(*out);
 }
 
 static u64 next_probe(u64 h) { return hash64(&h, sizeof(h)); }
 
-static bool normalize_lower_key(const char* path, char* norm, char* key, u32* out_klen) {
+static bool normalize_key(const char* path, char* norm, char* key, u32* out_klen) {
     const u32 n = path ? (u32)strlen(path) : 0;
     if (n == 0 || n >= PATH_CAP) return false;
     memcpy(norm, path, n + 1);
     path_normalize(norm);
     u32 klen = 0;
     for (;; klen++) {
-        char ch = norm[klen];
-        key[klen] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
-        if (!ch) break;
+        key[klen] = path_fold(norm[klen]);
+        if (!norm[klen]) break;
     }
     *out_klen = klen;
     return true;
@@ -110,25 +159,25 @@ static void invalidate_mkey(IdCtx* c, const char* mkey) {
 void id_invalidate(IdCtx* c, const char* path) {
     char norm[PATH_CAP], key[PATH_CAP], mkey[PATH_CAP + 2];
     u32 klen = 0;
-    if (!c || !normalize_lower_key(path, norm, key, &klen)) return;
+    if (!c || !normalize_key(path, norm, key, &klen)) return;
     mkey[0] = '\x01';
     memcpy(mkey + 1, key, klen + 1);
-    AcquireSRWLockExclusive(id_lock(c));
+    rw_lock(&c->lock);
     invalidate_mkey(c, key);
     invalidate_mkey(c, mkey);
-    ReleaseSRWLockExclusive(id_lock(c));
+    rw_unlock(&c->lock);
 }
 
 void id_invalidate_under(IdCtx* c, const char* dir) {
     if (!c || !dir || !dir[0]) return;
-    AcquireSRWLockExclusive(id_lock(c));
+    rw_lock(&c->lock);
     for (u32 i = 0; i < c->valid.count; i++) {
         if (!c->valid.data[i]) continue;
         const char* mp = strpool_get(&c->paths, c->path_off.data[i]);
         if (mp && mp[0] == '\x01') mp++;
         if (mp && path_under(mp, dir, nullptr)) c->valid.data[i] = 0;
     }
-    ReleaseSRWLockExclusive(id_lock(c));
+    rw_unlock(&c->lock);
 }
 
 static u32 effective_flags(u32 base_fl, u64 mtime, u64 not_after) {
@@ -142,11 +191,11 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
     if (flags) *flags = 0;
     char norm[PATH_CAP], key[PATH_CAP];
     u32 klen = 0;
-    if (!normalize_lower_key(path, norm, key, &klen)) return false;
+    if (!normalize_key(path, norm, key, &klen)) return false;
 
     const bool under_root = c->root && path_under(norm, c->root, nullptr);
     const bool use_content = force_content || under_root;
-    // Memo key: lower-cased path, prefixed with '\x01' when content-hashing a path outside root
+    // Memo key: folded path, prefixed with '\x01' when content-hashing a path outside root
     // so it never collides with a stat-only entry for the same path.
     char mkey[PATH_CAP + 2];
     if (use_content && !under_root) {
@@ -157,7 +206,7 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
     }
 
     const u64 h0 = hash64_str(mkey);
-    AcquireSRWLockShared(id_lock(c));
+    rw_lock_shared(&c->lock);
     u64 h = h0;
     for (u32 probe = 0; probe < 16; probe++) {
         u32 idx;
@@ -169,14 +218,14 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
                     *out = c->ids.data[idx];
                     if (flags) *flags = effective_flags(c->flags.data[idx], c->mtimes.data[idx], not_after);
                 }
-                ReleaseSRWLockShared(id_lock(c));
+                rw_unlock_shared(&c->lock);
                 return ok;
             }
             break;
         }
         h = next_probe(h);
     }
-    ReleaseSRWLockShared(id_lock(c));
+    rw_unlock_shared(&c->lock);
 
     // Perform file I/O and hashing without holding any lock so worker threads run in parallel.
     Digest d = {};
@@ -189,7 +238,7 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
         mtime = 0;
     }
 
-    AcquireSRWLockExclusive(id_lock(c));
+    rw_lock(&c->lock);
     h = h0;
     for (u32 probe = 0; probe < 16; probe++) {
         u32 idx;
@@ -230,7 +279,7 @@ bool file_identity_at(IdCtx* c, const char* path, bool force_content, u64 not_af
         }
         h = next_probe(h);
     }
-    ReleaseSRWLockExclusive(id_lock(c));
+    rw_unlock(&c->lock);
 
     if (ok) {
         *out = d;

@@ -9,9 +9,11 @@ struct ManifestOpts {
     const char* file;           // the top manifest (absolute)
     const char* source_root;    // -S (absolute); null = the manifest's directory
     const char* build_dir;      // -B (absolute); null = <source root>\build\sb-[<target>-]<config>
+                                // (no <target> for the host's own)
     const char* config;         // "debug" / "release" / a manifest-defined one
-    const char* clang_cl;       // absolute path of clang-cl.exe (or clang.exe); sibling LLVM tools come from its dir
-    const char* target;         // null / "" = native windows-x64; else e.g. "linux-x64", "x86_64-linux-gnu"
+    const char* clang_cl;       // absolute path of clang-cl.exe (or clang.exe, clang); sibling LLVM tools come from its dir
+                                // (Linux: the dir of the file a link leads to)
+    const char* target;         // null / "" = the host's (windows-x64, linux-x64); else e.g. "linux-x64", "x86_64-linux-gnu"
     const char* sysroot;        // optional Linux sysroot dir (absolute); null = none
 };
 

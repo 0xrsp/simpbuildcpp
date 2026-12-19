@@ -15,11 +15,11 @@
 // rewritten before anything is appended. Also rewritten (compacted) when it is more than twice its live size.
 #include "build/exec.h"
 #include "cc/args.h"
+#include "os/disk.h"
 #include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/proc.h"
 #include "zc/str.h"
-#include <windows.h>
 #include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +34,11 @@ constexpr char COMPDB_NAME[] = "compile_commands.json";
 constexpr u32 NONE = 0xFFFFFFFFu;
 constexpr u32 MAX_JOBS = 256;
 constexpr u32 MAX_WORKERS = 64;
+#ifdef _WIN32
+constexpr u32 WORKER_STACK = 256 * 1024;
+#else
+constexpr u32 WORKER_STACK = 1024 * 1024;       // PATH_MAX buffers in the C library, sanitizer builds
+#endif
 constexpr u64 MAX_LOG_BYTES = 128ull * 1024 * 1024;
 // Recorded for a dependency first seen after its command started and modified since: never equals a real mtime,
 // so the edge runs again next time.
@@ -41,13 +46,8 @@ constexpr u64 MTIME_UNKNOWN = 1;
 
 std::atomic<bool> g_stop;
 
-BOOL WINAPI on_ctrl(DWORD type) {
-    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) {
-        g_stop = true;
-        return TRUE;    // children share the console and get it too; we wait for them
-    }
-    return FALSE;
-}
+// Ctrl-C: the children share the console and get it too; we wait for them.
+void on_interrupt() { g_stop = true; }
 
 // ---- small helpers --------------------------------------------------------------------------------------------
 
@@ -57,13 +57,13 @@ void append_u64(Vec<char>* out, u64 v) {
     vec_append(out, b, (u32)n);
 }
 
+u64 usable_mtime(u64 t) { return t > MTIME_UNKNOWN ? t : MTIME_UNKNOWN + 1; }    // 0 = missing, 1 = unknown: never real
+
 // Last-write time of a file or directory; 0 when missing.
 u64 stat_path(const char* path) {
-    wchar_t w[PATH_CAP + 16];
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!path_wide_long(path, w, ARRAY_COUNT(w)) || !GetFileAttributesExW(w, GetFileExInfoStandard, &a)) return 0;
-    u64 t = (u64)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
-    return t > MTIME_UNKNOWN ? t : MTIME_UNKNOWN + 1;     // 0 = missing, 1 = unknown: never a real mtime
+    u64 t, size;
+    bool is_dir;
+    return disk_stat(path, &t, &size, &is_dir) ? usable_mtime(t) : 0;
 }
 
 // True if `path` is outside `base`, too long, or has any intermediate / leaf component under `base` that is a
@@ -81,11 +81,9 @@ bool path_has_reparse_under(const char* base, const char* path) {
         while (end < plen && !is_sep(cur[end])) end++;
         const char saved = cur[end];
         cur[end] = 0;
-        wchar_t w[PATH_CAP + 16];
-        if (!path_wide_long(cur, w, ARRAY_COUNT(w))) return true;
-        const DWORD attrs = GetFileAttributesW(w);
+        const bool is_link = disk_kind(cur) == DK_LINK;
         cur[end] = saved;
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        if (is_link) return true;
         pos = end;
         while (pos < plen && is_sep(cur[pos])) pos++;
     }
@@ -93,11 +91,9 @@ bool path_has_reparse_under(const char* base, const char* path) {
 }
 
 bool delete_path(const char* path, bool* failed) {
-    wchar_t w[PATH_CAP + 16];
-    if (!path_wide_long(path, w, ARRAY_COUNT(w))) return false;
-    if (DeleteFileW(w)) return true;
-    DWORD e = GetLastError();
-    if (failed && e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) *failed = true;
+    u32 code = 0;
+    if (disk_delete(path, &code)) return true;
+    if (failed && !disk_missing(code)) *failed = true;
     return false;
 }
 
@@ -209,7 +205,7 @@ bool write_gen_files(const Graph* g, char* err, u32 cap) {
 
 bool is_gen_file(const Graph* g, const char* path) {
     for (u32 i = 0; i < g->gen_files.count; i++)
-        if (g->gen_files.data[i].path && str_ieq(g->gen_files.data[i].path, path)) return true;
+        if (g->gen_files.data[i].path && path_same(g->gen_files.data[i].path, path)) return true;
     return false;
 }
 
@@ -268,7 +264,7 @@ struct Exec {
     Vec<u64> rec_mtimes;
     Vec<u32> id_node;           // log path id -> node
     Vec<u64> id_mtime;          // log path id -> current `t` value
-    HANDLE log;                 // open for appending (null in a dry run)
+    void* log;                  // open for appending (null in a dry run)
     char log_path[PATH_CAP];
     Vec<char> wbuf;
     bool log_broken;            // a write failed: stop writing (edges stay dirty, which is safe)
@@ -277,25 +273,22 @@ struct Exec {
     HashMap dirs;
 
     // output
-    HANDLE con;                 // stdout when it is a console, else null
-    DWORD con_mode;
-    bool con_vt;
+    Console con;                // con.on: stdout is a console
     bool status_open;           // a status line without its newline is on screen
-    u32 width;
     u32 done;
     u64 last_status_ms;
 
     // in-process worker pool + shared compile cache context
     CcShared cc;
     bool cc_inited;
-    SRWLOCK q_lock;
-    CONDITION_VARIABLE q_work_cv;
-    CONDITION_VARIABLE q_done_cv;
+    Mutex q_lock;
+    CondVar q_work_cv;
+    CondVar q_done_cv;
     Vec<Job*> todo;
     u32 todo_head;
     Vec<Job*> finished;
     bool q_shutdown;
-    Vec<HANDLE> workers;
+    Vec<void*> workers;
     u32 in_flight;
 };
 
@@ -338,26 +331,11 @@ bool is_phony_node(const Exec* x, u32 n) {
 
 void out_str(const char* s) { out_write(s, (u32)strlen(s)); }
 
-void con_init(Exec* x) {
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
-    DWORD mode;
-    x->con = nullptr;
-    if (!h || h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
-    x->con = h;
-    x->con_mode = mode;
-    x->con_vt = (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) ||
-                SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    CONSOLE_SCREEN_BUFFER_INFO bi;
-    x->width = 80;
-    if (GetConsoleScreenBufferInfo(h, &bi) && bi.srWindow.Right > bi.srWindow.Left)
-        x->width = (u32)(bi.srWindow.Right - bi.srWindow.Left + 1);
-}
-
 void con_done(Exec* x) {
-    if (!x->con) return;
+    if (!x->con.on) return;
     if (x->status_open) out_str("\n");
     x->status_open = false;
-    if (x->con_vt && !(x->con_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) SetConsoleMode(x->con, x->con_mode);
+    console_done(&x->con);
 }
 
 void progress_text(Exec* x, u32 e, Vec<char>* out) {
@@ -371,21 +349,21 @@ void progress_text(Exec* x, u32 e, Vec<char>* out) {
 
 // The overwritable status line (console without -v only), throttled during rapid bursts so ConPTY writes never stall.
 void status(Exec* x, u32 e, bool force = false) {
-    if (!x->con || x->o->verbose) return;
+    if (!x->con.on || x->o->verbose) return;
     const u64 now = now_ms();
     if (!force && x->status_open && x->done < x->r->total && now - x->last_status_ms < 25) return;
     x->last_status_ms = now;
     Vec<char> t = {};
     vec_append_str(&t, "\r");
     progress_text(x, e, &t);
-    u32 max = x->width > 1 ? x->width - 1 : 1;
+    u32 max = x->con.width > 1 ? x->con.width - 1 : 1;
     if (t.count - 1 > max) {
         u32 cut = max + 1;
         while (cut > 1 && ((u8)t.data[cut] & 0xC0) == 0x80) cut--;     // not inside a UTF-8 sequence
         t.count = cut;
         t.data[cut] = 0;
     }
-    if (x->con_vt) {
+    if (x->con.vt) {
         vec_append_str(&t, "\x1b[K");
     } else {
         for (u32 n = t.count - 1; n < max; n++) vec_append(&t, " ", 1);
@@ -398,12 +376,12 @@ void status(Exec* x, u32 e, bool force = false) {
 // Permanent text: replaces an open status line.
 void print_block(Exec* x, const char* s, u32 n) {
     if (x->status_open) {
-        if (x->con_vt) {
+        if (x->con.vt) {
             out_str("\r\x1b[K");
         } else {
             Vec<char> t = {};
             vec_append_str(&t, "\r");
-            for (u32 i = 0; i + 1 < x->width; i++) vec_append(&t, " ", 1);
+            for (u32 i = 0; i + 1 < x->con.width; i++) vec_append(&t, " ", 1);
             vec_append_str(&t, "\r");
             out_write(t.data, t.count);
             vec_free(&t);
@@ -603,8 +581,7 @@ bool log_compact(Exec* x) {
                    x->rec_mtimes.data + rc->dep_off, rc->dep_count);
     }
     // Truncate first: a crash in the middle leaves a short log (dirty edges), never old lines after new ones.
-    LARGE_INTEGER zero = {};
-    bool ok = SetFilePointerEx(x->log, zero, nullptr, FILE_BEGIN) && SetEndOfFile(x->log);
+    bool ok = disk_truncate(x->log);
     if (ok) {
         ok = file_write_all(x->log, x->wbuf.data, x->wbuf.count);
     }
@@ -612,26 +589,20 @@ bool log_compact(Exec* x) {
     return ok;
 }
 
-bool read_log_handle(HANDLE h, Vec<char>* text) {
-    LARGE_INTEGER sz = {};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || (u64)sz.QuadPart > MAX_LOG_BYTES) return false;
-    const u32 want = (u32)sz.QuadPart;
+bool read_log_handle(void* h, Vec<char>* text) {
+    u64 size = 0;
+    if (!disk_size(h, &size) || size > MAX_LOG_BYTES) return false;
+    const u32 want = (u32)size;
     if (!vec_reserve(text, want + 1)) return false;
     u32 total = 0;
     while (total < want) {
-        DWORD got = 0;
-        if (!ReadFile(h, text->data + total, want - total, &got, nullptr) || got == 0) break;
+        u32 got = 0;
+        if (!disk_read(h, text->data + total, want - total, &got) || got == 0) break;
         total += got;
     }
     text->count = total;
     text->data[total] = 0;
     return true;
-}
-
-bool handle_is_regular_file(HANDLE h) {
-    FILE_ATTRIBUTE_TAG_INFO tag = {};
-    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag))) return false;
-    return (tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0;
 }
 
 // Opens (dry run: just reads) the log and loads every record of the current graph.
@@ -642,40 +613,27 @@ bool log_load(Exec* x, char* err, u32 cap) {
         return false;
     }
     Vec<char> text = {};
+    u32 code = 0;
     if (x->o->dry_run) {
-        wchar_t w[PATH_CAP + 16];
-        if (path_wide_long(x->log_path, w, ARRAY_COUNT(w))) {
-            HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                if (handle_is_regular_file(h)) read_log_handle(h, &text);
-                CloseHandle(h);
-            }
+        void* h = disk_open_log(x->log_path, DISK_LOG_READ, &code);
+        if (h != DISK_NONE) {
+            read_log_handle(h, &text);
+            disk_close(h);
         }
     } else {
         if (!dir_create_all(g->build_dir)) {
             snprintf(err, cap, "can't create the build dir %s", g->build_dir);
             return false;
         }
-        wchar_t w[PATH_CAP + 16];
-        if (!path_wide_long(x->log_path, w, ARRAY_COUNT(w))) {
-            snprintf(err, cap, "bad path %s", x->log_path);
-            return false;
-        }
         // Readers allowed, writers not: a second build in the same build dir fails here instead of mixing logs.
-        HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            DWORD code = GetLastError();
-            if (code == ERROR_SHARING_VIOLATION)
+        void* h = disk_open_log(x->log_path, DISK_LOG_WRITE, &code);
+        if (h == DISK_NONE) {
+            if (disk_busy(code))
                 snprintf(err, cap, "another build is running in %s", g->build_dir);
+            else if (code == DISK_REFUSED)
+                snprintf(err, cap, "refusing to open %s (reparse point or directory)", x->log_path);
             else
-                snprintf(err, cap, "can't open %s (error %lu)", x->log_path, code);
-            return false;
-        }
-        if (!handle_is_regular_file(h)) {
-            CloseHandle(h);
-            snprintf(err, cap, "refusing to open %s (reparse point or directory)", x->log_path);
+                snprintf(err, cap, "can't open %s (error %u)", x->log_path, code);
             return false;
         }
         x->log = h;
@@ -736,8 +694,7 @@ bool log_load(Exec* x, char* err, u32 cap) {
         snprintf(err, cap, "can't write %s", x->log_path);
         return false;
     }
-    LARGE_INTEGER zero = {};
-    SetFilePointerEx(x->log, zero, nullptr, FILE_END);
+    disk_seek_end(x->log);
     return true;
 }
 
@@ -748,91 +705,65 @@ constexpr u32 LIST_MIN = 4;     // nodes of one directory needed before it is li
 u32 name_off(const char* path) {
     u32 off = 0;
     for (u32 i = 0; path[i]; i++)
-        if (path[i] == '\\') off = i + 1;
+        if (path[i] == SEP) off = i + 1;
     return off;
 }
 
-u64 lower_hash(const char* s, u32 n, bool* ascii) {
+u64 folded_hash(const char* s, u32 n, bool* ascii) {
     char buf[PATH_CAP];
     if (n >= PATH_CAP) n = PATH_CAP - 1;
     for (u32 i = 0; i < n; i++) {
-        char c = s[i];
-        if ((u8)c >= 0x80) *ascii = false;
-        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        if ((u8)s[i] >= 0x80) *ascii = false;
+        buf[i] = path_fold(s[i]);
     }
     return hash64(buf, n);
-}
-
-bool name_eq_ci(const char* a, const char* b) {
-    for (;; a++, b++) {
-        char x = *a, y = *b;
-        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-        if (x != y) return false;
-        if (!x) return true;
-    }
 }
 
 // Lists one directory and sets the mtime of the given nodes (all in it) from the listing. Nodes the listing can't
 // settle (a name that isn't plain ASCII and wasn't found: case rules differ) stay unknown and get stat'ed alone.
 void list_dir(Exec* x, const u32* nodes, u32 count) {
+    struct Listing {
+        Exec* x;
+        const u32* nodes;
+        u32 count;
+        u32 found;
+        HashMap names;
+    } l = {x, nodes, count, 0, {}};
     Graph* g = x->g;
     const char* first = g->nodes.data[nodes[0]].path;
     const u32 dl = name_off(first);
-    char pat[PATH_CAP + 2];
-    if (dl == 0 || dl + 2 > sizeof(pat)) return;
-    memcpy(pat, first, dl);
-    pat[dl] = '*';
-    pat[dl + 1] = 0;
-    HashMap names = {};
+    char dir[PATH_CAP];
+    if (dl == 0 || dl >= sizeof(dir)) return;
+    memcpy(dir, first, dl);
+    dir[dl] = 0;
+    path_normalize(dir);
     bool all_ascii = true;
     for (u32 i = 0; i < count; i++) {
         const char* p = g->nodes.data[nodes[i]].path;
         const u32 o = name_off(p);
-        hm_put(&names, lower_hash(p + o, (u32)strlen(p + o), &all_ascii), i);   // a collision: one of them stat'ed
+        hm_put(&l.names, folded_hash(p + o, (u32)strlen(p + o), &all_ascii), i);   // a collision: one of them stat'ed
     }
-    wchar_t w[PATH_CAP + 16];
-    WIN32_FIND_DATAW fd;
-    HANDLE h = path_wide_long(pat, w, ARRAY_COUNT(w))
-                   ? FindFirstFileExW(w, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH)
-                   : INVALID_HANDLE_VALUE;
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD e = GetLastError();
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
-            // No such directory: nothing in it exists.
-            for (u32 i = 0; i < count; i++) {
-                x->mtime.data[nodes[i]] = 0;
-                x->known.data[nodes[i]] = 1;
-            }
-        }
-        hm_free(&names);
-        return;
-    }
-    u32 found = 0;
-    do {
-        char name[PATH_CAP];
-        if (!utf8_from_wide(name, sizeof(name), fd.cFileName)) continue;
+    const DiskListResult res = disk_list(dir, DL_TIMES, [](void* user, const DiskEntry* e) {
+        Listing* l = (Listing*)user;
         bool ascii = true;
         u32 i;
-        if (!hm_get(&names, lower_hash(name, (u32)strlen(name), &ascii), &i)) continue;
-        const u32 n = nodes[i];
-        const char* p = g->nodes.data[n].path;
-        if (x->known.data[n] || !name_eq_ci(p + name_off(p), name)) continue;
-        u64 t = (u64)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
-        x->mtime.data[n] = t > MTIME_UNKNOWN ? t : MTIME_UNKNOWN + 1;
-        x->known.data[n] = 1;
-        found++;
-    } while (found < count && FindNextFileW(h, &fd));
-    const bool complete = found == count || GetLastError() == ERROR_NO_MORE_FILES;
-    FindClose(h);
-    if (complete && all_ascii) {
+        if (!hm_get(&l->names, folded_hash(e->name, (u32)strlen(e->name), &ascii), &i)) return true;
+        const u32 n = l->nodes[i];
+        const char* p = l->x->g->nodes.data[n].path;
+        if (l->x->known.data[n] || !path_same(p + name_off(p), e->name)) return true;
+        l->x->mtime.data[n] = usable_mtime(e->mtime);
+        l->x->known.data[n] = 1;
+        return ++l->found < l->count;
+    }, &l);
+    hm_free(&l.names);
+    // No such directory: nothing in it exists.
+    if (res == DL_MISSING || ((res == DL_OK || res == DL_STOPPED) && all_ascii)) {
         for (u32 i = 0; i < count; i++) {
             if (x->known.data[nodes[i]]) continue;
             x->mtime.data[nodes[i]] = 0;
             x->known.data[nodes[i]] = 1;
         }
     }
-    hm_free(&names);
 }
 
 // Stats every node the dirty check may look at (edge inputs / outputs, recorded dependencies): one directory
@@ -840,7 +771,7 @@ void list_dir(Exec* x, const u32* nodes, u32 count) {
 // GetFileAttributesExW vs. one listing per SDK include dir), the rest is stat'ed lazily.
 void prefetch_stats(Exec* x) {
     Graph* g = x->g;
-    if (!ensure_nodes(x)) return;
+    if (!DISK_LIST_IS_CHEAPER || !ensure_nodes(x)) return;
     const u32 mark = ++x->stamp_gen;
     Vec<u32> list = {};
     auto want = [&](u32 n) {
@@ -872,7 +803,7 @@ void prefetch_stats(Exec* x) {
     for (u32 k = 0; k < list.count && ok; k++) {
         const char* p = g->nodes.data[list.data[k]].path;
         bool ascii = true;
-        u64 h = lower_hash(p, name_off(p), &ascii);
+        u64 h = folded_hash(p, name_off(p), &ascii);
         u32 gi;
         if (!hm_get(&groups, h, &gi)) {
             gi = head.count;
@@ -894,7 +825,7 @@ void prefetch_stats(Exec* x) {
         const u32 d0 = name_off(p0);
         for (u32 k = head.data[gi]; k != NONE; k = next.data[k]) {
             const char* p = g->nodes.data[list.data[k]].path;
-            if (name_off(p) == d0 && _strnicmp(p, p0, d0) == 0) vec_push(&members, list.data[k]);
+            if (name_off(p) == d0 && path_same_n(p, p0, d0)) vec_push(&members, list.data[k]);
         }
         if (members.count) list_dir(x, members.data, members.count);
     }
@@ -1250,13 +1181,13 @@ void run_job(Exec* x, Job* j) {
     }
 }
 
-DWORD WINAPI worker_main(void* arg) {
+void worker_main(void* arg) {
     Exec* x = (Exec*)arg;
     for (;;) {
         Job* j = nullptr;
-        AcquireSRWLockExclusive(&x->q_lock);
+        mutex_lock(&x->q_lock);
         while (x->todo_head >= x->todo.count && !x->q_shutdown) {
-            SleepConditionVariableSRW(&x->q_work_cv, &x->q_lock, INFINITE, 0);
+            cond_wait(&x->q_work_cv, &x->q_lock);
         }
         if (x->todo_head < x->todo.count) {
             j = x->todo.data[x->todo_head++];
@@ -1265,18 +1196,18 @@ DWORD WINAPI worker_main(void* arg) {
                 x->todo.count = 0;
             }
         } else if (x->q_shutdown) {
-            ReleaseSRWLockExclusive(&x->q_lock);
-            return 0;
+            mutex_unlock(&x->q_lock);
+            return;
         }
-        ReleaseSRWLockExclusive(&x->q_lock);
+        mutex_unlock(&x->q_lock);
         if (!j) continue;
 
         run_job(x, j);
 
-        AcquireSRWLockExclusive(&x->q_lock);
+        mutex_lock(&x->q_lock);
         vec_push(&x->finished, j);
-        ReleaseSRWLockExclusive(&x->q_lock);
-        WakeConditionVariable(&x->q_done_cv);
+        mutex_unlock(&x->q_lock);
+        cond_wake_one(&x->q_done_cv);
     }
 }
 
@@ -1313,16 +1244,16 @@ bool start_edge(Exec* x, u32 e) {
     j->edge = e;
     j->start_ft = now_filetime();
 
-    AcquireSRWLockExclusive(&x->q_lock);
+    mutex_lock(&x->q_lock);
     const bool pushed = vec_push(&x->todo, j);
-    ReleaseSRWLockExclusive(&x->q_lock);
+    mutex_unlock(&x->q_lock);
     if (!pushed) {
         free_job(j);
         print_failure(x, e, 0, nullptr, "out of memory");
         return false;
     }
     x->in_flight++;
-    WakeConditionVariable(&x->q_work_cv);
+    cond_wake_one(&x->q_work_cv);
 
     if (x->o->verbose) {
         Vec<char> t = {};
@@ -1386,7 +1317,8 @@ bool record_edge(Exec* x, u32 e, u64 start_ft, const Vec<char*>* mem_deps, char*
         } else {
             for (u32 i = 0; i < deps.count; i++) {
                 char abs[PATH_CAP];
-                path_absolute(deps.data[i], ed->cwd ? ed->cwd : g->build_dir, abs, sizeof(abs));
+                bool through_link;
+                path_dep(deps.data[i], ed->cwd ? ed->cwd : g->build_dir, abs, sizeof(abs), &through_link);
                 if (!abs[0]) continue;
                 add(graph_node(g, abs), true);
             }
@@ -1431,7 +1363,7 @@ void finish_job(Exec* x, Job* j, bool* stopping) {
     }
     x->r->ran++;
     if (ok) {
-        if (!x->con || x->o->verbose || j->output.count) {
+        if (!x->con.on || x->o->verbose || j->output.count) {
             Vec<char> t = {};
             progress_text(x, e, &t);
             vec_append_str(&t, "\n");
@@ -1455,13 +1387,12 @@ void finish_job(Exec* x, Job* j, bool* stopping) {
 
 void stop_workers(Exec* x) {
     if (x->workers.count) {
-        AcquireSRWLockExclusive(&x->q_lock);
+        mutex_lock(&x->q_lock);
         x->q_shutdown = true;
-        ReleaseSRWLockExclusive(&x->q_lock);
-        WakeAllConditionVariable(&x->q_work_cv);
+        mutex_unlock(&x->q_lock);
+        cond_wake_all(&x->q_work_cv);
         for (u32 i = 0; i < x->workers.count; i++) {
-            WaitForSingleObject(x->workers.data[i], INFINITE);
-            CloseHandle(x->workers.data[i]);
+            thread_join(x->workers.data[i]);
         }
         vec_free(&x->workers);
     }
@@ -1497,7 +1428,7 @@ void exec_free(Exec* x) {
     vec_free(&x->id_mtime);
     vec_free(&x->wbuf);
     hm_free(&x->dirs);
-    if (x->log) CloseHandle(x->log);
+    if (x->log) disk_close(x->log);
     x->log = nullptr;
 }
 
@@ -1588,7 +1519,7 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
         return true;
     }
 
-    con_init(x);
+    console_init(&x->con);
     if (o->dry_run) {
         while (x->heap.count) {
             u32 e = heap_pop(&x->heap);
@@ -1626,15 +1557,14 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
     if (nworkers > MAX_WORKERS) nworkers = MAX_WORKERS;
     if (nworkers < 1) nworkers = 1;
     for (u32 i = 0; i < nworkers; i++) {
-        HANDLE th = CreateThread(nullptr, 256 * 1024, worker_main, x, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        void* th = thread_start(worker_main, x, WORKER_STACK);
         if (!th || !vec_push(&x->workers, th)) {
             if (th) {
-                AcquireSRWLockExclusive(&x->q_lock);
+                mutex_lock(&x->q_lock);
                 x->q_shutdown = true;
-                ReleaseSRWLockExclusive(&x->q_lock);
-                WakeAllConditionVariable(&x->q_work_cv);
-                WaitForSingleObject(th, INFINITE);
-                CloseHandle(th);
+                mutex_unlock(&x->q_lock);
+                cond_wake_all(&x->q_work_cv);
+                thread_join(th);
             }
             if (x->workers.count == 0) {
                 snprintf(err, cap, "can't start worker threads");
@@ -1647,7 +1577,7 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
         }
     }
 
-    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    interrupt_catch(on_interrupt);
     bool stopping = false;
     Vec<Job*> batch = {};
     for (;;) {
@@ -1670,23 +1600,23 @@ bool exec_build(Graph* g, const ExecOpts* o, ExecResult* r, char* err, u32 cap) 
         if (x->in_flight == 0) break;
 
         batch.count = 0;
-        AcquireSRWLockExclusive(&x->q_lock);
+        mutex_lock(&x->q_lock);
         if (x->finished.count == 0) {
-            SleepConditionVariableSRW(&x->q_done_cv, &x->q_lock, 25, 0);
+            cond_wait(&x->q_done_cv, &x->q_lock, 25);
         }
         if (x->finished.count) {
             Vec<Job*> tmp = batch;
             batch = x->finished;
             x->finished = tmp;
         }
-        ReleaseSRWLockExclusive(&x->q_lock);
+        mutex_unlock(&x->q_lock);
 
         for (u32 i = 0; i < batch.count; i++) {
             finish_job(x, batch.data[i], &stopping);
         }
     }
     vec_free(&batch);
-    SetConsoleCtrlHandler(on_ctrl, FALSE);
+    interrupt_catch(nullptr);
     stop_workers(x);
     cc_shared_flush_logs(&x->cc);
     if (g_stop) r->interrupted = true;
@@ -1710,27 +1640,15 @@ bool exec_clean(Graph* g, char* err, u32 cap) {
         return false;
     }
     // Acquire exclusive lock on .sb_log if it exists so we never race an active build.
-    HANDLE hlog = INVALID_HANDLE_VALUE;
-    wchar_t wlog[PATH_CAP + 16];
-    if (!path_wide_long(log, wlog, ARRAY_COUNT(wlog))) {
-        snprintf(err, cap, "bad path %s", log);
-        return false;
-    }
-    hlog = CreateFileW(wlog, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (hlog == INVALID_HANDLE_VALUE) {
-        const DWORD code = GetLastError();
-        if (code == ERROR_SHARING_VIOLATION) {
+    u32 code = 0;
+    void* hlog = disk_open_log(log, DISK_LOG_CLEAN, &code);
+    if (hlog == DISK_NONE && !disk_missing(code)) {
+        if (disk_busy(code))
             snprintf(err, cap, "another build is running in %s", g->build_dir);
-            return false;
-        }
-        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
-            snprintf(err, cap, "can't open %s (error %lu)", log, code);
-            return false;
-        }
-    } else if (!handle_is_regular_file(hlog)) {
-        CloseHandle(hlog);
-        snprintf(err, cap, "refusing to clean %s (reparse point or directory)", log);
+        else if (code == DISK_REFUSED)
+            snprintf(err, cap, "refusing to clean %s (reparse point or directory)", log);
+        else
+            snprintf(err, cap, "can't open %s (error %u)", log, code);
         return false;
     }
 
@@ -1745,8 +1663,9 @@ bool exec_clean(Graph* g, char* err, u32 cap) {
         if (ed->depfile) safe_delete_under(g->build_dir, ed->depfile, &failed, err, cap);
         if (ed->rspfile) safe_delete_under(g->build_dir, ed->rspfile, &failed, err, cap);
     }
-    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    if (!DISK_DELETE_WHILE_OPEN && hlog != DISK_NONE) disk_close(hlog);
     safe_delete_under(g->build_dir, log, &failed, err, cap);
+    if (DISK_DELETE_WHILE_OPEN && hlog != DISK_NONE) disk_close(hlog);
     return !failed;
 }
 

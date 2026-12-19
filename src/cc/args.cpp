@@ -22,7 +22,6 @@
 #include "zc/fileio.h"
 #include "zc/proc.h"
 #include "zc/str.h"
-#include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +37,7 @@ constexpr u32 RSP_MAX_ARGS = 65536;
 constexpr u64 RSP_MAX_BYTES = 64 * MiB;
 
 struct RspState {
+    bool gnu;               // GNU quoting rules, else Windows ones
     u32 files_read;
     u64 total_bytes;
     char active[RSP_MAX_DEPTH][PATH_CAP];
@@ -143,6 +143,87 @@ bool tokenize(const char* s, u32 n, Vec<char*>* out, u32 max_args, u64 max_bytes
     return ok;
 }
 
+// GNU rules as clang applies them (llvm TokenizeGNUCommandLine): blanks and line breaks separate, a backslash takes the
+// next character literally, also inside '...' and "...". *unsure: an empty argument ("") or a quote that isn't closed,
+// which LLVM versions treat differently.
+bool tokenize_gnu(const char* s, u32 n, Vec<char*>* out, u32 max_args, bool* limit_hit, bool* unsure) {
+    Vec<char> tok = {};
+    bool in_tok = false, ok = true;
+    char quote = 0;
+    for (u32 i = 0; i <= n && ok; i++) {
+        const char c = i < n ? s[i] : '\n';
+        if (i == n && quote) {
+            *unsure = true;
+            ok = false;
+        } else if (c == '\\' && i + 1 < n) {
+            in_tok = true;
+            ok = vec_push(&tok, s[++i]);
+        } else if (quote) {
+            if (c == quote) quote = 0;
+            else ok = vec_push(&tok, c);
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            in_tok = true;
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!in_tok) continue;
+            if (!tok.count) {
+                *unsure = true;
+                ok = false;
+            } else if (out->count >= max_args) {
+                *limit_hit = true;
+                ok = false;
+            } else {
+                ok = push_owned(out, dup_n(tok.data, tok.count));
+            }
+            tok.count = 0;
+            in_tok = false;
+        } else {
+            if (c == '\v' || c == '\f') *unsure = true;
+            in_tok = true;
+            ok = !*unsure && vec_push(&tok, c);
+        }
+    }
+    vec_free(&tok);
+    return ok;
+}
+
+// UTF-16 LE code units -> malloc'd UTF-8. False when a surrogate stands alone; null *out = out of memory.
+bool utf8_from_utf16le(const char* raw, u32 units, char** out, u32* len) {
+    *out = (char*)malloc((size_t)units * 3 + 1);
+    if (!*out) return true;
+    u8* o = (u8*)*out;
+    auto unit = [&](u32 k) { return (u32)(u8)raw[2 * (size_t)k] | (u32)(u8)raw[2 * (size_t)k + 1] << 8; };
+    for (u32 k = 0; k < units; k++) {
+        u32 c = unit(k);
+        if (c >= 0xD800 && c < 0xE000) {
+            const u32 lo = c < 0xDC00 && k + 1 < units ? unit(k + 1) : 0;
+            if (lo < 0xDC00 || lo >= 0xE000) {
+                free(*out);
+                *out = nullptr;
+                return false;
+            }
+            c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+            k++;
+            *o++ = (u8)(0xF0 | c >> 18);
+            *o++ = (u8)(0x80 | (c >> 12 & 0x3F));
+            *o++ = (u8)(0x80 | (c >> 6 & 0x3F));
+            *o++ = (u8)(0x80 | (c & 0x3F));
+        } else if (c >= 0x800) {
+            *o++ = (u8)(0xE0 | c >> 12);
+            *o++ = (u8)(0x80 | (c >> 6 & 0x3F));
+            *o++ = (u8)(0x80 | (c & 0x3F));
+        } else if (c >= 0x80) {
+            *o++ = (u8)(0xC0 | c >> 6);
+            *o++ = (u8)(0x80 | (c & 0x3F));
+        } else {
+            *o++ = (u8)c;
+        }
+    }
+    *o = 0;
+    *len = (u32)(o - (u8*)*out);
+    return true;
+}
+
 bool resolve_rsp_path(const char* name, const char* cwd, char* path, u32 path_cap, char* canon, u32 canon_cap,
                       char* err, u32 cap) {
     if (!name || !*name) {
@@ -153,13 +234,17 @@ bool resolve_rsp_path(const char* name, const char* cwd, char* path, u32 path_ca
         set_err(err, cap, "refused response file path: %s", name);
         return false;
     }
+#ifdef _WIN32
     const bool absolute = is_sep(name[0]) || (name[0] && name[1] == ':');
+#else
+    const bool absolute = is_sep(name[0]);
+#endif
     int n;
     if (absolute || !cwd || !*cwd) {
         n = snprintf(path, path_cap, "%s", name);
     } else {
         const size_t cl = strlen(cwd);
-        n = snprintf(path, path_cap, "%s%s%s", cwd, is_sep(cwd[cl - 1]) ? "" : "\\", name);
+        n = snprintf(path, path_cap, "%s%s%s", cwd, is_sep(cwd[cl - 1]) ? "" : SB_SEP, name);
     }
     if (n < 0 || (u32)n >= path_cap) {
         set_err(err, cap, "response file path too long: %s", name);
@@ -169,23 +254,10 @@ bool resolve_rsp_path(const char* name, const char* cwd, char* path, u32 path_ca
         set_err(err, cap, "refused response file path: %s", path);
         return false;
     }
-    wchar_t w[PATH_CAP], full[PATH_CAP], longw[PATH_CAP];
-    if (!wide_from_utf8(w, ARRAY_COUNT(w), path)) {
-        set_err(err, cap, "invalid response file path: %s", path);
+    if (!path_long(path, canon, canon_cap) && !path_full(path, canon, canon_cap)) {
+        set_err(err, cap, "invalid or too long response file path: %s", path);
         return false;
     }
-    DWORD fn = GetFullPathNameW(w, ARRAY_COUNT(full), full, nullptr);
-    if (fn == 0 || fn >= ARRAY_COUNT(full)) {
-        set_err(err, cap, "response file path too long: %s", path);
-        return false;
-    }
-    DWORD ln = GetLongPathNameW(full, longw, ARRAY_COUNT(longw));
-    const wchar_t* use = (ln > 0 && ln < ARRAY_COUNT(longw)) ? longw : full;
-    if (!utf8_from_wide(canon, canon_cap, use)) {
-        set_err(err, cap, "response file path too long: %s", path);
-        return false;
-    }
-    path_normalize(canon);
     if (path_is_device(canon) || path_is_network(canon)) {
         set_err(err, cap, "refused response file path: %s", path);
         return false;
@@ -221,47 +293,18 @@ char* read_rsp(const char* path, u32* len, char* err, u32 cap) {
             if (!empty) set_err(err, cap, "out of memory");
             return empty;
         }
-        if (wn > 0x7FFFFFFFu) {
-            free(raw);
-            set_err(err, cap, "response file %s is too large", path);
-            return nullptr;
-        }
-        wchar_t* w = (wchar_t*)malloc((size_t)wn * sizeof(wchar_t));
-        if (!w) {
-            free(raw);
-            set_err(err, cap, "out of memory");
-            return nullptr;
-        }
-        memcpy(w, raw + 2, (size_t)wn * sizeof(wchar_t));
-        free(raw);
         for (u32 k = 0; k < wn; k++) {
-            if (w[k] == 0) {
-                free(w);
+            if (!raw[2 + 2 * (size_t)k] && !raw[3 + 2 * (size_t)k]) {
+                free(raw);
                 set_err(err, cap, "response file %s contains NUL", path);
                 return nullptr;
             }
         }
-        int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, (int)wn, nullptr, 0, nullptr, nullptr);
-        if (need <= 0) {
-            free(w);
-            set_err(err, cap, "response file %s is not valid UTF-16", path);
-            return nullptr;
-        }
-        char* u = (char*)malloc((size_t)need + 1);
-        if (!u) {
-            free(w);
-            set_err(err, cap, "out of memory");
-            return nullptr;
-        }
-        int got = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, (int)wn, u, need, nullptr, nullptr);
-        free(w);
-        if (got != need) {
-            free(u);
-            set_err(err, cap, "response file %s is not valid UTF-16", path);
-            return nullptr;
-        }
-        u[got] = 0;
-        *len = (u32)got;
+        char* u = nullptr;
+        const bool valid = utf8_from_utf16le(raw + 2, wn, &u, len);
+        free(raw);
+        if (!valid) set_err(err, cap, "response file %s is not valid UTF-16", path);
+        else if (!u) set_err(err, cap, "out of memory");
         return u;
     }
     if (flen >= 3 && (u8)raw[0] == 0xEF && (u8)raw[1] == 0xBB && (u8)raw[2] == 0xBF) {
@@ -302,7 +345,7 @@ bool expand_arg(Vec<char*>* out, const char* arg, const char* cwd, RspState* st,
     char path[PATH_CAP], canon[PATH_CAP];
     if (!resolve_rsp_path(arg + 1, cwd, path, sizeof(path), canon, sizeof(canon), err, cap)) return false;
     for (u32 k = 0; k < st->depth; k++) {
-        if (_stricmp(st->active[k], canon) == 0) {
+        if (path_same(st->active[k], canon)) {
             set_err(err, cap, "response file cycle: %s", path);
             return false;
         }
@@ -316,10 +359,12 @@ bool expand_arg(Vec<char*>* out, const char* arg, const char* cwd, RspState* st,
     char* text = read_rsp(path, &len, err, cap);
     if (!text) return false;
     Vec<char*> toks = {};
-    bool limit_hit = false;
-    bool ok = tokenize(text, len, &toks, RSP_MAX_ARGS, RSP_MAX_BYTES, &limit_hit);
+    bool limit_hit = false, unsure = false;
+    bool ok = st->gnu ? tokenize_gnu(text, len, &toks, RSP_MAX_ARGS, &limit_hit, &unsure)
+                      : tokenize(text, len, &toks, RSP_MAX_ARGS, RSP_MAX_BYTES, &limit_hit);
     free(text);
-    if (!ok) set_err(err, cap, "%s", limit_hit ? "response file expansion limit exceeded" : "out of memory");
+    if (!ok && unsure) set_err(err, cap, "response file %s has an empty argument or an open quote", path);
+    else if (!ok) set_err(err, cap, "%s", limit_hit ? "response file expansion limit exceeded" : "out of memory");
     if (ok) {
         str_copy(st->active[st->depth], sizeof(st->active[0]), canon);
         st->depth++;
@@ -377,15 +422,41 @@ bool is_sep_gnu(const char* o) {
     return false;
 }
 
-// File name part of a path (after the last separator or drive colon).
+// File name part of a path (after the last separator or, on Windows, the drive colon).
 const char* file_part(const char* path) {
     const char* f = path;
-    for (const char* s = path; *s; s++)
-        if (is_sep(*s) || (*s == ':' && s == path + 1)) f = s + 1;
+    for (const char* s = path; *s; s++) {
+#ifdef _WIN32
+        if (*s == ':' && s == path + 1) f = s + 1;
+#endif
+        if (is_sep(*s)) f = s + 1;
+    }
     return f;
 }
 
-u8 detect_flavor(const char* argv0) {
+#ifndef _WIN32
+
+// "clang", "clang++", "clang-cl", with a target in front ("x86_64-linux-gnu-") and / or a version behind ("-19").
+// *known = false for every other name: "gcc" isn't clang, and "cc" / "c++" can be either.
+u8 detect_flavor(const char* argv0, bool* known) {
+    const char* base = file_part(argv0 ? argv0 : "");
+    u32 len = (u32)strlen(base), v = len;
+    while (v && ((base[v - 1] >= '0' && base[v - 1] <= '9') || base[v - 1] == '.')) v--;
+    if (v && v < len && base[v - 1] == '-') len = v - 1;
+    auto ends = [&](const char* name) {
+        const u32 n = (u32)strlen(name);
+        return len >= n && memcmp(base + len - n, name, n) == 0 && (len == n || base[len - n - 1] == '-');
+    };
+    *known = true;
+    if (ends("clang-cl")) return CC_CL;
+    *known = ends("clang") || ends("clang++");
+    return CC_GNU;
+}
+
+#else
+
+u8 detect_flavor(const char* argv0, bool* known) {
+    *known = true;
     if (!argv0 || !*argv0) return CC_CL;
     const char* base = file_part(argv0);
     size_t len = strlen(base);
@@ -398,6 +469,8 @@ u8 detect_flavor(const char* argv0) {
         return CC_GNU;
     return CC_CL;
 }
+
+#endif
 
 bool is_wrapped(const char* s) { return (s[0] == '/' || s[0] == '-') && strncmp(s + 1, "clang:", 6) == 0; }
 
@@ -542,6 +615,9 @@ bool is_disallowed_opt_gnu(const char* o) {
         "emit-ast",
         "emit-llvm",
         "-analyze",
+#ifndef _WIN32
+        "-rsp-quoting",         // response files are read above by the default rules
+#endif
     };
     for (const char* b : bad)
         if (starts(o, b)) return true;
@@ -819,7 +895,7 @@ void finish_pch(Parse* p) {
     if (path_has_reserved_component(path) || path_is_device(path) || path_has_ctrl(path))
         return nc(p, "reserved PCH path: %s", path);
     if (!a->cacheable) return;
-    strcpy_s(a->pch_path, path);
+    str_copy(a->pch_path, sizeof(a->pch_path), path);
     a->pch = p->n_yu ? PCH_USE : PCH_CREATE;
     if (a->pch == PCH_CREATE) nc(p, "/Yc (PCH create)");
 }
@@ -882,9 +958,9 @@ void finish(Parse* p) {
         if (!*p->mf) return nc(p, "empty -MF");
         if (path_has_reserved_component(p->mf) || path_is_device(p->mf) || path_has_ctrl(p->mf))
             return nc(p, "reserved depfile path: %s", p->mf);
-        strcpy_s(a->depfile, p->mf);
+        str_copy(a->depfile, sizeof(a->depfile), p->mf);
         if (p->mt) {
-            strcpy_s(a->dep_target, p->mt);
+            str_copy(a->dep_target, sizeof(a->dep_target), p->mt);
             a->dep_quote = p->mq;
         }
     }
@@ -951,9 +1027,9 @@ void finish_gnu(Parse* p) {
         if (!*p->mf) return nc(p, "empty -MF");
         if (path_has_reserved_component(p->mf) || path_is_device(p->mf) || path_has_ctrl(p->mf))
             return nc(p, "reserved depfile path: %s", p->mf);
-        strcpy_s(a->depfile, p->mf);
+        str_copy(a->depfile, sizeof(a->depfile), p->mf);
         if (p->mt) {
-            strcpy_s(a->dep_target, p->mt);
+            str_copy(a->dep_target, sizeof(a->dep_target), p->mt);
             a->dep_quote = p->mq;
         }
     }
@@ -961,7 +1037,7 @@ void finish_gnu(Parse* p) {
     if (is_hdr) {
         if (p->n_yu > 0) return nc(p, "-x header with -include-pch");
         if (a->cacheable) {
-            strcpy_s(a->pch_path, a->obj);
+            str_copy(a->pch_path, sizeof(a->pch_path), a->obj);
             a->pch = PCH_CREATE;
             nc(p, "-x header (PCH create)");
         }
@@ -974,7 +1050,7 @@ void finish_gnu(Parse* p) {
         if (path_has_reserved_component(fp) || path_is_device(fp) || path_has_ctrl(fp))
             return nc(p, "reserved PCH path: %s", fp);
         if (a->cacheable) {
-            strcpy_s(a->pch_path, fp);
+            str_copy(a->pch_path, sizeof(a->pch_path), fp);
             a->pch = PCH_USE;
         }
     }
@@ -1001,6 +1077,21 @@ bool arg_joined(Vec<char>* cmd, Vec<char>* tmp, const char* a, const char* b, co
     return push_cmd_arg(cmd, tmp->data);
 }
 
+// <opt><root>\= for both spellings of the root's separators, the root's own first (Linux: there is only '/').
+bool push_prefix_maps(Vec<char>* cmdline, Vec<char>* tmp, const char* opt, const char* root) {
+#ifdef _WIN32
+    const bool fwd = strchr(root, '/') != nullptr && strchr(root, '\\') == nullptr;
+    char other[PATH_CAP];
+    str_copy(other, sizeof(other), root);
+    for (char* p = other; *p; p++)
+        if (*p == (fwd ? '/' : '\\')) *p = fwd ? '\\' : '/';
+    return arg_joined(cmdline, tmp, opt, root, fwd ? "/=" : "\\=") &&
+           arg_joined(cmdline, tmp, opt, other, fwd ? "\\=" : "/=");
+#else
+    return arg_joined(cmdline, tmp, opt, root, "/=");
+#endif
+}
+
 }   // namespace
 
 bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, char* err, u32 cap) {
@@ -1011,7 +1102,12 @@ bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, cha
         snprintf(a->why, sizeof(a->why), "no compiler");
         return true;
     }
+    bool known_compiler;
+    a->flavor = detect_flavor(argv[0], &known_compiler);
     RspState st = {};
+#ifndef _WIN32
+    st.gnu = a->flavor == CC_GNU;
+#endif
     const u32 a0_len = (u32)strlen(argv[0]);
     bool ok = push_owned(&a->argv, dup_n(argv[0], a0_len));
     if (!ok) set_err(err, cap, "out of memory");
@@ -1028,12 +1124,12 @@ bool cc_parse(CcArgs* a, int argc, const char* const* argv, const char* cwd, cha
     a->skip.count = a->argv.count;
     memset(a->skip.data, 0, a->skip.count);
 
-    a->flavor = detect_flavor(argv[0]);
     a->cacheable = true;
     Parse p = {};
     p.a = a;
     p.src = -1;
     p.src_x = p.cur_x = p.force = NO_LANG;
+    if (!known_compiler) nc(&p, "not clang: %.100s", file_part(argv[0]));
     bool inputs_only = false;
     const u32 n = a->argv.count;
     if (a->flavor == CC_GNU) {
@@ -1116,7 +1212,8 @@ struct PathOpt {
     bool takes_sep;
 };
 
-static bool match_path_option(u8 flavor, const char* s, u32 len, bool* next_is_path) {
+// *value_off = where the value starts in s (the length of the option's name).
+static bool match_path_option(u8 flavor, const char* s, u32 len, bool* next_is_path, u32* value_off) {
     static const PathOpt OPTS_CL[] = {
         {"/external:I", true},     {"-external:I", true},
         {"-clang:-isystem", true}, {"/clang:-isystem", true},
@@ -1141,6 +1238,7 @@ static bool match_path_option(u8 flavor, const char* s, u32 len, bool* next_is_p
         const u32 n = (u32)strlen(o.prefix);
         if (strncmp(s, o.prefix, n) == 0) {
             *next_is_path = o.takes_sep && n == len;
+            *value_off = n;
             return true;
         }
     }
@@ -1157,7 +1255,8 @@ void cc_hash_args(const CcArgs* a, const char* root, Hasher* h) {
         const char* s = a->argv.data[i];
         const u32 len = (u32)strlen(s);
         bool next_is_path = false;
-        const bool opt_is_path = !value_is_path && match_path_option(a->flavor, s, len, &next_is_path);
+        u32 off = 0;
+        const bool opt_is_path = !value_is_path && match_path_option(a->flavor, s, len, &next_is_path, &off);
         const bool is_path = value_is_path || opt_is_path;
         value_is_path = next_is_path;
         if ((i < a->skip.count && a->skip.data[i]) || (i32)i == a->src_index || (i32)i == sep) continue;
@@ -1166,8 +1265,9 @@ void cc_hash_args(const CcArgs* a, const char* root, Hasher* h) {
             continue;
         }
         buf.count = 0;
-        if (!text_replace_path(&buf, s, len, root, ROOT_TOKEN) || !buf.data) {
-            h->ok = false;      // out of memory: the key becomes all-zero (never valid)
+        // The name apart: on Linux "-I/wt" would look like a path "I/wt" that only ends in the root's name.
+        if (!vec_append(&buf, s, off) || !text_replace_path(&buf, s + off, len - off, root, ROOT_TOKEN) || !buf.data) {
+            h->ok = false;      // out of memory, or (Linux) ROOT_TOKEN in it: the key becomes all-zero (never valid)
             break;
         }
         hasher_str_n(h, buf.data, buf.count);
@@ -1208,23 +1308,7 @@ void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
                     u32 rl = (u32)strlen(root);
                     while (rl > 0 && is_sep(root[rl - 1])) root[--rl] = 0;
                     if (rl > 0) {
-                        const bool has_bs = strchr(root, '\\') != nullptr;
-                        const bool has_fs = strchr(root, '/') != nullptr;
-                        if (has_fs && !has_bs) {
-                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root, "/=");
-                            char root_bs[PATH_CAP];
-                            str_copy(root_bs, sizeof(root_bs), root);
-                            for (u32 k = 0; k < rl; k++)
-                                if (root_bs[k] == '/') root_bs[k] = '\\';
-                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root_bs, "\\=");
-                        } else {
-                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root, "\\=");
-                            char root_fwd[PATH_CAP];
-                            str_copy(root_fwd, sizeof(root_fwd), root);
-                            for (u32 k = 0; k < rl; k++)
-                                if (root_fwd[k] == '\\') root_fwd[k] = '/';
-                            ok = ok && arg_joined(cmdline, &tmp, "-ffile-prefix-map=", root_fwd, "/=");
-                        }
+                        ok = ok && push_prefix_maps(cmdline, &tmp, "-ffile-prefix-map=", root);
                         ok = ok && push_cmd_arg(cmdline, "-fdebug-compilation-dir=.") &&
                              push_cmd_arg(cmdline, "-gno-record-gcc-switches");
                     }
@@ -1244,23 +1328,7 @@ void cc_run_cmdline(const CcArgs* a, const RunSpec* rs, Vec<char>* cmdline) {
                     while (rl > 0 && is_sep(root[rl - 1])) root[--rl] = 0;
                     if (rl > 0) {
                         ok = push_cmd_arg(cmdline, "/Brepro");
-                        const bool has_bs = strchr(root, '\\') != nullptr;
-                        const bool has_fs = strchr(root, '/') != nullptr;
-                        if (has_fs && !has_bs) {
-                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "/=");
-                            char root_bs[PATH_CAP];
-                            str_copy(root_bs, sizeof(root_bs), root);
-                            for (u32 k = 0; k < rl; k++)
-                                if (root_bs[k] == '/') root_bs[k] = '\\';
-                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_bs, "\\=");
-                        } else {
-                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root, "\\=");
-                            char root_fwd[PATH_CAP];
-                            str_copy(root_fwd, sizeof(root_fwd), root);
-                            for (u32 k = 0; k < rl; k++)
-                                if (root_fwd[k] == '\\') root_fwd[k] = '/';
-                            ok = ok && arg_joined(cmdline, &tmp, "-clang:-ffile-prefix-map=", root_fwd, "/=");
-                        }
+                        ok = ok && push_prefix_maps(cmdline, &tmp, "-clang:-ffile-prefix-map=", root);
                         ok = ok && push_cmd_arg(cmdline, "-clang:-gno-codeview-command-line") &&
                              push_cmd_arg(cmdline, "-clang:-fdebug-compilation-dir=.");
                     }
