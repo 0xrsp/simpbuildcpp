@@ -16,6 +16,13 @@ constexpr bool HOST_LINUX = false;
 constexpr bool HOST_LINUX = true;
 #endif
 
+#define NDK_BIN "toolchains" SB_SEP "llvm" SB_SEP "prebuilt" SB_SEP
+#ifdef _WIN32
+#define NDK_CLANG NDK_BIN "windows-x86_64" SB_SEP "bin" SB_SEP "clang.exe"
+#else
+#define NDK_CLANG NDK_BIN "linux-x86_64" SB_SEP "bin" SB_SEP "clang"
+#endif
+
 static const char BUILD_USAGE[] =
     "usage: simpbuild build [options] [targets...]\n"
     "\n"
@@ -24,7 +31,7 @@ static const char BUILD_USAGE[] =
     "  -B <build dir>     default <source root>" SB_SEP "build" SB_SEP "sb-[<target>-]<config>\n"
     "  -c <config>        debug (default), release or a manifest config\n"
     "  -t, --target <t>   target (default: this machine's; e.g. linux-x64, linux-x64-musl,\n"
-    "                     linux-arm64, x86_64-linux-gnu)\n"
+    "                     linux-arm64, x86_64-linux-gnu, android-arm64, android-x64)\n"
     "  --sysroot <dir>    Linux sysroot directory (or env SIMPBUILD_SYSROOT)\n"
     "  -j <N>             parallel commands (default: job slots)\n"
     "  -k                 keep going after failures\n"
@@ -152,7 +159,8 @@ int cmd_build(int argc, char** argv) {
         vec_free(&names);
         return 1;
     }
-    if (!sysroot && wants_linux && env_get("SIMPBUILD_SYSROOT", env_sysroot, sizeof(env_sysroot)) && env_sysroot[0])
+    const bool wants_android = target && manifest_target_is_android(target);     // its NDK has the sysroot
+    if (!sysroot && wants_linux && !wants_android && env_get("SIMPBUILD_SYSROOT", env_sysroot, sizeof(env_sysroot)) && env_sysroot[0])
         sysroot = env_sysroot;
     path_absolute(file, cwd, file_abs, sizeof(file_abs));
     if (src) path_absolute(src, cwd, src_abs, sizeof(src_abs));
@@ -176,7 +184,20 @@ int cmd_build(int argc, char** argv) {
             return 1;
         }
     }
-    if (wants_linux) {
+    if (wants_android) {
+        char ndk[PATH_CAP], ndk_abs[PATH_CAP] = "";
+        if (!env_get("ANDROID_NDK_HOME", ndk, sizeof(ndk)) || !ndk[0]) {
+            err_printf("simpbuild: building for Android needs ANDROID_NDK_HOME, the folder of the Android NDK\n");
+            vec_free(&names);
+            return 1;
+        }
+        path_absolute(ndk, cwd, ndk_abs, sizeof(ndk_abs));
+        if (!ndk_abs[0] || !path_join(clang, sizeof(clang), ndk_abs, NDK_CLANG) || !path_is_file(clang)) {
+            err_printf("simpbuild: ANDROID_NDK_HOME (%s) has no " NDK_CLANG "\n", ndk);
+            vec_free(&names);
+            return 1;
+        }
+    } else if (wants_linux) {
         if (!find_program("clang", clang, sizeof(clang))) {
             err_printf("simpbuild: clang not found on PATH\n");
             vec_free(&names);

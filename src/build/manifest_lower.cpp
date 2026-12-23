@@ -258,7 +258,8 @@ static void compile_flags(Lower* L, u32 ti, const CompileReqs* r, u8 lang, u8 ki
             argf(c, "-std=c%u", m->cstd);
         else
             argf(c, "-std=c++%u", m->cxxstd);
-        if (m->targets.data[ti].kind == TK_DLL) arg(c, "-fPIC");
+        // On Android an app is a shared library, and the static libraries go into it.
+        if (m->targets.data[ti].kind == TK_DLL || !strcmp(m->target_os, "android")) arg(c, "-fPIC");
         if (cfg)
             for (u32 i = 0; i < cfg->cflags.count; i++) arg(c, cfg->cflags.data[i].s);
         for (u32 i = 0; i < r->cflags.count; i++) arg(c, r->cflags.data[i]);

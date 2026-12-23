@@ -208,7 +208,7 @@ simpbuild build [-f <manifest>] [-S <source root>] [-B <build dir>] [-c debug|re
   project, e.g. `projects/sane-win-term.sb -S K:\source\sane-win-term`). `-B` default `<source>\build\sb-<config>`
   for this machine's own target, or `<source>\build\sb-<target>-<config>` when cross-compiling.
 - `-t` / `--target`: target platform (default: the host's, `windows-x64` on Windows; Linux aliases `linux`, `linux-x64`, `linux-x64-musl`,
-  `linux-arm64`, `linux-arm64-musl`, or any `*-linux-*` LLVM triple). `--sysroot` (or env `SIMPBUILD_SYSROOT`):
+  `linux-arm64`, `linux-arm64-musl`, or any `*-linux-*` LLVM triple; `android-arm64`, `android-x64`, see 10.3). `--sysroot` (or env `SIMPBUILD_SYSROOT`):
   Linux sysroot directory passed as `--sysroot=<dir>` to `clang` / `clang++`.
 - `-j` default `slots_count()` (max(1, logical cores − 2) unless `SIMPBUILD_JOBS` is set). `-k` keep going after failures.
 - `--no-cache`: compile edges run clang-cl directly (still through `simpbuild run` for slots) — for benchmarks.
@@ -229,7 +229,7 @@ Blank and comment lines don't end a block.
 
 `$(...)` is expanded in every token (paths come out with forward slashes): `$(root)` source root, `$(build)` build
 dir, `$(config)`, `$(dir)` directory of the manifest file holding the token (for a variable: holding its `set` /
-`default`), `$(target)` resolved LLVM target triple, `$(os)` (`windows` / `linux`), `$(arch)` (`x64` / `arm64` / ...),
+`default`), `$(target)` resolved LLVM target triple, `$(os)` (`windows` / `linux` / `android`), `$(arch)` (`x64` / `arm64` / ...),
 `$(sysroot)` sysroot directory (or empty), `$(out:<target>)` output file of a target (exe / lib / dll path, a command's first `out`), `$(var)` a
 variable, `$$` a `$`. A whole unquoted `$(var)` token gives one value per value of the variable; inside a longer token
 the values are joined with spaces. Expansion happens after every manifest is read, so the last `set` of a name wins
@@ -237,7 +237,7 @@ everywhere, falling back to the last `default` when no `set` exists (`import` an
 read: variables set so far, no `$(out:...)`).
 
 Conditional prefix: `when <cond>` (optional `!` negation; matches `windows`, `linux`, `x64`, `arm64`, `msvc`, `gnu`,
-`musl`, target aliases like `linux-x64`, or the full triple) may prefix any top-level statement (including a block,
+`musl`, `android`, `bionic`, target aliases like `linux-x64`, or the full triple) may prefix any top-level statement (including a block,
 skipping its body when inactive) or any property line inside a block (`when <cond> [public] <prop> ...`).
 
 Top-level statements:
@@ -356,6 +356,14 @@ are equal, debug and release):
     `-o`, `-x`, `-isystem`, `-include-pch`, `--target`, `--sysroot`, `-stdlib`, `--gcc-toolchain`, fingerprints the
     target-specific `-###` include search dirs, and emits `-ffile-prefix-map` + `-fdebug-compilation-dir=.` +
     `-gno-record-gcc-switches` for byte-identical ELF `.o` files across worktrees.
+- Android (`-t android-arm64` / `android-x64`): as for Linux, except
+  - The compiler, lld, `llvm-ar` and the sysroot are the NDK's, from `ANDROID_NDK_HOME`; `SIMPBUILD_SYSROOT` isn't used.
+  - The triple ends in the lowest API level the program runs on: 28 (Android 9), or any other written out, as in
+    `-t aarch64-linux-android33`. `when android-arm64` is true for every level. 32-bit Android isn't supported.
+  - `$(os)` is `android`, and **`when linux` is false**: Bionic has no `libpthread` or `librt`, and a phone has no X11.
+  - Everything is compiled with `-fPIC`: an app is a `dll`, and the static libraries go into it.
+  - `clang++` links `libc++_shared.so`, which an app would have to ship. Code without the C++ library says
+    `ldflags -nostdlib++`.
 - Not reproduced from CMake (no effect): `/Fd` (clang-cl ignores it), `/version:0.0` (the default), `/implib:` on
   exes (nothing exported), rc preprocessing depfiles (`rcdeps` instead). Added: `/PDBSOURCEPATH` (§3).
 

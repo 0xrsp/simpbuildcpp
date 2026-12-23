@@ -121,11 +121,11 @@ struct Mf {
     char tools[PATH_CAP];       // directory of clang-cl / clang
     char target_slug[128];      // target option as normalized (used in default build dir: sb-<slug>-<config>)
     char target_triple[128];    // resolved LLVM triple ("x86_64-pc-windows-msvc", "x86_64-linux-gnu", ...)
-    char target_os[32];         // "windows" or "linux"
+    char target_os[32];         // "windows", "linux" or "android"
     char target_arch[32];       // "x64", "arm64", ...
-    char target_abi[32];        // "msvc", "gnu", "musl", ...
+    char target_abi[32];        // "msvc", "gnu", "musl", "bionic", ...
     char sysroot[PATH_CAP];     // normalized absolute sysroot dir ("" = none)
-    bool target_is_linux;
+    bool target_is_linux;       // built with the GNU driver into ELF: Linux and Android
     Vec<MFile> files;
     Vec<MLine> lines;
     Vec<MTok> toks;
@@ -150,6 +150,9 @@ constexpr char HOST_TARGET[] = "linux-arm64";
 #else
 constexpr char HOST_TARGET[] = "linux-x64";
 #endif
+
+// The API level of android-arm64 and android-x64: Android 9, the first whose Bionic has getrandom.
+constexpr char ANDROID_API[] = "28";
 
 // ---- helpers (manifest_parse.cpp) --------------------------------------------------------------------------------
 bool mf_valid_name(const char* s);

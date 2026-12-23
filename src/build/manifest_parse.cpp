@@ -266,6 +266,25 @@ static bool resolve_target_fields(const char* raw, char* slug, u32 scap, char* t
         *is_linux = true;
         return true;
     }
+    // Android: Bionic, not glibc, so it is a system of its own and `when linux` leaves it out. Clang reads the lowest API
+    // level the program runs on from the end of the triple; without one it is ANDROID_API.
+    const char* android = strstr(low, "-linux-android");
+    if (!strcmp(low, "android-arm64") || !strcmp(low, "android-x64") || (android && android > low)) {
+        const bool arm64 = !strcmp(low, "android-arm64") || str_starts_with(low, "aarch64-");
+        const bool x64 = !strcmp(low, "android-x64") || str_starts_with(low, "x86_64-");
+        const char* level = android ? android + 14 : "";
+        if (!arm64 && !x64) return false;
+        for (const char* s = level; *s; s++)
+            if (*s < '0' || *s > '9') return false;
+        if (*level == '0' || strlen(level) > 3) return false;
+        str_copy(slug, scap, low);
+        snprintf(triple, tcap, "%s-linux-android%s", arm64 ? "aarch64" : "x86_64", *level ? level : ANDROID_API);
+        str_copy(os, ocap, "android");
+        str_copy(arch, acap, arm64 ? "arm64" : "x64");
+        str_copy(abi, abicap, "bionic");
+        *is_linux = true;
+        return true;
+    }
     const char* lin = strstr(low, "-linux");
     if (lin && lin > low && (lin[6] == 0 || lin[6] == '-')) {
         const char* dash = strchr(low, '-');
@@ -291,13 +310,21 @@ static bool resolve_target_fields(const char* raw, char* slug, u32 scap, char* t
     return false;
 }
 
+bool manifest_target_is_android(const char* target) {
+    char slug[128], triple[128], os[32], arch[32], abi[32];
+    bool is_linux = false;
+    return resolve_target_fields(target, slug, sizeof(slug), triple, sizeof(triple), os, sizeof(os), arch, sizeof(arch),
+                                 abi, sizeof(abi), &is_linux) &&
+           !strcmp(os, "android");
+}
+
 bool mf_init_target(Mf* m, const char* raw_target) {
     if (!resolve_target_fields(raw_target, m->target_slug, sizeof(m->target_slug), m->target_triple,
                                sizeof(m->target_triple), m->target_os, sizeof(m->target_os), m->target_arch,
                                sizeof(m->target_arch), m->target_abi, sizeof(m->target_abi), &m->target_is_linux)) {
         return mf_fail_plain(m,
                              "unsupported target '%s' (expected windows-x64, linux-x64, linux-x64-musl, linux-arm64, "
-                             "linux-arm64-musl, or a *-linux-* triple)",
+                             "linux-arm64-musl, android-arm64, android-x64, or a *-linux-* triple)",
                              raw_target ? raw_target : "");
     }
     return true;
@@ -339,7 +366,10 @@ bool mf_eval_when(const Mf* m, const char* cond, bool* valid) {
         bool is_lin = false;
         if (resolve_target_fields(low, sl, sizeof(sl), tr, sizeof(tr), os, sizeof(os), ar, sizeof(ar), ab, sizeof(ab),
                                   &is_lin)) {
-            match = !strcmp(tr, m->target_triple);
+            // android-arm64 names every API level; a triple with a level names that one.
+            const u32 n = (u32)strlen(low);
+            const bool any_level = !strcmp(os, "android") && !(low[n - 1] >= '0' && low[n - 1] <= '9' && strstr(low, "-linux-"));
+            match = any_level ? !strcmp(os, m->target_os) && !strcmp(ar, m->target_arch) : !strcmp(tr, m->target_triple);
         }
     }
     return neg ? !match : match;

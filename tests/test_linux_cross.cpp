@@ -406,6 +406,76 @@ TEST(test_linux_manifest_rc_rejected, "manifest: unguarded .rc fails on Linux ta
     graph_free(&g);
 }
 
+TEST(test_android_manifest_lowering, "manifest: Android targets, `when`, API level, -fPIC") {
+    char d[CAP], mf[CAP], err[1024];
+    mk_temp_long("mf-android", d, sizeof(d));
+    put_file(d, "a.cpp", "int a() { return 1; }\n");
+    put_file(d, "simpbuild.sb",
+             "lib core\n"
+             "    src a.cpp\n"
+             "    defines OS_NAME=$(os) ARCH_NAME=$(arch)\n"
+             "    when android defines ON_ANDROID\n"
+             "    when linux defines ON_LINUX\n"
+             "    when windows defines ON_WINDOWS\n"
+             "    when gnu defines ON_GNU\n"
+             "    when android-arm64 defines ANY_ARM64\n"
+             "    when android-x64 defines ANY_X64\n"
+             "    when aarch64-linux-android33 defines ONLY_33\n"
+             "    when linux-arm64 defines LINUX_ARM64\n"
+             "dll app\n"
+             "    src a.cpp\n"
+             "    use core\n");
+    snprintf(mf, sizeof(mf), "%s" SB_SEP "simpbuild.sb", d);
+    const struct { const char *target, *triple, *arch; bool arm64, only33; } T[] = {
+        {"android-arm64", "aarch64-linux-android28", "arm64", true, false},
+        {"aarch64-linux-android", "aarch64-linux-android28", "arm64", true, false},
+        {"aarch64-linux-android33", "aarch64-linux-android33", "arm64", true, true},
+        {"android-x64", "x86_64-linux-android28", "x64", false, false},
+    };
+    for (const auto& t : T) {
+        Graph g;
+        graph_init(&g);
+        ManifestOpts mo = {mf, d, nullptr, "debug", np(FAKE_CLANG), t.target, nullptr};
+        err[0] = 0;
+        CHECKF(manifest_load(&mo, &g, err, sizeof(err)), "%s: %s", t.target, err);
+        char want[CAP], flag[96];
+        snprintf(want, sizeof(want), SB_SEP "build" SB_SEP "sb-%s-debug", t.target);
+        CHECKF(strstr(g.build_dir, want) != nullptr, "%s", g.build_dir);
+        const Edge* e = find_edge(&g, "LIB libcore.a");
+        CHECK(e != nullptr);
+        const Edge* c = nullptr;
+        for (u32 i = 0; i < g.edges.count; i++)
+            if (g.edges.data[i].kind == EDGE_CC && edge_has(&g.edges.data[i], "OS_NAME")) c = &g.edges.data[i];
+        CHECK(c != nullptr);
+        snprintf(flag, sizeof(flag), "--target=%s ", t.triple);
+        CHECKF(edge_has(c, flag), "%s", t.target);
+        CHECK(edge_has(c, "-fPIC"));                        // a static library, but it goes into the .so
+        CHECK(edge_has(c, "-DOS_NAME=android"));
+        snprintf(flag, sizeof(flag), "-DARCH_NAME=%s ", t.arch);
+        CHECK(edge_has(c, flag));
+        CHECK(edge_has(c, "-DON_ANDROID"));
+        CHECK(!edge_has(c, "-DON_LINUX") && !edge_has(c, "-DON_WINDOWS") && !edge_has(c, "-DON_GNU"));
+        CHECK(!edge_has(c, "-DLINUX_ARM64"));
+        CHECK(edge_has(c, "-DANY_ARM64") == t.arm64);
+        CHECK(edge_has(c, "-DANY_X64") == !t.arm64);
+        CHECK(edge_has(c, "-DONLY_33") == t.only33);
+        const Edge* l = find_edge(&g, "LINK libapp.so");
+        CHECK(l != nullptr && edge_has(l, "-shared"));
+        CHECK(manifest_target_is_android(t.target));
+        graph_free(&g);
+    }
+    const char* const BAD[] = {"armv7a-linux-androideabi28", "aarch64-linux-androidx", "aarch64-linux-android0", "android"};
+    for (const char* bad : BAD) {
+        Graph g;
+        graph_init(&g);
+        ManifestOpts mo = {mf, d, nullptr, "debug", np(FAKE_CLANG), bad, nullptr};
+        CHECKF(!manifest_load(&mo, &g, err, sizeof(err)), "%s", bad);
+        CHECK(!manifest_target_is_android(bad));
+        graph_free(&g);
+    }
+    CHECK(!manifest_target_is_android(nullptr) && !manifest_target_is_android("linux-x64"));
+}
+
 // ---- end-to-end real ELF cross-compilation, PCH, and cross-worktree cache sharing ----------------------------------
 
 TEST(test_linux_e2e_elf_and_cache, "e2e: real Linux ELF build, PCH, byte-identical cross-worktree cache hits") {
@@ -558,4 +628,49 @@ TEST(test_linux_e2e_elf_and_cache, "e2e: real Linux ELF build, PCH, byte-identic
     CHECK(store_stats(&st, &s4));
     CHECKF(s4.count[EV_HIT] == 5 && s4.count[EV_MISS] == 5, "cc hit stats: hits=%llu misses=%llu",
            (unsigned long long)s4.count[EV_HIT], (unsigned long long)s4.count[EV_MISS]);
+}
+
+TEST(test_android_e2e, "e2e: a real Android library from the NDK, for both architectures (with ANDROID_NDK_HOME)") {
+    char ndk[CAP];
+    if (!env_get("ANDROID_NDK_HOME", ndk, sizeof(ndk)) || !ndk[0]) return;
+    EnvKeep k1("SIMPBUILD_DIR"), k2("SIMPBUILD_SLOT_NAME"), k3("ANDROID_NDK_HOME"), k4("SIMPBUILD_SYSROOT");
+    char d[CAP], cache[CAP], out[CAP], slot[64];
+    mk_temp_long("e2e-android", d, sizeof(d));
+    snprintf(cache, sizeof(cache), "%s" SB_SEP "cache", d);
+    snprintf(slot, sizeof(slot), "sband-%u", test_pid());
+    env_set("SIMPBUILD_DIR", cache);
+    env_set("SIMPBUILD_SLOT_NAME", slot);
+    env_set("SIMPBUILD_SYSROOT", d);                        // a Linux one: must not reach the NDK's clang
+    put_file(d, "lib.cpp", "#include <android/log.h>\nint shared = 3;\nint twice() { return shared * 2; }\n"
+                           "void say() { __android_log_print(4, \"t\", \"%d\", twice()); }\n");
+    put_file(d, "app.cpp", "void say();\nextern \"C\" void entry() { say(); }\n");
+    put_file(d, "simpbuild.sb", "lib core\n    src lib.cpp\ndll app\n    src app.cpp\n    use core\n    syslibs log\n"
+                                "    ldflags -nostdlib++ -Wl,-z,defs\n");
+    auto run = [&](const char* args) -> i32 {
+        Vec<char> cmd = {};
+        cmdline_arg(&cmd, SB_EXE);
+        vec_append_str(&cmd, " ");
+        vec_append_str(&cmd, args);
+        RunResult rr = {};
+        char err[512] = "";
+        const bool started = run_capture(cmd.data, d, &rr, err, sizeof(err));
+        vec_free(&cmd);
+        CHECKF(started, "spawn failed: %s", err);
+        const i32 ec = rr.exit_code;
+        if (ec && rr.output.count) printf("%s\n", rr.output.data);
+        run_result_free(&rr);
+        return ec;
+    };
+    const struct { const char* target; u8 machine; } T[] = {{"android-arm64", 183}, {"android-x64", 62}};
+    for (const auto& t : T) {
+        char args[128];
+        snprintf(args, sizeof(args), "build -t %s", t.target);
+        CHECK(run(args) == 0);
+        snprintf(out, sizeof(out), "%s" SB_SEP "build" SB_SEP "sb-%s-debug" SB_SEP "libapp.so", d, t.target);
+        u8 head[20] = {};
+        CHECKF(file_read_head(out, (char*)head, sizeof(head)) >= 19, "%s", out);
+        CHECK(!memcmp(head, "\x7f" "ELF", 4) && head[16] == 3 && head[18] == t.machine);       // ET_DYN
+    }
+    env_set("ANDROID_NDK_HOME", nullptr);
+    CHECK(run("build -t android-x64") != 0);
 }
