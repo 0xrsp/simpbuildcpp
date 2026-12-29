@@ -19,6 +19,8 @@ constexpr bool HOST_LINUX = true;
 #define NDK_BIN "toolchains" SB_SEP "llvm" SB_SEP "prebuilt" SB_SEP
 #ifdef _WIN32
 #define NDK_CLANG NDK_BIN "windows-x86_64" SB_SEP "bin" SB_SEP "clang.exe"
+#elif defined(__APPLE__)
+#define NDK_CLANG NDK_BIN "darwin-x86_64" SB_SEP "bin" SB_SEP "clang"          // for both of Apple's processors
 #else
 #define NDK_CLANG NDK_BIN "linux-x86_64" SB_SEP "bin" SB_SEP "clang"
 #endif
@@ -31,8 +33,9 @@ static const char BUILD_USAGE[] =
     "  -B <build dir>     default <source root>" SB_SEP "build" SB_SEP "sb-[<target>-]<config>\n"
     "  -c <config>        debug (default), release or a manifest config\n"
     "  -t, --target <t>   target (default: this machine's; e.g. linux-x64, linux-x64-musl,\n"
-    "                     linux-arm64, x86_64-linux-gnu, android-arm64, android-x64)\n"
-    "  --sysroot <dir>    Linux sysroot directory (or env SIMPBUILD_SYSROOT)\n"
+    "                     linux-arm64, x86_64-linux-gnu, android-arm64, android-x64,\n"
+    "                     macos-arm64, macos-x64)\n"
+    "  --sysroot <dir>    Linux sysroot directory, or macOS SDK (or env SIMPBUILD_SYSROOT)\n"
     "  -j <N>             parallel commands (default: job slots)\n"
     "  -k                 keep going after failures\n"
     "  -v                 print command lines\n"

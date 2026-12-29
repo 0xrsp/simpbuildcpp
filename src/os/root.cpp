@@ -1,6 +1,7 @@
 // Paths and the worktree root: cwd_get, path_full, path_long, path_absolute, path_dep, exe_path, root_detect.
 #include "os/os.h"
 #include "os/internal.h"
+#include "zc/posix.h"
 #include "zc/str.h"
 #include <stdio.h>
 #ifdef _WIN32
@@ -186,11 +187,7 @@ void path_dep(const char* path, const char* base, char* out, u32 cap, bool* thro
     if (!realpath(raw, real) || str_copy(out, cap, real) != strlen(real)) out[0] = 0;
 }
 
-bool exe_path(char* out, u32 cap) {
-    const ssize_t n = cap ? readlink("/proc/self/exe", out, cap - 1) : 0;
-    if (cap) out[n > 0 && (u32)n < cap - 1 ? n : 0] = 0;
-    return cap && out[0] == '/';
-}
+bool exe_path(char* out, u32 cap) { return posix_exe_path(out, cap); }
 
 // Length of the part of a normalized absolute path that is never stripped: "/".
 static u32 root_prefix_len(const char* p) { return p[0] == '/' ? 1 : 0; }

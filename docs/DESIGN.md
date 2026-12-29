@@ -364,6 +364,7 @@ are equal, debug and release):
   - Everything is compiled with `-fPIC`: an app is a `dll`, and the static libraries go into it.
   - `clang++` links `libc++_shared.so`, which an app would have to ship. Code without the C++ library says
     `ldflags -nostdlib++`.
+- macOS targets (`-t macos-arm64` / `macos-x64` / `arm64-apple-macos13.0`): §14.
 - Not reproduced from CMake (no effect): `/Fd` (clang-cl ignores it), `/version:0.0` (the default), `/implib:` on
   exes (nothing exported), rc preprocessing depfiles (`rcdeps` instead). Added: `/PDBSOURCEPATH` (§3).
 
@@ -479,7 +480,7 @@ release, warm clean rebuild):
 | `src/build` | manifests (`manifest.h`), the graph (`graph.h`), the executor (`exec.h`) |
 | `simpbuild.sb` | this project's own build (§10.6) |
 | `projects` | manifests of the migrated projects |
-| `tests` | unit tests (zc_test); `test_util.h` spells paths and shell lines for the system the tests run on, `test_linux_host.cpp` covers what only Linux does |
+| `tests` | unit tests (zc_test); `test_util.h` spells paths and shell lines for the system the tests run on, `test_linux_host.cpp` covers what Linux and macOS do, `test_macos.cpp` the macOS target |
 | `tools` | `bootstrap.sh` (§13), benchmarks |
 
 ## 12. Decisions
@@ -542,3 +543,39 @@ What only `simpbuild cc` has to know on Linux (unsure means passthrough, as ever
 `clang++` loop into `build/bootstrap/simpbuild`, which then builds the release from `simpbuild.sb`. `--check` builds
 that once more with itself and without the cache: both files are identical. It needs clang and what clang needs to link
 (the system's `ld`, the libstdc++ headers), nothing else.
+
+## 14. macOS
+
+Mostly §13: the POSIX halves of `src/os` serve both systems, and a macOS target is built with the GNU driver as a Linux one
+is (`target_is_linux` in the manifest code means that driver; `mf_for_macos` tells the two apart).
+
+**State (Dec 2026)**: written on Linux. Every source and test compiles and links for arm64 and x86_64 against macOS's libc
+headers, and the command lines and the cross-compiled objects are tested on every system. Nothing has run on a Mac yet: the
+first thing to do there is `tools/bootstrap.sh --check` and the tests.
+
+| | Linux | macOS |
+|---|---|---|
+| Default target | `linux-x64`, `linux-arm64` | `macos-arm64`, `macos-x64`: `arm64-apple-macos11.0`, `x86_64-apple-macos11.0` |
+| Oldest system a program runs on | - | the version at the end of the triple; another one: `-t arm64-apple-macos14.0` |
+| `when` | `linux` | `macos`, `macos-arm64`, `macos-x64` (any version); `!windows` is both systems |
+| Shared library | `lib<name>.so`, `-shared -Wl,-soname` | `lib<name>.dylib`, `-dynamiclib -Wl,-install_name,@rpath/...` |
+| Found beside the program | `-Wl,-rpath,$ORIGIN` | `-Wl,-rpath,@loader_path` |
+| Static library | `llvm-ar rcsD [--thin]` | on a Mac `libtool -static -D -filelist`; elsewhere `llvm-ar rcsD --format=darwin`. Never thin: Apple's linker can't read those |
+| `syslibs` | `m`, `libx.so`, a path | also `Cocoa.framework` (`-framework Cocoa`), `.dylib`, `.tbd` |
+| Headers and libraries | the system's, or `--sysroot` | `-isysroot <SDK>`: `--sysroot`, else `$SDKROOT`, else the SDK of the Xcode in use |
+| Linker | `ld.lld` if there, else clang's own choice | on a Mac Apple's; elsewhere `ld64.lld` if there |
+| Clones of objects | `FICLONE` | copied: APFS clones only into a file that doesn't exist yet |
+| Locks | zero bytes are ready to use | zero bytes are refused: set up at the first use (`sync.cpp`) |
+| Child processes | close-on-exec | also `POSIX_SPAWN_CLOEXEC_DEFAULT`: a pipe has no close-on-exec from the start there |
+
+- **`/usr/bin/clang` is a stand-in** that starts the compiler of the Xcode or Command Line Tools in use and stays the same
+  when those are updated. `src/os/xcode.cpp` finds that compiler the way `xcrun` does (`$DEVELOPER_DIR`, else
+  `/var/db/xcode_select_link`, else the usual places) without starting anything. `build` names it in its command lines;
+  `cc` leaves the command as given and puts the real compiler's path, size and time in the toolchain fingerprint. When
+  it can't tell which one that is (`$TOOLCHAINS` set, nothing installed) the compile runs uncached.
+- `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS` and `MACOSX_DEPLOYMENT_TARGET` count in the fingerprint.
+- **Upper and lower case**: a Mac's disk usually ignores it, simpbuild doesn't. The same file spelled two ways is two
+  files to the cache: a miss more, never a wrong object.
+- **Objective-C++**: a target's `src` may name `.mm` files (macOS targets only), compiled with `-x objective-c++` and without
+  the PCH. They always run uncached, as does everything with `-arch` in `simpbuild cc`: what the cache doesn't know, it
+  passes through.

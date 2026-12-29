@@ -285,6 +285,25 @@ static bool resolve_target_fields(const char* raw, char* slug, u32 scap, char* t
         *is_linux = true;
         return true;
     }
+    // macOS: clang reads the oldest version the program runs on from the end of the triple; without one, MACOS_MIN.
+    const char* apple = strstr(low, "-apple-macos");
+    if (!strcmp(low, "macos") || !strcmp(low, "macos-arm64") || !strcmp(low, "macos-x64") || apple) {
+        bool arm64 = !strcmp(low, "macos-arm64") || str_starts_with(low, "arm64-apple-") || str_starts_with(low, "aarch64-apple-");
+        const bool x64 = !strcmp(low, "macos-x64") || str_starts_with(low, "x86_64-apple-");
+        if (!strcmp(low, "macos")) arm64 = strcmp(HOST_TARGET, "macos-x64") != 0;
+        const char* version = apple ? apple + 12 : "";
+        if (*version == 'x') version++;                     // "macosx": its old name
+        for (const char* s = version; *s; s++)
+            if ((*s < '0' || *s > '9') && *s != '.') return false;
+        if (*version == '.' || (apple && !arm64 && !x64)) return false;
+        str_copy(slug, scap, low);
+        snprintf(triple, tcap, "%s-apple-macos%s", arm64 ? "arm64" : "x86_64", *version ? version : MACOS_MIN);
+        str_copy(os, ocap, "macos");
+        str_copy(arch, acap, arm64 ? "arm64" : "x64");
+        str_copy(abi, abicap, "");
+        *is_linux = true;
+        return true;
+    }
     const char* lin = strstr(low, "-linux");
     if (lin && lin > low && (lin[6] == 0 || lin[6] == '-')) {
         const char* dash = strchr(low, '-');
@@ -324,7 +343,8 @@ bool mf_init_target(Mf* m, const char* raw_target) {
                                sizeof(m->target_arch), m->target_abi, sizeof(m->target_abi), &m->target_is_linux)) {
         return mf_fail_plain(m,
                              "unsupported target '%s' (expected windows-x64, linux-x64, linux-x64-musl, linux-arm64, "
-                             "linux-arm64-musl, android-arm64, android-x64, or a *-linux-* triple)",
+                             "linux-arm64-musl, android-arm64, android-x64, macos-arm64, macos-x64, or a *-linux-* / "
+                             "*-apple-macos* triple)",
                              raw_target ? raw_target : "");
     }
     return true;
@@ -366,10 +386,11 @@ bool mf_eval_when(const Mf* m, const char* cond, bool* valid) {
         bool is_lin = false;
         if (resolve_target_fields(low, sl, sizeof(sl), tr, sizeof(tr), os, sizeof(os), ar, sizeof(ar), ab, sizeof(ab),
                                   &is_lin)) {
-            // android-arm64 names every API level; a triple with a level names that one.
+            // android-arm64 and macos-arm64 name every API level and version; a triple with one names that one.
             const u32 n = (u32)strlen(low);
-            const bool any_level = !strcmp(os, "android") && !(low[n - 1] >= '0' && low[n - 1] <= '9' && strstr(low, "-linux-"));
-            match = any_level ? !strcmp(os, m->target_os) && !strcmp(ar, m->target_arch) : !strcmp(tr, m->target_triple);
+            const bool triple = strstr(low, "-linux-") || strstr(low, "-apple-");
+            const bool any = (!strcmp(os, "android") && !(triple && low[n - 1] >= '0' && low[n - 1] <= '9')) || (!strcmp(os, "macos") && !triple);
+            match = any ? !strcmp(os, m->target_os) && !strcmp(ar, m->target_arch) : !strcmp(tr, m->target_triple);
         }
     }
     return neg ? !match : match;

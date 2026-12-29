@@ -64,7 +64,7 @@ struct Use {
     u32 line;                   // MLine (messages)
 };
 
-enum Lang : u8 { LANG_NONE, LANG_C, LANG_CXX, LANG_RC };
+enum Lang : u8 { LANG_NONE, LANG_C, LANG_CXX, LANG_RC, LANG_OBJCXX };
 
 struct Src {
     const char* path;           // absolute, normalized
@@ -121,11 +121,11 @@ struct Mf {
     char tools[PATH_CAP];       // directory of clang-cl / clang
     char target_slug[128];      // target option as normalized (used in default build dir: sb-<slug>-<config>)
     char target_triple[128];    // resolved LLVM triple ("x86_64-pc-windows-msvc", "x86_64-linux-gnu", ...)
-    char target_os[32];         // "windows", "linux" or "android"
+    char target_os[32];         // "windows", "linux", "android" or "macos"
     char target_arch[32];       // "x64", "arm64", ...
     char target_abi[32];        // "msvc", "gnu", "musl", "bionic", ...
     char sysroot[PATH_CAP];     // normalized absolute sysroot dir ("" = none)
-    bool target_is_linux;       // built with the GNU driver into ELF: Linux and Android
+    bool target_is_linux;       // built with the GNU driver: Linux and Android, and macOS (mf_for_macos)
     Vec<MFile> files;
     Vec<MLine> lines;
     Vec<MTok> toks;
@@ -145,6 +145,10 @@ struct Mf {
 // What a build without a target makes: programs for this machine. Its build dir has no target in its name.
 #ifdef _WIN32
 constexpr char HOST_TARGET[] = "windows-x64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+constexpr char HOST_TARGET[] = "macos-arm64";
+#elif defined(__APPLE__)
+constexpr char HOST_TARGET[] = "macos-x64";
 #elif defined(__aarch64__)
 constexpr char HOST_TARGET[] = "linux-arm64";
 #else
@@ -153,6 +157,10 @@ constexpr char HOST_TARGET[] = "linux-x64";
 
 // The API level of android-arm64 and android-x64: Android 9, the first whose Bionic has getrandom.
 constexpr char ANDROID_API[] = "28";
+
+// The oldest macOS the programs of macos-arm64 and macos-x64 run on: the first one for Apple's own processors.
+constexpr char MACOS_MIN[] = "11.0";
+inline bool mf_for_macos(const Mf* m) { return !strcmp(m->target_os, "macos"); }
 
 // ---- helpers (manifest_parse.cpp) --------------------------------------------------------------------------------
 bool mf_valid_name(const char* s);

@@ -12,12 +12,12 @@ when !x64 set sb_march
 flags sb_flags
     when windows cflags /EHs-c- /GR- /clang:-march=x86-64-v2 /clang:-mtune=generic /utf-8 /Zc:__cplusplus /guard:cf /Brepro
     when windows defines _HAS_EXCEPTIONS=0 WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
-    when linux cflags -fno-exceptions -fno-rtti -fstack-protector-strong $(sb_march)
+    when !windows cflags -fno-exceptions -fno-rtti -fstack-protector-strong $(sb_march)
     include src
 
 flags sb_warnings
     when windows cflags /W4 -Wno-missing-field-initializers -Wno-unused-parameter
-    when linux cflags -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter
+    when !windows cflags -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter
 
 # Hardening of our exes: CFG, CET shadow-stack compatible, static imports from System32 only, reproducible output.
 # Linux: position independent (the compiler's default), read-only relocations.

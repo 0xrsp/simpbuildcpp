@@ -2,6 +2,7 @@
 // renames with a fallback.
 #include "os/disk.h"
 #include "os/internal.h"
+#include "zc/posix.h"
 #include "zc/fileio.h"
 #include "zc/rand.h"
 #include "zc/str.h"
@@ -19,7 +20,9 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#ifndef __APPLE__
 #include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -520,7 +523,7 @@ void* disk_open_log(const char* path, DiskLogMode mode, u32* code) {
     return h;
 }
 
-#else   // Linux
+#else   // Linux, macOS
 
 static_assert(DISK_TOO_LONG == ENAMETOOLONG && DISK_TOO_LARGE == EFBIG && DISK_NO_MEMORY == ENOMEM &&
               DISK_FAILED == EIO && DISK_REFUSED == ELOOP, "");
@@ -543,7 +546,7 @@ DiskKind disk_kind(const char* path) {
 bool disk_stat(const char* path, u64* mtime, u64* size, bool* is_dir) {
     struct stat st;
     if (!path || stat(path, &st) != 0) return false;
-    if (mtime) *mtime = os_filetime(st.st_mtim);
+    if (mtime) *mtime = os_filetime(posix_mtime(st));
     if (size) *size = (u64)st.st_size;
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     return true;
@@ -572,7 +575,7 @@ DiskListResult disk_list(const char* dir, u32 flags, DiskListFn fn, void* user) 
             }
             e.is_dir = S_ISDIR(st.st_mode);
             e.is_link = S_ISLNK(st.st_mode);
-            e.mtime = os_filetime(st.st_mtim);
+            e.mtime = os_filetime(posix_mtime(st));
             e.size = (u64)st.st_size;
         }
         if (e.is_link && !(flags & DL_NAMES)) e.is_dir = fstatat(dirfd(d), n, &st, 0) == 0 && S_ISDIR(st.st_mode);
@@ -723,6 +726,14 @@ bool disk_move_temp(void* h, const char* tmp8, const char* to, u32* code) {
     return true;
 }
 
+#ifdef __APPLE__
+
+// APFS only clones into a file that isn't there yet (clonefile), and `to` is open already: files are copied.
+u32 disk_clone_unit(const char*) { return 0; }
+bool disk_clone(void*, u64, u32, void*) { return false; }
+
+#else
+
 // From linux/fs.h and linux/magic.h, which need the kernel's headers.
 #define SB_FICLONE _IOW(0x94, 9, int)
 
@@ -741,6 +752,8 @@ u32 disk_clone_unit(const char* path) {
 bool disk_clone(void* from, u64 size, u32 unit, void* to) {
     return unit && size && ioctl(fd_of(to), SB_FICLONE, fd_of(from)) == 0;
 }
+
+#endif
 
 // ---- logs ----------------------------------------------------------------------------------------------------------
 

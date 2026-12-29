@@ -18,11 +18,16 @@ enum DiskCode : u32 {
 };
 #else
 enum DiskCode : u32 {
+#ifdef __APPLE__
+    DISK_TOO_LONG = 63,         // ENAMETOOLONG
+    DISK_REFUSED = 62,          // ELOOP
+#else
     DISK_TOO_LONG = 36,         // ENAMETOOLONG
+    DISK_REFUSED = 40,          // ELOOP
+#endif
     DISK_TOO_LARGE = 27,        // EFBIG
     DISK_NO_MEMORY = 12,        // ENOMEM
     DISK_FAILED = 5,            // EIO
-    DISK_REFUSED = 40,          // ELOOP
 };
 #endif
 bool disk_missing(u32 code);    // no such file or folder

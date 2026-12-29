@@ -15,6 +15,9 @@ struct RwLock {
 #else
     pthread_rwlock_t l;
 #endif
+#ifdef __APPLE__
+    u32 ready;     // see sync.cpp
+#endif
 };
 void rw_lock(RwLock* l);
 void rw_unlock(RwLock* l);
@@ -27,6 +30,9 @@ struct Mutex {
 #else
     pthread_mutex_t m;
 #endif
+#ifdef __APPLE__
+    u32 ready;
+#endif
 };
 void mutex_lock(Mutex* m);
 void mutex_unlock(Mutex* m);
@@ -36,6 +42,9 @@ struct CondVar {
     void* cv;                   // CONDITION_VARIABLE
 #else
     pthread_cond_t cv;
+#endif
+#ifdef __APPLE__
+    u32 ready;
 #endif
 };
 // Waits with m held; may wake early (check the condition again). timeout_ms = 0xFFFFFFFF waits forever.

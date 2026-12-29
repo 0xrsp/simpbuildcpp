@@ -2,6 +2,7 @@
 #include "os/os.h"
 #include "os/internal.h"
 #include "zc/fileio.h"
+#include "zc/posix.h"
 #include "zc/proc.h"
 #include "zc/str.h"
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 namespace sb {
@@ -446,6 +448,19 @@ static bool resolve_app(const char* tok, const char* cwd, char* app, u32 cap, ch
     return true;
 }
 
+#ifdef __APPLE__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"    // its new name needs macOS 26
+static int add_chdir(posix_spawn_file_actions_t* fa, const char* dir) {
+    return posix_spawn_file_actions_addchdir_np(fa, dir);
+}
+#pragma clang diagnostic pop
+#else
+static int add_chdir(posix_spawn_file_actions_t* fa, const char* dir) {
+    return posix_spawn_file_actions_addchdir_np(fa, dir);
+}
+#endif
+
 // Starts cmdline; out_wr >= 0: stdin /dev/null and both outputs there, else our own three. 0 or an errno (err filled).
 static int start(const char* cmdline, const char* cwd, int out_wr, pid_t* pid, char* err, u32 cap) {
     Vec<char*> argv = {};
@@ -465,8 +480,17 @@ static int start(const char* cmdline, const char* cwd, int out_wr, pid_t* pid, c
             if (!rc) rc = posix_spawn_file_actions_adddup2(&fa, out_wr, STDOUT_FILENO);
             if (!rc) rc = posix_spawn_file_actions_adddup2(&fa, out_wr, STDERR_FILENO);
         }
-        if (!rc && cwd && cwd[0]) rc = posix_spawn_file_actions_addchdir_np(&fa, cwd);
-        if (!rc) rc = posix_spawn(pid, app, &fa, nullptr, argv.data, environ);
+        if (!rc && cwd && cwd[0]) rc = add_chdir(&fa, cwd);
+        posix_spawnattr_t at;
+        posix_spawnattr_init(&at);
+#ifdef __APPLE__
+        // The child gets the three above and nothing else, whatever another thread is opening right now.
+        for (int fd = 0; out_wr < 0 && fd < 3 && !rc; fd++)
+            if (fcntl(fd, F_GETFD) >= 0) rc = posix_spawn_file_actions_addinherit_np(&fa, fd);
+        if (!rc) rc = posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+        if (!rc) rc = posix_spawn(pid, app, &fa, &at, argv.data, environ);
+        posix_spawnattr_destroy(&at);
         posix_spawn_file_actions_destroy(&fa);
         if (rc) fs_error(err, cap, app, (u32)rc);
     }
@@ -485,7 +509,7 @@ bool run_spawn(const char* cmdline, const char* cwd, Spawned* s, char* err, u32 
     *s = {};
     if (cap) err[0] = 0;
     int p[2];
-    if (pipe2(p, O_CLOEXEC) != 0) {
+    if (!posix_pipe(p)) {
         fs_error(err, cap, "pipe", (u32)errno);
         return false;
     }

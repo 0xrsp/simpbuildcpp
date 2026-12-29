@@ -2,6 +2,7 @@
 #include "os/os.h"
 #include "os/internal.h"
 #include "os/disk.h"
+#include "zc/posix.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -90,9 +91,9 @@ static bool read_whole(const char* path, Vec<char>* data, u32* fl, u64* mtime) {
     const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                     handle_read_all((void*)(intptr_t)fd, (u64)st.st_size, data);
     if (ok) {
-        *mtime = os_filetime(st.st_mtim);
+        *mtime = os_filetime(posix_mtime(st));
         // Written while we read: the content may be torn. Never store anything built from it.
-        if (fstat(fd, &after) != 0 || os_filetime(after.st_mtim) != *mtime || after.st_size != st.st_size)
+        if (fstat(fd, &after) != 0 || os_filetime(posix_mtime(after)) != *mtime || after.st_size != st.st_size)
             *fl |= ID_TORN;
     }
     close(fd);
@@ -104,7 +105,7 @@ static bool read_whole(const char* path, Vec<char>* data, u32* fl, u64* mtime) {
 static bool stat_identity(const char* path, Hasher* hs, u64* size, u64* mtime) {
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    const u64 m = os_filetime(st.st_mtim), c = os_filetime(st.st_ctim);
+    const u64 m = os_filetime(posix_mtime(st)), c = os_filetime(posix_ctime(st));
     hasher_u64(hs, m);
     hasher_u64(hs, c);
     *size = (u64)st.st_size;

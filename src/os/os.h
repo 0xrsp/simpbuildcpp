@@ -86,6 +86,17 @@ bool toolchain_fingerprint(const char* store_dir, const char* compiler, Digest* 
 bool toolchain_fingerprint_ex(const char* store_dir, const char* compiler, const ToolchainSpec* spec, Digest* out,
                               char* err, u32 cap);
 
+#ifdef __APPLE__
+// ---- Xcode (DESIGN.md §14) ----------------------------------------------------------------------------------------
+// A tool ("clang", "libtool") of the Xcode or Command Line Tools in use: $DEVELOPER_DIR, else what xcode-select chose.
+// False when there is none, and when $TOOLCHAINS picks another toolchain: only xcrun knows which.
+bool xcode_tool(const char* name, char* out, u32 cap);
+// `path` is one of the stand-ins in /usr/bin, which start xcode_tool's.
+bool xcode_is_shim(const char* path);
+// The macOS SDK in use, links resolved: $SDKROOT when that is a path, else the one of the same Xcode.
+bool xcode_sdk(char* out, u32 cap);
+#endif
+
 // ---- job slots (DESIGN.md §6) ------------------------------------------------------------------------------------
 struct Slot {
     void* h;                    // the owned mutex / locked file; null = none held

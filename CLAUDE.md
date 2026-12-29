@@ -5,7 +5,7 @@ multi-acc-ade, sane-win-term): `simpbuild cc`, a compiler launcher for CMake + N
 every git worktree on the machine and a machine-wide job limit (phase 1), PCH-aware caching (phase 2), and
 `simpbuild build`, which replaces CMake + Ninja with a manifest per project (phase 3; manifests in `projects/`).
 Architecture, measurements and decisions: [docs/DESIGN.md](docs/DESIGN.md) — read it first and keep it updated.
-Conventions follow `K:\source\sane-win-term`. Runs on Windows and Linux (DESIGN.md §13).
+Conventions follow `K:\source\sane-win-term`. Runs on Windows, Linux (DESIGN.md §13) and macOS (§14: not run on a Mac yet).
 
 ## Git
 
@@ -35,7 +35,7 @@ Conventions follow `K:\source\sane-win-term`. Runs on Windows and Linux (DESIGN.
 ## Build
 
 - `simpbuild build` (debug) or `simpbuild build -c release`, from `simpbuild.sb`, with the `simpbuild` on `PATH`
-  (CMake + Ninja build: `bootstrap` branch only). Warning-free in both. No simpbuild yet on Linux: `tools/bootstrap.sh`
+  (CMake + Ninja build: `bootstrap` branch only). Warning-free in both. No simpbuild yet on Linux or macOS: `tools/bootstrap.sh`
   (`--check`: builds itself twice, must be identical).
 - Tests: `build/sb-debug/simpbuild-tests.exe [filter...] [-v]`. Tests use temp dirs only (`test_temp_path8`) and an
   explicit cache dir (never the user's `%LOCALAPPDATA%\simpbuild` or `~/.cache/simpbuild`). Write Windows paths in test

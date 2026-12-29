@@ -123,9 +123,10 @@ constexpr const char* RSP_QUOTING = nullptr;
 struct Lower {
     Mf* m;
     Graph* g;
-    bool lld;                   // Linux targets: link with ld.lld (else with what the compiler picks, the system's ld)
+    bool lld;                   // Linux, macOS targets: link with lld (else with what the compiler picks, the system's ld)
     char clang_cl[PATH_CAP], lld_link[PATH_CAP], llvm_lib[PATH_CAP], llvm_rc[PATH_CAP];
     char clang[PATH_CAP], clangxx[PATH_CAP], llvm_ar[PATH_CAP];
+    char libtool[PATH_CAP];     // macOS on a Mac: makes the static libraries, instead of llvm-ar ("" elsewhere)
 };
 
 static bool cmd_check(Lower* L, const Cmd* c) {
@@ -218,19 +219,30 @@ static bool lower_run_cmd(Lower* L, u32 line, const char* target_name, const Tar
     return cmd_check(L, out);
 }
 
+// What the machine to build for is called and where its headers and libraries are.
+static void target_flags(const Mf* m, Cmd* c) {
+    argf(c, "--target=%s", m->target_triple);
+    if (!m->sysroot[0]) return;
+    if (mf_for_macos(m)) {
+        arg(c, "-isysroot");
+        arg(c, m->sysroot);
+    } else {
+        argf(c, "--sysroot=%s", m->sysroot);
+    }
+}
+
 // Compile flags shared by every TU of a target (everything before the per-source / PCH flags).
 static void compile_flags(Lower* L, u32 ti, const CompileReqs* r, u8 lang, u8 kind, Cmd* c) {
     Mf* m = L->m;
     const Target* cfg = config_block(m);
     if (m->target_is_linux) {
         arg(c, lang == LANG_C ? L->clang : L->clangxx);
-        argf(c, "--target=%s", m->target_triple);
-        if (m->sysroot[0]) argf(c, "--sysroot=%s", m->sysroot);
+        target_flags(m, c);
         arg(c, "-x");
         if (kind == EDGE_PCH)
             arg(c, lang == LANG_C ? "c-header" : "c++-header");
         else
-            arg(c, lang == LANG_C ? "c" : "c++");
+            arg(c, lang == LANG_C ? "c" : lang == LANG_OBJCXX ? "objective-c++" : "c++");
         if (cfg)
             for (u32 i = 0; i < cfg->defines.count; i++) argf(c, "-D%s", cfg->defines.data[i].s);
         for (u32 i = 0; i < r->defines.count; i++) argf(c, "-D%s", r->defines.data[i]);
@@ -487,7 +499,7 @@ static bool rsp_line(Vec<char>* rsp, const char* path) {
 
 static bool target_has_cxx(const Target* t) {
     for (u32 i = 0; i < t->srcs.count; i++)
-        if (t->srcs.data[i].lang == LANG_CXX) return true;
+        if (t->srcs.data[i].lang == LANG_CXX || t->srcs.data[i].lang == LANG_OBJCXX) return true;
     return false;
 }
 
@@ -498,6 +510,8 @@ static bool is_linux_raw_lib(const char* s) {
     if (n > 2 && strcmp(s + n - 2, ".a") == 0) return true;
     if (n > 3 && strcmp(s + n - 3, ".so") == 0) return true;
     if (strstr(s, ".so.") != nullptr) return true;
+    if (n > 6 && strcmp(s + n - 6, ".dylib") == 0) return true;
+    if (n > 4 && strcmp(s + n - 4, ".tbd") == 0) return true;
     return false;
 }
 
@@ -714,9 +728,13 @@ static bool lower_target(Lower* L, u32 ti) {
             ok = mf_fail_plain(m, "path too long: %s", s.path);
             break;
         }
+        if (s.lang == LANG_OBJCXX && !mf_for_macos(m)) {
+            ok = mf_fail(m, t->decl, "Objective-C++ source '%s' is only for macOS targets", s.path);
+            break;
+        }
         if (s.lang == LANG_RC) {
             if (m->target_is_linux) {
-                ok = mf_fail(m, t->decl, "Windows resource file '%s' is not supported on Linux targets", s.path);
+                ok = mf_fail(m, t->decl, "Windows resource file '%s' is not supported on Linux and macOS targets", s.path);
                 break;
             }
             ok = rc_edge(L, ti, s.path, obj, &reqs, &compile_order);
@@ -754,7 +772,17 @@ static bool lower_target(Lower* L, u32 ti) {
     }
     Vec<char> rsp = {};
     ok = vec_append(&rsp, "", 0);
-    for (u32 i = 0; ok && i < objs.count; i++) ok = rsp_line(&rsp, objs.data[i]);
+    // libtool's file list has one plain path per line, no quotes; the rest of the line after a comma would be a folder.
+    const bool filelist = t->kind == TK_LIB && L->libtool[0];
+    if (filelist && strchr(rsp_path, ',')) {
+        vec_free(&rsp);
+        vec_free(&objs);
+        vec_free(&compile_order);
+        vec_free(&final_order);
+        return mf_fail_plain(m, "the build dir can't have a comma in its path: %s", m->build);
+    }
+    for (u32 i = 0; ok && i < objs.count; i++)
+        ok = filelist ? vec_append_str(&rsp, objs.data[i]) && vec_append(&rsp, "\n", 1) : rsp_line(&rsp, objs.data[i]);
     if (!ok) mf_fail_plain(m, "out of memory");
     Cmd c = {};
     Vec<u32> ins = {}, implicit = {}, outs = {};
@@ -774,10 +802,20 @@ static bool lower_target(Lower* L, u32 ti) {
     u8 kind = EDGE_LIB;
     if (ok && t->kind == TK_LIB) {
         kind = EDGE_LIB;
-        if (m->target_is_linux) {
+        if (filelist) {
+            arg(&c, L->libtool);
+            arg(&c, "-static");
+            arg(&c, "-D");                          // no dates or users in it
+            arg(&c, "-no_warning_for_no_symbols");
+            arg(&c, "-o");
+            arg(&c, out_file);
+            arg(&c, "-filelist");
+            arg(&c, rsp_path);
+        } else if (m->target_is_linux) {
             arg(&c, L->llvm_ar);
             arg(&c, "rcsD");
-            if (!t->fat) arg(&c, "--thin");
+            if (mf_for_macos(m)) arg(&c, "--format=darwin");
+            else if (!t->fat) arg(&c, "--thin");    // Apple's linker takes no thin ones
             if (RSP_QUOTING) arg(&c, RSP_QUOTING);
             arg(&c, out_file);
             argf(&c, "@%s", rsp_path);
@@ -810,18 +848,18 @@ static bool lower_target(Lower* L, u32 ti) {
                     if (lib->kind == TK_DLL) has_shared_dep = true;
                 }
                 arg(&c, need_cxx ? L->clangxx : L->clang);
-                argf(&c, "--target=%s", m->target_triple);
-                if (m->sysroot[0]) argf(&c, "--sysroot=%s", m->sysroot);
+                const bool mac = mf_for_macos(m);
+                target_flags(m, &c);
                 if (L->lld) arg(&c, "-fuse-ld=lld");
                 if (RSP_QUOTING) arg(&c, RSP_QUOTING);
                 if (t->kind == TK_DLL) {
-                    arg(&c, "-shared");
-                    argf(&c, "-Wl,-soname,%s", out_file);
+                    arg(&c, mac ? "-dynamiclib" : "-shared");
+                    argf(&c, mac ? "-Wl,-install_name,@rpath/%s" : "-Wl,-soname,%s", out_file);
                 }
                 arg(&c, "-o");
                 arg(&c, out_file);
                 argf(&c, "@%s", rsp_path);
-                if (has_shared_dep) arg(&c, "-Wl,-rpath,$ORIGIN");
+                if (has_shared_dep) arg(&c, mac ? "-Wl,-rpath,@loader_path" : "-Wl,-rpath,$ORIGIN");
                 Vec<const char*> ldflags = {};
                 if (cfg)
                     for (u32 i = 0; ok && i < cfg->ldflags.count; i++)
@@ -850,7 +888,11 @@ static bool lower_target(Lower* L, u32 ti) {
                     for (u32 i = 0; ok && i < cfg->syslibs.count; i++)
                         if (!push_unique(&syslibs, cfg->syslibs.data[i].s)) ok = mf_fail_plain(m, "out of memory");
                 for (u32 i = 0; ok && i < syslibs.count; i++) {
-                    if (is_linux_raw_lib(syslibs.data[i])) arg(&c, syslibs.data[i]);
+                    const u32 n = (u32)strlen(syslibs.data[i]);
+                    if (mac && n > 10 && !strcmp(syslibs.data[i] + n - 10, ".framework")) {
+                        arg(&c, "-framework");
+                        argf(&c, "%.*s", (int)(n - 10), syslibs.data[i]);
+                    } else if (is_linux_raw_lib(syslibs.data[i])) arg(&c, syslibs.data[i]);
                     else argf(&c, "-l%s", syslibs.data[i]);
                 }
                 vec_free(&ldflags);
@@ -984,7 +1026,15 @@ bool mf_lower(Mf* m, Graph* g) {
 #else
     // Distributions package lld and the LLVM tools apart from clang: without them the system's ar and ld do.
     char lld[PATH_CAP], ar[PATH_CAP];
-    L.lld = (tool_path(m, "ld.lld", lld) && path_is_file(lld)) || find_program("ld.lld", lld, sizeof(lld));
+    const char* const ld = mf_for_macos(m) ? "ld64.lld" : "ld.lld";
+    L.lld = (tool_path(m, ld, lld) && path_is_file(lld)) || find_program(ld, lld, sizeof(lld));
+#ifdef __APPLE__
+    if (mf_for_macos(m)) {          // Apple's own linker, and its libtool: the system's ar knows neither @file nor D
+        L.lld = false;
+        if (!(tool_path(m, "libtool", L.libtool) && path_is_file(L.libtool)) && !xcode_tool("libtool", L.libtool, sizeof(L.libtool)))
+            return mf_fail_plain(m, "no libtool: install Xcode or the Command Line Tools (xcode-select --install)");
+    }
+#endif
     if (!path_is_file(L.llvm_ar) && find_program("ar", ar, sizeof(ar))) str_copy(L.llvm_ar, sizeof(L.llvm_ar), ar);
 #endif
     for (u32 i = 0; i < m->targets.count; i++) {
@@ -1063,6 +1113,14 @@ bool manifest_load(const ManifestOpts* o, Graph* g, char* err, u32 cap) {
             path_dir_of(dir, sizeof(dir), real);
             if (path_join(cxx, sizeof(cxx), dir, "clang++") && path_is_file(cxx)) str_copy(m.tools, sizeof(m.tools), dir);
         }
+#endif
+#ifdef __APPLE__
+        // /usr/bin/clang stands in for Xcode's: straight to that one, so a command line names the compiler that runs.
+        // It has to be told where the SDK is, as any other clang has.
+        if (o->clang_cl && xcode_is_shim(o->clang_cl) && xcode_tool("clang", real, sizeof(real)))
+            path_dir_of(m.tools, sizeof(m.tools), real);
+        if (ok && mf_for_macos(&m) && !m.sysroot[0] && !xcode_sdk(m.sysroot, sizeof(m.sysroot)))
+            ok = mf_fail_plain(&m, "no macOS SDK: install Xcode or the Command Line Tools (xcode-select --install)");
 #endif
         if (!m.root[0] || !m.build[0]) ok = mf_fail_plain(&m, "source root / build dir path too long");
         else if (!o->clang_cl || !m.tools[0]) ok = mf_fail_plain(&m, "no compiler path");

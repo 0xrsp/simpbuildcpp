@@ -235,7 +235,8 @@ static bool out_path(Mf* m, u32 ti, u32 line) {
         t->out_name = name;
         if (m->target_is_linux) {
             const int kn = t->kind == TK_LIB ? snprintf(path, sizeof(path), "%s" SB_SEP "lib%s.a", m->build, name)
-                         : t->kind == TK_DLL ? snprintf(path, sizeof(path), "%s" SB_SEP "lib%s.so", m->build, name)
+                         : t->kind == TK_DLL ? snprintf(path, sizeof(path), "%s" SB_SEP "lib%s%s", m->build, name,
+                                                      mf_for_macos(m) ? ".dylib" : ".so")
                                              : snprintf(path, sizeof(path), "%s" SB_SEP "%s", m->build, name);
             if (kn < 0 || (u32)kn >= sizeof(path)) return mf_fail(m, t->decl, "path too long: %s", name);
         } else {
@@ -258,6 +259,7 @@ static u8 lang_of(const char* path) {
     if (str_ieq(dot, ".c")) return LANG_C;
     if (str_ieq(dot, ".cpp") || str_ieq(dot, ".cc") || str_ieq(dot, ".cxx")) return LANG_CXX;
     if (str_ieq(dot, ".rc")) return LANG_RC;
+    if (str_ieq(dot, ".mm")) return LANG_OBJCXX;
     return LANG_NONE;
 }
 

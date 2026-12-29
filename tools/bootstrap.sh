@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds simpbuild on Linux from nothing but clang, for when there is no simpbuild yet (Windows: see README.md).
+# Builds simpbuild on Linux or macOS from nothing but clang, for when there is no simpbuild yet (Windows: see README.md).
 #   tools/bootstrap.sh            compile everything in one go into build/bootstrap/simpbuild, then let that build the
 #                                 release simpbuild from simpbuild.sb: build/sb-release/simpbuild
 #   tools/bootstrap.sh --check    then also build it once more with itself, without the cache: both must be identical
@@ -29,13 +29,14 @@ fi
 flags="-std=c++20 -O1 -fno-exceptions -fno-rtti -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter"
 if [ "$(uname -m)" = x86_64 ]; then flags="$flags -march=x86-64-v2"; fi
 
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu)            # Linux, macOS
 # One compiler per CPU; every source has its own folder on the include path, as in simpbuild.sb's libraries.
 rm -rf $OUT
 mkdir -p $OUT/obj
 export CXX OUT ZC flags
 echo "bootstrap: compiling with $CXX"
 printf '%s\n' src/*/*.cpp $ZC/src/core/*.cpp $ZC/src/text/*.cpp $ZC/src/fs/*.cpp $ZC/src/os/*.cpp |
-    xargs -P "$(nproc)" -n 1 sh -c \
+    xargs -P "$jobs" -n 1 sh -c \
         '"$CXX" $flags -Isrc -I$ZC/include -I"${1%/*}" -c "$1" -o "$OUT/obj/$(echo "$1" | tr / _).o"' sh
 "$CXX" $OUT/obj/*.o -o $OUT/simpbuild -lpthread -ldl
 

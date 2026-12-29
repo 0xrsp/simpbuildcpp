@@ -64,6 +64,9 @@ static const char* const TC_ENV[] = {
 #ifndef _WIN32
     "CCC_OVERRIDE_OPTIONS", "COMPILER_PATH",
 #endif
+#ifdef __APPLE__
+    "DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET",
+#endif
 };
 #ifdef _WIN32
 #define NULL_INPUT "NUL"
@@ -106,7 +109,7 @@ static bool hash_compiler_libs(Hasher* h, const char* compiler) {
         } libs = {at, {}, 0, true};
         disk_list(at, DL_NAMES, [](void* user, const DiskEntry* e) {
             Libs* l = (Libs*)user;
-            if (!str_starts_with(e->name, "libclang-cpp.so") && !str_starts_with(e->name, "libLLVM")) return true;
+            if (!str_starts_with(e->name, "libclang-cpp.") && !str_starts_with(e->name, "libLLVM")) return true;
             char path[PATH_CAP];
             u64 mtime = 0, size = 0;
             bool is_dir = false;
@@ -289,6 +292,20 @@ bool toolchain_fingerprint_ex(const char* store_dir, const char* compiler, const
     hash_env(&kh);
 #ifndef _WIN32
     if (!hash_compiler_libs(&kh, compiler)) kh.ok = false;
+#endif
+#ifdef __APPLE__
+    // The stand-in in /usr/bin stays the same when Xcode is updated or another one is chosen: the one it starts counts.
+    if (xcode_is_shim(compiler)) {
+        const char* slash = strrchr(compiler, '/');
+        char real[PATH_CAP];
+        if (!xcode_tool(slash ? slash + 1 : compiler, real, sizeof(real)) || !file_stat(real, &cm, &cs)) {
+            snprintf(err, cap, "%s: can't tell which compiler it starts", compiler);
+            return false;
+        }
+        hasher_str(&kh, real);
+        hasher_u64(&kh, cs);
+        hasher_u64(&kh, cm);
+    }
 #endif
     const Digest key = hasher_end(&kh);
     if (digest_is_zero(key)) {

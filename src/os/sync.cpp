@@ -10,6 +10,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -92,15 +93,45 @@ void named_unlock(void* h) {
 
 #else
 
+#ifdef __APPLE__
+// macOS refuses zero bytes: each of the three is set up by whoever uses it first (0 = zero bytes, 1 = being set up,
+// 2 = ready). They hold no memory of their own, so nothing has to take them down.
+template <typename T, typename Obj>
+static T* ready(T* t, u32* state, Obj* obj, int (*init)(Obj*)) {
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2) return t;
+    u32 zero = 0;
+    if (__atomic_compare_exchange_n(state, &zero, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (init(obj) != 0) abort();            // only without memory, which these don't ask for
+        __atomic_store_n(state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+    }
+    return t;
+}
+static RwLock* ready(RwLock* l) {
+    return ready(l, &l->ready, &l->l, +[](pthread_rwlock_t* o) { return pthread_rwlock_init(o, nullptr); });
+}
+static Mutex* ready(Mutex* m) {
+    return ready(m, &m->ready, &m->m, +[](pthread_mutex_t* o) { return pthread_mutex_init(o, nullptr); });
+}
+static CondVar* ready(CondVar* c) {
+    return ready(c, &c->ready, &c->cv, +[](pthread_cond_t* o) { return pthread_cond_init(o, nullptr); });
+}
+#else
 // Zero bytes are the static initializers of all three in glibc, musl and bionic.
-void rw_lock(RwLock* l) { pthread_rwlock_wrlock(&l->l); }
+template <typename T>
+static T* ready(T* t) { return t; }
+#endif
+
+void rw_lock(RwLock* l) { pthread_rwlock_wrlock(&ready(l)->l); }
 void rw_unlock(RwLock* l) { pthread_rwlock_unlock(&l->l); }
-void rw_lock_shared(RwLock* l) { pthread_rwlock_rdlock(&l->l); }
+void rw_lock_shared(RwLock* l) { pthread_rwlock_rdlock(&ready(l)->l); }
 void rw_unlock_shared(RwLock* l) { pthread_rwlock_unlock(&l->l); }
-void mutex_lock(Mutex* m) { pthread_mutex_lock(&m->m); }
+void mutex_lock(Mutex* m) { pthread_mutex_lock(&ready(m)->m); }
 void mutex_unlock(Mutex* m) { pthread_mutex_unlock(&m->m); }
 
 void cond_wait(CondVar* c, Mutex* m, u32 timeout_ms) {
+    ready(c);
     if (timeout_ms == 0xFFFFFFFFu) {
         pthread_cond_wait(&c->cv, &m->m);
         return;
@@ -114,8 +145,8 @@ void cond_wait(CondVar* c, Mutex* m, u32 timeout_ms) {
     t.tv_nsec = (long)(ns % 1000000000);
     pthread_cond_timedwait(&c->cv, &m->m, &t);
 }
-void cond_wake_one(CondVar* c) { pthread_cond_signal(&c->cv); }
-void cond_wake_all(CondVar* c) { pthread_cond_broadcast(&c->cv); }
+void cond_wake_one(CondVar* c) { pthread_cond_signal(&ready(c)->cv); }
+void cond_wake_all(CondVar* c) { pthread_cond_broadcast(&ready(c)->cv); }
 
 static void* thread_main(void* p) {
     const ThreadStart s = *(ThreadStart*)p;

@@ -1,7 +1,7 @@
 # simpbuild
 
 A compiler cache, machine-wide job limiter and build tool for `clang-cl` + `lld` projects on Windows and `clang` projects
-on Linux. Use it as a compiler launcher under CMake + Ninja, or build directly from a small manifest with
+on Linux and macOS. Use it as a compiler launcher under CMake + Ninja, or build directly from a small manifest with
 `simpbuild build`.
 
 - **Shared cache across git worktrees.** Objects are compiled worktree-independently (the root is remapped out of the
@@ -54,6 +54,17 @@ build/sb-release/simpbuild build -c release simpbuild-tests && build/sb-release/
 Copy `build/sb-release/simpbuild` to a directory on `PATH`. The rest of this page is written for Windows: on Linux the
 default target is the machine itself, `clang` / `clang++` compiles are cached (`gcc` and `clang-cl` run uncached), and
 nothing has to be told where the sources are when linking. All differences: [docs/DESIGN.md §13](docs/DESIGN.md).
+
+### macOS
+
+Requires Xcode or the Command Line Tools (`xcode-select --install`), macOS 11 or newer. The rest is as on Linux:
+
+```
+tools/bootstrap.sh
+build/sb-release/simpbuild build -c release simpbuild-tests && build/sb-release/simpbuild-tests
+```
+
+New, and so far only compiled and linked from Linux, not run on a Mac: [docs/DESIGN.md §14](docs/DESIGN.md).
 
 ## Using with CMake
 
@@ -141,7 +152,7 @@ exe app windows
 
 | Variable | Default | Description |
 |---|---|---|
-| `SIMPBUILD_DIR` | `%LOCALAPPDATA%\simpbuild`; Linux: `$XDG_CACHE_HOME/simpbuild`, else `~/.cache/simpbuild` | Cache directory |
+| `SIMPBUILD_DIR` | `%LOCALAPPDATA%\simpbuild`; Linux, macOS: `$XDG_CACHE_HOME/simpbuild`, else `~/.cache/simpbuild` | Cache directory |
 | `SIMPBUILD_MAX_SIZE` | `20G` | Cache size limit (`512M`, `20G`, ...); auto-trims to 90% when exceeded |
 | `SIMPBUILD_JOBS` | `max(1, cores - 2)` | Machine-wide job slots (`1..64`) |
 | `SIMPBUILD_SLOT_NAME` | `simpbuild-slot` | Slot mutex prefix (different prefixes use separate pools) |
