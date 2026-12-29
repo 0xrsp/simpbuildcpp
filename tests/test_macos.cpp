@@ -220,7 +220,7 @@ TEST(test_macos_xcode, "macOS: the compiler behind /usr/bin/clang, the SDK, and 
         CHECK(!xcode_tool("clang", p, sizeof(p)));
     }
     test_dir("mac-run", tmp, sizeof(tmp));
-    put(tmp, "simpbuild.sb", "lib l\n    src l.cpp\ndll d\n    src d.cpp\nexe app\n    src app.cpp\n    use l d\n    syslibs CoreFoundation.framework\n");
+    put(tmp, "simpbuild.sb", "lib l\n    src l.cpp\nlib none\n    src nope/*.cpp\ndll d\n    src d.cpp\nexe app\n    src app.cpp\n    use l none d\n    syslibs CoreFoundation.framework\n");
     put(tmp, "l.cpp", "int l() { return 40; }\n");
     put(tmp, "d.cpp", "int d() { return 2; }\n");
     put(tmp, "app.cpp", "#include <stdio.h>\nint l();\nint d();\nint main() { printf(\"%d\\n\", l() + d()); }\n");

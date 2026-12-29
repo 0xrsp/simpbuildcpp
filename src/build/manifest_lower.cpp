@@ -783,6 +783,8 @@ static bool lower_target(Lower* L, u32 ti) {
     }
     for (u32 i = 0; ok && i < objs.count; i++)
         ok = filelist ? vec_append_str(&rsp, objs.data[i]) && vec_append(&rsp, "\n", 1) : rsp_line(&rsp, objs.data[i]);
+    const bool hollow = filelist && !objs.count;           // libtool refuses to make a library of nothing
+    if (ok && hollow) ok = vec_append_str(&rsp, "!<arch>\n");
     if (!ok) mf_fail_plain(m, "out of memory");
     Cmd c = {};
     Vec<u32> ins = {}, implicit = {}, outs = {};
@@ -802,7 +804,11 @@ static bool lower_target(Lower* L, u32 ti) {
     u8 kind = EDGE_LIB;
     if (ok && t->kind == TK_LIB) {
         kind = EDGE_LIB;
-        if (filelist) {
+        if (hollow) {
+            arg(&c, "/bin/cp");
+            arg(&c, rsp_path);
+            arg(&c, out_file);
+        } else if (filelist) {
             arg(&c, L->libtool);
             arg(&c, "-static");
             arg(&c, "-D");                          // no dates or users in it
