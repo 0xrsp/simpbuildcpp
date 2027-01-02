@@ -86,7 +86,7 @@ static int dispatch(int argc, char** argv) {
     if (strcmp(c, "config") == 0) return cmd_config(n, a);
     if (strcmp(c, "build") == 0) return cmd_build(n, a);
     if (strcmp(c, "version") == 0 || strcmp(c, "--version") == 0) {
-        static const char v[] = "simpbuild 0.3.1\n";
+        static const char v[] = "simpbuild 0.4.0\n";
         out_write(v, sizeof(v) - 1);
         return 0;
     }
