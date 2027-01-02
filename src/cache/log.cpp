@@ -149,7 +149,7 @@ static void size_cb(void* user, const char* sub, const char*, const DiskEntry* e
     w->st->total_bytes += size;
     if (name_ends_with(e->name, ".tmp")) return;
     if (w->results) {
-        if (name_ends_with(e->name, ".obj")) {
+        if (name_ends_with(e->name, ".obj") || name_ends_with(e->name, ".zst")) {
             w->st->objects++;
             w->st->object_bytes += size;
         }
@@ -167,6 +167,8 @@ bool store_stats(Store* s, Stats* st) {
     if (p[0]) count_log(p, st);
     SizeWalk w = { st, true };
     store_path(s, p, sizeof(p), "r");
+    if (p[0]) walk_two_levels(p, size_cb, &w);
+    store_path(s, p, sizeof(p), "o");
     if (p[0]) walk_two_levels(p, size_cb, &w);
     w.results = false;
     store_path(s, p, sizeof(p), "m");

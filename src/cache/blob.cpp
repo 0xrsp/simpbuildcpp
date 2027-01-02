@@ -2,6 +2,7 @@
 #include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/rand.h"
+#include "zc/str.h"
 #include "zstd.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -287,8 +288,11 @@ static void walk_results(void* user, const char*, const char* full, const DiskEn
 static void walk_manifests(void* user, const char*, const char* full, const DiskEntry* e) {
     BlobWalk* w = (BlobWalk*)user;
     if (old_temp(w, full, e)) return;
-    if (w->now > e->mtime && w->now - e->mtime > MANIFEST_AGE && disk_delete_hard(full)) w->freed += e->size;
-    else w->total += e->size;
+    Digest d;
+    if (name_digest(e->name, "", &d) && w->now > e->mtime && w->now - e->mtime > MANIFEST_AGE && disk_delete_hard(full))
+        w->freed += e->size;
+    else
+        w->total += e->size;
 }
 
 static void walk_blobs(void* user, const char*, const char* full, const DiskEntry* e) {
@@ -426,6 +430,54 @@ static void freeze_one(void* user, const char*, const char* full, const DiskEntr
     disk_delete_hard(full);
     if (disk_stat(packed, &t, &z, &dir) && z < e->size) f->saved += e->size - z;
     f->count++;
+}
+
+static void convert_result(void* user, const char*, const char* full, const DiskEntry* e) {
+    Store* s = (Store*)user;
+    Digest result, content;
+    if (!name_digest(e->name, ".out", &result)) return;
+    u32 len = 0, off = 0, code = 0;
+    u64 size = 0;
+    char* out = disk_read_all(full, 64 * 1024 * 1024, &len);
+    if (out && parse_out_header(out, len, &size, &content, &off)) {
+        char old[PATH_CAP], raw[PATH_CAP], packed[PATH_CAP];
+        const Digest& name = (s->modes & SM_DEDUPE) ? content : result;
+        str_copy(old, sizeof(old), full);
+        memcpy(old + strlen(old) - 4, ".obj", 4);
+        if (disk_kind(old) == DK_FILE && blob_path(s, name, ".obj", raw) && blob_path(s, name, ".zst", packed)) {
+            const bool have = disk_kind(raw) == DK_FILE || disk_kind(packed) == DK_FILE;
+            if (have || (disk_make_read_only(old) && disk_link_over(old, raw, false, &code))) disk_delete(old);
+        }
+        if ((s->modes & SM_ZTEXT) && len > off && !text_is_packed(out + off, len - off)) {
+            Vec<char> body = {};
+            if (vec_append(&body, out, off) && text_pack(out + off, len - off, s->zlevel, &body))
+                write_temp(full, body.data, body.count, e->mtime, false, &code);
+            vec_free(&body);
+        }
+    }
+    free(out);
+}
+
+static void convert_manifest(void* user, const char*, const char* full, const DiskEntry* e) {
+    Store* s = (Store*)user;
+    Digest d;
+    if (!(s->modes & SM_ZTEXT) || !name_digest(e->name, "", &d)) return;
+    u32 len = 0, code = 0;
+    char* data = disk_read_all(full, 4 * 1024 * 1024, &len);
+    Vec<char> z = {};
+    if (data && len && !text_is_packed(data, len) && text_pack(data, len, s->zlevel, &z))
+        write_temp(full, z.data, z.count, e->mtime, false, &code);
+    vec_free(&z);
+    free(data);
+}
+
+void blob_convert(Store* s) {
+    if (!(s->modes & SM_BLOBS) || !DISK_CAN_LINK) return;
+    char p[PATH_CAP];
+    store_path(s, p, sizeof(p), "r");
+    walk_two_levels(p, convert_result, s);
+    store_path(s, p, sizeof(p), "m");
+    walk_two_levels(p, convert_manifest, s);
 }
 
 u64 blob_freeze(Store* s, u64 idle_ms, u64 budget_ms, u32* count) {

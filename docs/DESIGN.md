@@ -579,3 +579,36 @@ first thing to do there is `tools/bootstrap.sh --check` and the tests.
 - **Objective-C++**: a target's `src` may name `.mm` files (macOS targets only), compiled with `-x objective-c++` and without
   the PCH. They always run uncached, as does everything with `-arch` in `simpbuild cc`: what the cache doesn't know, it
   passes through.
+
+## 15. Less disk space (experiment, `SIMPBUILD_STORE`)
+
+Off unless set; then any of these joined with `+`, Linux only for the links:
+
+| word | what it does |
+|---|---|
+| `dedupe` | an object is stored once per content (`o\<hh>\<sha256>.obj`), however many results have it |
+| `link` | `simpbuild build` hard-links objects between cache and worktree, read-only; `simpbuild cc` still copies |
+| `symlink` | the same with symlinks; `clean` refuses them and a trim leaves them dangling |
+| `zall` | every cached object is compressed (zstd), a hit unpacks it |
+| `zidle` | with `link`: objects that no worktree links to are compressed, and unpacked when one wants them |
+| `ztext` | manifests and `.out` files are compressed |
+
+Six mochibox worktrees (five versions), debug, ext4, cache + objects in MB; "idle" = one worktree left, then a trim:
+
+| mode | six worktrees | idle |
+|---|---|---|
+| copy (today) | 555 | 250 |
+| dedupe | 534 | 229 |
+| zall | 455 | 150 |
+| dedupe+zall | 447 | 142 |
+| symlink | 203 | 190 |
+| link | 188 | 188 |
+| link+zidle | 188 | 129 |
+| dedupe+link | 167 | 167 |
+| dedupe+link+zidle | 167 | 116 |
+| dedupe+link+zidle+ztext | 143 | 91 |
+| the same, `-gz=zstd` | 108 | 77 |
+
+A warm new worktree takes 0.41-0.50 s in all of them. `simpbuild trim` converts an existing cache: 8.6 GB -> 2.0 GB in 68 s.
+Recommended: `dedupe+link+zidle+ztext`. Before it can be the default: the Windows and macOS halves, and the old tests that look
+for `r\*.obj`.

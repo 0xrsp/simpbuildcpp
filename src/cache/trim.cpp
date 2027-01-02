@@ -167,7 +167,10 @@ u64 store_trim(Store* s, u64 target_bytes) {
     return s->modes & SM_BLOBS ? blob_trim(s, target_bytes, 0) : trim_impl(s, target_bytes, 0);
 }
 
-u64 store_freeze(Store* s, u64 idle_ms, u32* count) { return blob_freeze(s, idle_ms, 0, count); }
+u64 store_freeze(Store* s, u64 idle_ms, u32* count) {
+    blob_convert(s);
+    return blob_freeze(s, idle_ms, 0, count);
+}
 
 void store_before_compile(Store* s, const char* obj) {
     u64 links = 0;
