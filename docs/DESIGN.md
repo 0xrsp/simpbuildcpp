@@ -605,7 +605,7 @@ m\<2 hex>\<key1 hex>            manifest, packed
 - zstd 1.5.7 is in `third_party/zstd`, its single-file form, unchanged (BSD).
 - A cache of the layout before is used as it is, object by object; `simpbuild trim` converts all of it.
 
-Measured on six mochibox worktrees of five versions, debug, cache + objects in MB ("idle": one worktree left, then a trim):
+Measured on six worktrees (five versions) of one project, debug, cache + objects in MB ("idle": one worktree left, then a trim):
 
 | | six worktrees | idle |
 |---|---|---|
