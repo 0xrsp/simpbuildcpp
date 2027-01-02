@@ -1,5 +1,5 @@
 // Store: opening the cache dir, walking it, clear, sizes.
-#include "cache/store_impl.h"
+#include "cache/blob.h"
 #include "os/os.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
@@ -45,7 +45,7 @@ static bool dir_is_empty_or_cache_only(const char* dir8) {
     const DiskListResult r = disk_list(dir8, DL_BAD_NAMES, [](void* user, const DiskEntry* e) {
         if (e->is_link) return false;
         if (e->is_dir)
-            return path_same(e->name, "m") || path_same(e->name, "r") || path_same(e->name, "tc") ||
+            return path_same(e->name, "m") || path_same(e->name, "r") || path_same(e->name, "o") || path_same(e->name, "tc") ||
                    path_same(e->name, "log");
         // Allow a valid sentinel written concurrently or its in-flight atomic temp file.
         const u32 n = (u32)strlen(CACHE_SENTINEL_NAME);
@@ -159,7 +159,7 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
         s->dir[0] = 0;
         return false;
     }
-    static const char* subs[] = { "", "m", "r", "tc", "log" };
+    static const char* subs[] = { "", "m", "r", "o", "tc", "log" };
     for (const char* sub : subs) {
         char p[PATH_CAP];
         store_path(s, p, sizeof(p), sub);
@@ -197,6 +197,10 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
         store_path(s, sp, sizeof(sp), CACHE_SENTINEL_NAME);
         if (sp[0]) s->clone_cluster = disk_clone_unit(sp);
     }
+    char mode[128];
+    if (env_get("SIMPBUILD_STORE", mode, sizeof(mode))) s->modes = store_modes_parse(mode);
+    s->zlevel = 3;
+    if (env_get("SIMPBUILD_ZLEVEL", mode, sizeof(mode)) && atoi(mode) > 0 && atoi(mode) <= 19) s->zlevel = atoi(mode);
     s->max_bytes = 20 * GiB;
     char ms[64];
     u64 v = 0;
@@ -225,7 +229,7 @@ bool store_clear(Store* s, char* err, u32 cap) {
         return false;
     }
     bool ok = true;
-    static const char* subs[] = { "m", "r", "tc" };
+    static const char* subs[] = { "m", "r", "o", "tc" };
     for (const char* sub : subs) {
         char p[PATH_CAP];
         store_path(s, p, sizeof(p), sub);

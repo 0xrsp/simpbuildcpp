@@ -10,6 +10,9 @@ namespace sb {
 struct Store {
     char dir[PATH_CAP];         // absolute, no trailing separator
     u64 max_bytes;
+    u32 modes;
+    int zlevel;
+    bool may_link;
     u32 clone_cluster;          // ReFS cluster size in bytes for block cloning, or 0 when off / unsupported
 };
 // dir null / "" -> env SIMPBUILD_DIR, else %LOCALAPPDATA%\simpbuild. Creates it (and m\, r\, tc\, log\).
@@ -76,6 +79,8 @@ bool store_stats(Store* s, Stats* st);
 // Deletes the least recently used results (by .obj last-write time; .obj + .out together) until everything under r\
 // and m\ is <= target_bytes; also deletes manifests not written for 30 days. Returns bytes freed.
 u64 store_trim(Store* s, u64 target_bytes);
+u64 store_freeze(Store* s, u64 idle_ms, u32* count);
+void store_before_compile(Store* s, const char* obj);
 // About every 200th call (random) checks the size and runs store_trim(s, max_bytes * 9 / 10) when over max_bytes.
 // A named mutex (Local\simpbuild-trim) keeps two trims from running at once (the second just skips).
 void store_maybe_trim(Store* s);

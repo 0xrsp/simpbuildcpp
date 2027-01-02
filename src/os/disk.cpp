@@ -523,6 +523,15 @@ void* disk_open_log(const char* path, DiskLogMode mode, u32* code) {
     return h;
 }
 
+bool disk_link_over(const char*, const char*, bool, u32* code) {
+    if (code) *code = DISK_FAILED;
+    return false;
+}
+bool disk_links(const char*, u64*) { return false; }
+bool disk_make_read_only(const char*) { return false; }
+bool disk_read_only(void*) { return false; }
+void disk_delete_read_only(const char*) {}
+
 #else   // Linux, macOS
 
 static_assert(DISK_TOO_LONG == ENAMETOOLONG && DISK_TOO_LARGE == EFBIG && DISK_NO_MEMORY == ENOMEM &&
@@ -565,7 +574,7 @@ DiskListResult disk_list(const char* dir, u32 flags, DiskListFn fn, void* user) 
         }
         const char* n = de->d_name;
         if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
-        DiskEntry e = {n, de->d_type == DT_DIR, de->d_type == DT_LNK, 0, 0};
+        DiskEntry e = {n, de->d_type == DT_DIR, de->d_type == DT_LNK, 0, 0, 0, 0};
         struct stat st;
         if ((flags & DL_TIMES) || (de->d_type == DT_UNKNOWN && !(flags & DL_NAMES))) {
             if (fstatat(dirfd(d), n, &st, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -577,6 +586,8 @@ DiskListResult disk_list(const char* dir, u32 flags, DiskListFn fn, void* user) 
             e.is_link = S_ISLNK(st.st_mode);
             e.mtime = os_filetime(posix_mtime(st));
             e.size = (u64)st.st_size;
+            e.links = (u64)st.st_nlink;
+            e.changed = os_filetime(posix_ctime(st));
         }
         if (e.is_link && !(flags & DL_NAMES)) e.is_dir = fstatat(dirfd(d), n, &st, 0) == 0 && S_ISDIR(st.st_mode);
         if (!fn(user, &e)) {
@@ -724,6 +735,48 @@ bool disk_move_temp(void* h, const char* tmp8, const char* to, u32* code) {
         return false;
     }
     return true;
+}
+
+bool disk_link_over(const char* from, const char* to, bool symbolic, u32* code) {
+    char tmp[PATH_CAP];
+    bool made_dir = false;
+    for (u32 attempt = 0; attempt < 6; attempt++) {
+        if (!temp_name(tmp, to, attempt)) {
+            if (code) *code = DISK_TOO_LONG;
+            return false;
+        }
+        if ((symbolic ? symlink(from, tmp) : link(from, tmp)) == 0) {
+            const bool ok = rename(tmp, to) == 0;
+            if (!ok && code) *code = (u32)errno;
+            unlink(tmp);
+            return ok;
+        }
+        const int e = errno;
+        if (code) *code = (u32)e;
+        if (e == ENOENT && !made_dir) {
+            made_dir = true;
+            char dir[PATH_CAP];
+            path_dir_of(dir, sizeof(dir), to);
+            if (dir[0] && dir_create_all(dir)) continue;
+        }
+        if (e != EEXIST) return false;
+    }
+    return false;
+}
+
+bool disk_links(const char* path, u64* links) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    *links = (u64)st.st_nlink;
+    return true;
+}
+
+bool disk_make_read_only(const char* path) { return chmod(path, 0444) == 0; }
+bool disk_read_only(void* h) { return fchmod(fd_of(h), 0444) == 0; }
+
+void disk_delete_read_only(const char* path) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) unlink(path);
 }
 
 #ifdef __APPLE__

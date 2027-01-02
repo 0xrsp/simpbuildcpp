@@ -5,7 +5,7 @@
 // block-cloned (disk_clone) and SHA-256 verified from the cloned handle; otherwise (or cross-volume) copied with
 // our own read / hash / write loop. Every share mode is used on the cached file (a concurrent rename-over or trim
 // works) and a fresh mtime is set on the destination (Ninja sees it as new).
-#include "cache/store_impl.h"
+#include "cache/blob.h"
 #include "zc/fileio.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +30,7 @@ static bool result_paths(const Store* s, const Digest& r, char* obj, char* out) 
     return obj[0] && out[0];
 }
 
-static bool hash_handle(void* h, u64 size_hint, Digest* digest, u64* size, u32* code) {
+bool hash_handle(void* h, u64 size_hint, Digest* digest, u64* size, u32* code) {
     if (!disk_rewind(h)) {
         *code = disk_error();
         return false;
@@ -82,7 +82,7 @@ static bool hash_handle(void* h, u64 size_hint, Digest* digest, u64* size, u32* 
 
 // Copies (or block-clones) `src` into a new temp file next to target8, hashing it. The temp file's handle is returned
 // open in *keep_open so the caller can rename without re-opening.
-static bool copy_to_temp(void* src, u64 size_hint, u32 clone_cluster, const char* target8, char* tmp8,
+bool copy_to_temp(void* src, u64 size_hint, u32 clone_cluster, const char* target8, char* tmp8,
                          void** keep_open, Digest* digest, u64* size, u32* code) {
     *keep_open = DISK_NONE;
     void* t = disk_create_temp(target8, tmp8, code);
@@ -158,6 +158,27 @@ static bool copy_to_temp(void* src, u64 size_hint, u32 clone_cluster, const char
     return true;
 }
 
+static bool put_modes(Store* s, const Digest& result, const char* obj_path, const char* out8, const void* text,
+                      u32 text_len, char* err, u32 cap) {
+    Digest d;
+    u64 size = 0;
+    u32 code = 0;
+    if (!blob_put(s, result, obj_path, &d, &size, &code)) {
+        set_err(err, cap, obj_path, code);
+        return false;
+    }
+    char head[128], hex[65];
+    digest_hex(d, hex);
+    const int hn = snprintf(head, sizeof(head), "%s%llu %s\n", OUT_MAGIC, (unsigned long long)size, hex);
+    Vec<char> body = {};
+    bool ok = vec_append(&body, head, (u32)hn);
+    if (ok && (s->modes & SM_ZTEXT) && text_len) ok = text_pack((const char*)text, text_len, s->zlevel, &body);
+    else if (ok && text_len) ok = vec_append(&body, (const char*)text, text_len);
+    if (ok) ok = disk_write_atomic(out8, body.data, body.count, err, cap);
+    vec_free(&body);
+    return ok;
+}
+
 bool store_result_put(Store* s, const Digest& result, const char* obj_path, const void* text, u32 text_len, char* err,
                       u32 cap) {
     if (err && cap) err[0] = 0;
@@ -167,6 +188,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
         set_err(err, cap, s->dir, DISK_TOO_LONG);
         return false;
     }
+    if (s->modes) return put_modes(s, result, obj_path, out8, text, text_len, err, cap);
     void* src = disk_open_shared(obj_path, DISK_READ, &code);
     if (src == DISK_NONE) {
         set_err(err, cap, obj_path, code);
@@ -211,7 +233,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
 }
 
 // "simpbuild-result 1 <size> <64 hex>\n" -> size, digest, offset of the text.
-static bool parse_out_header(const char* data, u32 len, u64* size, Digest* d, u32* text_off) {
+bool parse_out_header(const char* data, u32 len, u64* size, Digest* d, u32* text_off) {
     const u32 m = sizeof(OUT_MAGIC) - 1;
     if (len < m || memcmp(data, OUT_MAGIC, m) != 0) return false;
     u32 i = m;
@@ -232,11 +254,46 @@ static bool parse_out_header(const char* data, u32 len, u64* size, Digest* d, u3
     return true;
 }
 
+static bool get_modes(Store* s, const Digest& result, const char* dest, const char* out8, Vec<char>* text, char* err,
+                      u32 cap) {
+    u32 len = 0, off = 0, code = 0;
+    u64 size = 0;
+    Digest want;
+    char* out = disk_read_all(out8, OUT_MAX_BYTES, &len);
+    bool ok = out && parse_out_header(out, len, &size, &want, &off) && size <= OBJ_MAX_BYTES;
+    if (ok && text_is_packed(out + off, len - off)) {
+        u32 n = 0;
+        char* plain = text_unpack(out + off, len - off, OUT_MAX_BYTES, &n);
+        free(out);
+        out = plain;
+        off = 0;
+        len = n;
+        ok = plain != nullptr;
+    }
+    text->count = 0;
+    ok = ok && vec_append(text, out + off, len - off);
+    free(out);
+    if (!ok) return false;
+    if (!blob_get(s, result, want, size, dest, &code)) {
+        text->count = 0;
+        if (text->data) text->data[0] = 0;
+        if (code) set_err(err, cap, dest, code);
+        return false;
+    }
+    void* h = disk_open_shared(out8, DISK_READ | DISK_TOUCH, &code);
+    if (h != DISK_NONE) {
+        disk_touch(h, now_filetime());
+        disk_close(h);
+    }
+    return true;
+}
+
 bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<char>* text, char* err, u32 cap) {
     if (err && cap) err[0] = 0;
     char obj8[PATH_CAP], out8[PATH_CAP], tmp8[PATH_CAP];
     u32 code = 0;
     if (!result_paths(s, result, obj8, out8)) return false;
+    if (s->modes) return get_modes(s, result, dest_obj, out8, text, err, cap);
     bool can_touch = true;
     void* src = disk_open_shared(obj8, DISK_READ | DISK_TOUCH, &code);
     if (src == DISK_NONE && disk_denied(code)) {    // read-only cache: no LRU touch

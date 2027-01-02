@@ -1,5 +1,5 @@
 // Manifests: m\<hh>\<key1 hex>, text (format in store.h). Bounded parsing; anything off is a miss.
-#include "cache/store_impl.h"
+#include "cache/blob.h"
 #include "zc/str.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +113,11 @@ bool store_manifest_load(Store* s, const Digest& key1, Manifest* m) {
     if (!manifest_path(s, key1, path)) return false;
     u32 size = 0;
     char* data = disk_read_all(path, MANIFEST_MAX_BYTES, &size);
+    if (data && text_is_packed(data, size)) {
+        char* plain = text_unpack(data, size, MANIFEST_MAX_BYTES, &size);
+        free(data);
+        data = plain;
+    }
     if (!data) return false;
     bool ok = parse_manifest(data, size, m);
     free(data);
@@ -170,7 +175,12 @@ bool store_manifest_add(Store* s, const Digest& key1, const ManifestEntry& e) {
         kept++;
     }
     manifest_free(&old);
-    if (ok) ok = disk_write_atomic(path, text.data, text.count, nullptr, 0);
+    Vec<char> packed = {};
+    if (ok && (s->modes & SM_ZTEXT) && text_pack(text.data, text.count, s->zlevel, &packed))
+        ok = disk_write_atomic(path, packed.data, packed.count, nullptr, 0);
+    else if (ok)
+        ok = disk_write_atomic(path, text.data, text.count, nullptr, 0);
+    vec_free(&packed);
     vec_free(&text);
     return ok;
 }

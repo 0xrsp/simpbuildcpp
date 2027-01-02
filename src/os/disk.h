@@ -47,6 +47,7 @@ struct DiskEntry {
     bool is_dir;                // a folder, or a link to one
     bool is_link;
     u64 mtime, size;            // DL_TIMES only; of the link itself
+    u64 links, changed;
 };
 enum DiskListFlags : u32 { DL_TIMES = 1, DL_BAD_NAMES = 2, DL_NAMES = 4 };      // DL_NAMES: only `name` is needed
 enum DiskListResult : u8 { DL_OK, DL_STOPPED, DL_MISSING, DL_ERROR };
@@ -103,6 +104,17 @@ bool disk_write_atomic(const char* target, const void* data, u32 len, char* err,
 // `path`, 0 when it has none (ReFS; Btrfs, XFS, bcachefs).
 u32 disk_clone_unit(const char* path);
 bool disk_clone(void* from, u64 size, u32 unit, void* to);      // false: copy it instead (`to` may have garbage in it)
+
+#ifdef __linux__
+constexpr bool DISK_CAN_LINK = true;
+#else
+constexpr bool DISK_CAN_LINK = false;
+#endif
+bool disk_link_over(const char* from, const char* to, bool symbolic, u32* code);
+bool disk_links(const char* path, u64* links);
+bool disk_make_read_only(const char* path);
+bool disk_read_only(void* h);
+void disk_delete_read_only(const char* path);
 
 // ---- logs ----------------------------------------------------------------------------------------------------------
 // Open for appending (created when missing), shared with other appenders: every write goes to the end in one piece.

@@ -136,6 +136,14 @@ int cmd_trim(int argc, char** argv) {
         err_printf("simpbuild: trim: bad size '%s' (examples: 20G, 512M, 64K)\n", size);
         return 2;
     }
+    char idle[32];
+    u32 packed = 0;
+    const u64 saved = store_freeze(&s, cmd_env("SIMPBUILD_IDLE_MS", idle, sizeof(idle)) ? (u64)atoll(idle) : 3600000, &packed);
+    if (packed) {
+        char sv[64];
+        format_size(saved, sv, sizeof(sv));
+        out_printf("compressed %u idle objects: saved %s\n", packed, sv);
+    }
     u64 freed = store_trim(&s, target);
     char a[64], b[64];
     format_size(freed, a, sizeof(a));

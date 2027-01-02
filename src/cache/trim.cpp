@@ -1,5 +1,5 @@
 // Trim: least recently used results first (by .obj last-write time), old manifests, orphan temp files.
-#include "cache/store_impl.h"
+#include "cache/blob.h"
 #include "os/os.h"
 #include "zc/rand.h"
 #include <stdio.h>
@@ -163,7 +163,16 @@ static u64 trim_impl(Store* s, u64 target, u64 only_over) {
     return t.freed;
 }
 
-u64 store_trim(Store* s, u64 target_bytes) { return trim_impl(s, target_bytes, 0); }
+u64 store_trim(Store* s, u64 target_bytes) {
+    return s->modes & SM_BLOBS ? blob_trim(s, target_bytes, 0) : trim_impl(s, target_bytes, 0);
+}
+
+u64 store_freeze(Store* s, u64 idle_ms, u32* count) { return blob_freeze(s, idle_ms, 0, count); }
+
+void store_before_compile(Store* s, const char* obj) {
+    u64 links = 0;
+    if ((s->modes & (SM_LINK | SM_SYMLINK)) && disk_links(obj, &links)) disk_delete(obj);
+}
 
 void store_maybe_trim(Store* s) {
     if (g_trim_one_in > 1 && rand_u64() % g_trim_one_in != 0) return;
@@ -179,7 +188,12 @@ void store_maybe_trim(Store* s) {
     snprintf(name, sizeof(name), "simpbuild-trim-%.16s", hex);
     void* lock = named_lock(name, 0);
     if (!lock) return;
-    trim_impl(s, s->max_bytes / 10 * 9, s->max_bytes);
+    if (s->modes & SM_BLOBS) {
+        blob_freeze(s, 3600 * 1000, 250, nullptr);
+        blob_trim(s, s->max_bytes / 10 * 9, s->max_bytes);
+    } else {
+        trim_impl(s, s->max_bytes / 10 * 9, s->max_bytes);
+    }
     named_unlock(lock);
 }
 

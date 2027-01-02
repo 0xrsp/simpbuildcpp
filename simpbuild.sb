@@ -29,9 +29,16 @@ flags sb_exe_flags
 require libzcomms third_party/libzcomms
 
 # Core: everything but the exe's entry points, one directory per area (no PCH yet, as in the CMake build).
+lib zstd
+    src third_party/zstd/zstd.c
+    public sysinclude third_party/zstd
+    defines ZSTD_DISABLE_ASM
+    when !windows cflags -O2 -w
+    when windows cflags /O2 /w
+
 lib sb_core
     src src/sb/*.cpp src/cc/*.cpp src/cache/*.cpp src/os/*.cpp src/build/*.cpp
-    public use sb_flags zc_core zc_text zc_fs zc_os
+    public use zstd sb_flags zc_core zc_text zc_fs zc_os
     use sb_warnings
 
 exe simpbuild

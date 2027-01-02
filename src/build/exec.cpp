@@ -1216,7 +1216,10 @@ bool start_edge(Exec* x, u32 e) {
     Graph* g = x->g;
     const Edge* ed = &g->edges.data[e];
     char err[PATH_CAP + 128] = "";
-    for (u32 i = 0; i < ed->outs.count; i++) ensure_dir_of(x, g->nodes.data[ed->outs.data[i]].path);
+    for (u32 i = 0; i < ed->outs.count; i++) {
+        ensure_dir_of(x, g->nodes.data[ed->outs.data[i]].path);
+        disk_delete_read_only(g->nodes.data[ed->outs.data[i]].path);
+    }
     if (ed->depfile) ensure_dir_of(x, ed->depfile);
     if (ed->rspfile &&
         !write_file_if_changed(ed->rspfile, ed->rsp ? ed->rsp : "", ed->rsp ? (u32)strlen(ed->rsp) : 0, err,
