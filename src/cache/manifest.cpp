@@ -176,7 +176,7 @@ bool store_manifest_add(Store* s, const Digest& key1, const ManifestEntry& e) {
     }
     manifest_free(&old);
     Vec<char> packed = {};
-    if (ok && (s->modes & SM_ZTEXT) && text_pack(text.data, text.count, s->zlevel, &packed))
+    if (ok && s->blobs && text_pack(text.data, text.count, &packed))
         ok = disk_write_atomic(path, packed.data, packed.count, nullptr, 0);
     else if (ok)
         ok = disk_write_atomic(path, text.data, text.count, nullptr, 0);

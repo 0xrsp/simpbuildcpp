@@ -10,19 +10,12 @@
 namespace sb {
 
 namespace {
+constexpr int ZSTD_LEVEL = 3;
 constexpr u32 ZSTD_FRAME = 0xFD2FB528u;
 constexpr u64 BLOB_MAX = 1024ull * 1024 * 1024;
+constexpr u32 OUT_MAX = 64 * 1024 * 1024;
 constexpr u64 TMP_AGE = 3600ull * 1000 * FT_PER_MS;
 constexpr u64 MANIFEST_AGE = 30ull * 24 * 3600 * 1000 * FT_PER_MS;
-
-struct ModeName {
-    const char* name;
-    u32 bits;
-};
-constexpr ModeName MODE_NAMES[] = {
-    {"dedupe", SM_BLOBS | SM_DEDUPE}, {"link", SM_BLOBS | SM_LINK}, {"symlink", SM_BLOBS | SM_SYMLINK},
-    {"zall", SM_BLOBS | SM_ZALL},     {"zidle", SM_BLOBS | SM_ZIDLE}, {"ztext", SM_ZTEXT},
-};
 
 struct RefItem {
     Digest result, blob;
@@ -41,24 +34,10 @@ struct BlobWalk {
 };
 }   // namespace
 
-u32 store_modes_parse(const char* s) {
-    u32 bits = 0;
-    while (s && *s) {
-        const size_t n = strcspn(s, "+,");
-        for (const ModeName& m : MODE_NAMES)
-            if (strlen(m.name) == n && memcmp(s, m.name, n) == 0) bits |= m.bits;
-        s += n;
-        if (*s) s++;
-    }
-    if (!DISK_CAN_LINK) bits &= ~(u32)(SM_LINK | SM_SYMLINK | SM_ZIDLE);
-    if (!(bits & SM_LINK)) bits &= ~(u32)SM_ZIDLE;
-    return bits;
-}
-
-bool text_pack(const char* data, u32 len, int level, Vec<char>* out) {
+bool text_pack(const char* data, u32 len, Vec<char>* out) {
     const size_t bound = ZSTD_compressBound(len);
     if (bound > 0x7FFFFFFF || !vec_reserve(out, out->count + (u32)bound)) return false;
-    const size_t n = ZSTD_compress(out->data + out->count, bound, data, len, level);
+    const size_t n = ZSTD_compress(out->data + out->count, bound, data, len, ZSTD_LEVEL);
     if (ZSTD_isError(n)) return false;
     out->count += (u32)n;
     return true;
@@ -108,27 +87,24 @@ static bool write_temp(const char* target, const void* data, u64 len, u64 mtime,
     return ok;
 }
 
-static bool pack_blob(Store* s, const char* raw, const char* packed) {
+static bool pack_blob(const char* raw, const char* packed) {
     u32 len = 0, code = 0;
     u64 mtime = 0;
     bool dir = false;
     if (!disk_stat(raw, &mtime, nullptr, &dir)) return false;
     char* data = disk_read_all(raw, BLOB_MAX, &len);
     Vec<char> z = {};
-    const bool ok = data && text_pack(data, len, s->zlevel, &z) && write_temp(packed, z.data, z.count, mtime, false, &code);
+    const bool ok = data && text_pack(data, len, &z) && write_temp(packed, z.data, z.count, mtime, false, &code);
     free(data);
     vec_free(&z);
     return ok;
 }
 
-static bool give(Store* s, const char* raw, const char* dest, u32* code) {
-    if ((s->modes & SM_LINK) && s->may_link) return disk_link_over(raw, dest, false, code);
-    return disk_link_over(raw, dest, true, code);
+static bool share(const char* raw, const char* dest, u32* code) {
+    return disk_make_read_only(raw) && disk_link_over(raw, dest, code);
 }
 
-static bool may_share(const Store* s) { return s->may_link && (s->modes & (SM_LINK | SM_SYMLINK)); }
-
-bool blob_put(Store* s, const Digest& result, const char* obj, Digest* digest, u64* size, u32* code) {
+bool blob_put(Store* s, const char* obj, Digest* digest, u64* size, u32* code) {
     void* h = disk_open_shared(obj, DISK_READ, code);
     if (h == DISK_NONE) return false;
     u64 hint = 0;
@@ -137,12 +113,10 @@ bool blob_put(Store* s, const Digest& result, const char* obj, Digest* digest, u
     disk_close(h);
     if (!ok) return false;
     char raw[PATH_CAP], packed[PATH_CAP];
-    const Digest& name = (s->modes & SM_DEDUPE) ? *digest : result;
-    if (!blob_path(s, name, ".obj", raw) || !blob_path(s, name, ".zst", packed)) {
+    if (!blob_path(s, *digest, ".obj", raw) || !blob_path(s, *digest, ".zst", packed)) {
         *code = DISK_TOO_LONG;
         return false;
     }
-    if (s->modes & SM_ZALL) return disk_kind(packed) == DK_FILE || pack_blob(s, obj, packed);
 
     void* have = disk_open_shared(raw, DISK_READ, code);
     bool same = false;
@@ -153,26 +127,24 @@ bool blob_put(Store* s, const Digest& result, const char* obj, Digest* digest, u
         disk_close(have);
     }
     if (same) {
-        if (may_share(s)) give(s, raw, obj, code);
+        if (s->may_link) share(raw, obj, code);
         return true;
     }
-    if (may_share(s) && (s->modes & SM_LINK)) {
-        u32 link_code = 0;
-        if (disk_make_read_only(obj) && disk_link_over(obj, raw, false, &link_code)) {
-            disk_delete(packed);
-            return true;
-        }
+    u32 link_code = 0;
+    if (s->may_link && disk_link_over(obj, raw, &link_code)) {
+        disk_make_read_only(raw);
+        disk_delete(packed);
+        return true;
     }
     u32 len = 0;
     char* data = disk_read_all(obj, BLOB_MAX, &len);
-    ok = data && len == *size && write_temp(raw, data, len, 0, may_share(s), code);
+    ok = data && len == *size && write_temp(raw, data, len, 0, true, code);
     free(data);
-    if (ok && may_share(s)) give(s, raw, obj, code);
+    if (ok) disk_delete(packed);
     return ok;
 }
 
-static bool thaw(Store* s, const char* raw, const char* packed, const Digest& want, u64 want_size, const char* dest,
-                 u32* code) {
+static bool thaw(const char* raw, const char* packed, const Digest& want, u64 want_size, u32* code) {
     u32 zlen = 0, len = 0;
     u64 mtime = 0;
     bool dir = false;
@@ -180,13 +152,9 @@ static bool thaw(Store* s, const char* raw, const char* packed, const Digest& wa
     char* z = disk_read_all(packed, BLOB_MAX, &zlen);
     char* data = z && text_is_packed(z, zlen) ? text_unpack(z, zlen, want_size, &len) : nullptr;
     free(z);
-    bool ok = data && len == want_size && digest_eq(digest_of(data, len), want);
-    if (ok && (s->modes & SM_ZALL)) {
-        ok = write_temp(dest, data, len, 0, false, code);
-    } else if (ok) {
-        ok = write_temp(raw, data, len, mtime, true, code);
-        if (ok) disk_delete(packed);
-    }
+    const bool ok = data && len == want_size && digest_eq(digest_of(data, len), want) &&
+                    write_temp(raw, data, len, mtime, true, code);
+    if (ok) disk_delete(packed);
     free(data);
     return ok;
 }
@@ -207,9 +175,8 @@ static bool adopt_old(Store* s, const Digest& result, const char* raw, const Dig
 
 bool blob_get(Store* s, const Digest& result, const Digest& want, u64 want_size, const char* dest, u32* code) {
     char raw[PATH_CAP], packed[PATH_CAP];
-    const Digest& name = (s->modes & SM_DEDUPE) ? want : result;
     *code = 0;
-    if (!blob_path(s, name, ".obj", raw) || !blob_path(s, name, ".zst", packed)) return false;
+    if (!blob_path(s, want, ".obj", raw) || !blob_path(s, want, ".zst", packed)) return false;
     for (u32 attempt = 0; attempt < 3; attempt++) {
         u32 c = 0;
         void* h = disk_open_shared(raw, DISK_READ, &c);
@@ -219,10 +186,7 @@ bool blob_get(Store* s, const Digest& result, const Digest& want, u64 want_size,
                 return false;
             }
             if (disk_kind(packed) == DK_FILE) {
-                if (thaw(s, raw, packed, want, want_size, dest, code)) {
-                    if (s->modes & SM_ZALL) return true;
-                    continue;
-                }
+                if (thaw(raw, packed, want, want_size, code)) continue;
                 if (disk_kind(packed) != DK_MISSING) return false;
                 continue;
             }
@@ -231,7 +195,7 @@ bool blob_get(Store* s, const Digest& result, const Digest& want, u64 want_size,
         }
         Digest d;
         u64 n = 0;
-        if (may_share(s)) {
+        if (s->may_link) {
             const bool good = hash_handle(h, want_size, &d, &n, code) && n == want_size && digest_eq(d, want);
             disk_close(h);
             if (!good) {
@@ -239,7 +203,7 @@ bool blob_get(Store* s, const Digest& result, const Digest& want, u64 want_size,
                 return false;
             }
             u32 link_code = 0;
-            if (give(s, raw, dest, &link_code)) return true;
+            if (share(raw, dest, &link_code)) return true;
             if (disk_gone(link_code)) continue;
             h = disk_open_shared(raw, DISK_READ, &c);
             if (h == DISK_NONE) continue;
@@ -364,14 +328,12 @@ u64 blob_trim(Store* s, u64 target, u64 only_over) {
             u64 size = 0;
             Digest d;
             u32 off = 0;
-            if ((s->modes & SM_DEDUPE) && blob_path(s, r.result, "", p)) {
-                char hex[65], sub[96];
-                digest_hex(r.result, hex);
-                snprintf(sub, sizeof(sub), "r" SB_SEP "%.2s" SB_SEP "%s.out", hex, hex);
-                store_path(s, p, sizeof(p), sub);
-                const u32 n = file_read_head(p, head, sizeof(head));
-                if (n != ~0u && parse_out_header(head, n, &size, &d, &off)) r.blob = d;
-            }
+            char hex[65], sub[96];
+            digest_hex(r.result, hex);
+            snprintf(sub, sizeof(sub), "r" SB_SEP "%.2s" SB_SEP "%s.out", hex, hex);
+            store_path(s, p, sizeof(p), sub);
+            const u32 n = file_read_head(p, head, sizeof(head));
+            if (n != ~0u && parse_out_header(head, n, &size, &d, &off)) r.blob = d;
             if (BlobItem* b = find_blob(&w, r.blob)) b->refs++;
         }
         for (u32 i = 0; i < w.blobs.count; i++) {
@@ -408,7 +370,7 @@ u64 blob_trim(Store* s, u64 target, u64 only_over) {
 namespace {
 struct Freeze {
     Store* s;
-    u64 now, idle, deadline_ms, saved;
+    u64 now, idle, budget_ms, spent_ms, saved;
     u32 count;
 };
 }   // namespace
@@ -416,11 +378,14 @@ struct Freeze {
 static void freeze_one(void* user, const char*, const char* full, const DiskEntry* e) {
     Freeze* f = (Freeze*)user;
     Digest d;
-    if (f->deadline_ms && now_ms() > f->deadline_ms) return;
+    if (f->budget_ms && f->spent_ms >= f->budget_ms) return;
     if (e->links != 1 || !name_digest(e->name, ".obj", &d)) return;
     if (f->now < e->changed || f->now - e->changed < f->idle) return;
     char packed[PATH_CAP];
-    if (!blob_path(f->s, d, ".zst", packed) || !pack_blob(f->s, full, packed)) return;
+    const u64 t0 = now_ms();
+    const bool ok = blob_path(f->s, d, ".zst", packed) && pack_blob(full, packed);
+    f->spent_ms += now_ms() - t0;
+    if (!ok) return;
     u64 links = 0, t = 0, z = 0;
     bool dir = false;
     if (!disk_links(full, &links) || links != 1) {
@@ -438,19 +403,17 @@ static void convert_result(void* user, const char*, const char* full, const Disk
     if (!name_digest(e->name, ".out", &result)) return;
     u32 len = 0, off = 0, code = 0;
     u64 size = 0;
-    char* out = disk_read_all(full, 64 * 1024 * 1024, &len);
+    char* out = disk_read_all(full, OUT_MAX, &len);
     if (out && parse_out_header(out, len, &size, &content, &off)) {
         char old[PATH_CAP], raw[PATH_CAP], packed[PATH_CAP];
-        const Digest& name = (s->modes & SM_DEDUPE) ? content : result;
         str_copy(old, sizeof(old), full);
         memcpy(old + strlen(old) - 4, ".obj", 4);
-        if (disk_kind(old) == DK_FILE && blob_path(s, name, ".obj", raw) && blob_path(s, name, ".zst", packed)) {
-            const bool have = disk_kind(raw) == DK_FILE || disk_kind(packed) == DK_FILE;
-            if (have || (disk_make_read_only(old) && disk_link_over(old, raw, false, &code))) disk_delete(old);
-        }
-        if ((s->modes & SM_ZTEXT) && len > off && !text_is_packed(out + off, len - off)) {
+        if (disk_kind(old) == DK_FILE && blob_path(s, content, ".obj", raw) && blob_path(s, content, ".zst", packed) &&
+            (disk_kind(raw) == DK_FILE || disk_kind(packed) == DK_FILE || pack_blob(old, packed)))
+            disk_delete(old);
+        if (len > off && !text_is_packed(out + off, len - off)) {
             Vec<char> body = {};
-            if (vec_append(&body, out, off) && text_pack(out + off, len - off, s->zlevel, &body))
+            if (vec_append(&body, out, off) && text_pack(out + off, len - off, &body))
                 write_temp(full, body.data, body.count, e->mtime, false, &code);
             vec_free(&body);
         }
@@ -458,31 +421,38 @@ static void convert_result(void* user, const char*, const char* full, const Disk
     free(out);
 }
 
-static void convert_manifest(void* user, const char*, const char* full, const DiskEntry* e) {
-    Store* s = (Store*)user;
+static void convert_manifest(void*, const char*, const char* full, const DiskEntry* e) {
     Digest d;
-    if (!(s->modes & SM_ZTEXT) || !name_digest(e->name, "", &d)) return;
+    if (!name_digest(e->name, "", &d)) return;
     u32 len = 0, code = 0;
     char* data = disk_read_all(full, 4 * 1024 * 1024, &len);
     Vec<char> z = {};
-    if (data && len && !text_is_packed(data, len) && text_pack(data, len, s->zlevel, &z))
+    if (data && len && !text_is_packed(data, len) && text_pack(data, len, &z))
         write_temp(full, z.data, z.count, e->mtime, false, &code);
     vec_free(&z);
     free(data);
 }
 
+bool blob_has_old(Store* s) {
+    bool found = false;
+    char p[PATH_CAP];
+    store_path(s, p, sizeof(p), "r");
+    walk_two_levels(p, [](void* user, const char*, const char*, const DiskEntry* e) {
+        if (name_ends_with(e->name, ".obj")) *(bool*)user = true;
+    }, &found);
+    return found;
+}
+
 void blob_convert(Store* s) {
-    if (!(s->modes & SM_BLOBS) || !DISK_CAN_LINK) return;
     char p[PATH_CAP];
     store_path(s, p, sizeof(p), "r");
     walk_two_levels(p, convert_result, s);
     store_path(s, p, sizeof(p), "m");
-    walk_two_levels(p, convert_manifest, s);
+    walk_two_levels(p, convert_manifest, nullptr);
 }
 
 u64 blob_freeze(Store* s, u64 idle_ms, u64 budget_ms, u32* count) {
-    if (!(s->modes & SM_ZIDLE)) return 0;
-    Freeze f = {s, now_filetime(), idle_ms * FT_PER_MS, budget_ms ? now_ms() + budget_ms : 0, 0, 0};
+    Freeze f = {s, now_filetime(), idle_ms * FT_PER_MS, budget_ms, 0, 0, 0};
     char p[PATH_CAP];
     store_path(s, p, sizeof(p), "o");
     walk_two_levels(p, freeze_one, &f);

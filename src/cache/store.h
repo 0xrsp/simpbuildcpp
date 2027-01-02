@@ -10,8 +10,7 @@ namespace sb {
 struct Store {
     char dir[PATH_CAP];         // absolute, no trailing separator
     u64 max_bytes;
-    u32 modes;
-    int zlevel;
+    bool blobs;
     bool may_link;
     u32 clone_cluster;          // ReFS cluster size in bytes for block cloning, or 0 when off / unsupported
 };
@@ -69,7 +68,8 @@ void store_log_flush(Store* s, const char* data, u32 len);
 struct Stats {
     u64 count[EV_COUNT];
     u64 ms[EV_COUNT];           // summed durations per event
-    u64 objects, object_bytes;  // r\*.obj
+    u64 objects, object_bytes;
+    u64 linked, linked_bytes;
     u64 total_bytes;            // everything under r\ and m\ (bytes)
     u64 manifests;
     u64 since_unix_ms;          // oldest event counted (0 = none)
@@ -79,8 +79,9 @@ bool store_stats(Store* s, Stats* st);
 // Deletes the least recently used results (by .obj last-write time; .obj + .out together) until everything under r\
 // and m\ is <= target_bytes; also deletes manifests not written for 30 days. Returns bytes freed.
 u64 store_trim(Store* s, u64 target_bytes);
-u64 store_freeze(Store* s, u64 idle_ms, u32* count);
-void store_before_compile(Store* s, const char* obj);
+bool store_has_old(Store* s);
+void store_convert(Store* s);
+u64 store_pack_idle(Store* s, u32* count);
 // About every 200th call (random) checks the size and runs store_trim(s, max_bytes * 9 / 10) when over max_bytes.
 // A named mutex (Local\simpbuild-trim) keeps two trims from running at once (the second just skips).
 void store_maybe_trim(Store* s);

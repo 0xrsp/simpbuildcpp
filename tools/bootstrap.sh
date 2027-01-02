@@ -37,7 +37,8 @@ export CXX OUT ZC flags
 echo "bootstrap: compiling with $CXX"
 printf '%s\n' src/*/*.cpp $ZC/src/core/*.cpp $ZC/src/text/*.cpp $ZC/src/fs/*.cpp $ZC/src/os/*.cpp |
     xargs -P "$jobs" -n 1 sh -c \
-        '"$CXX" $flags -Isrc -I$ZC/include -I"${1%/*}" -c "$1" -o "$OUT/obj/$(echo "$1" | tr / _).o"' sh
+        '"$CXX" $flags -Isrc -Ithird_party/zstd -I$ZC/include -I"${1%/*}" -c "$1" -o "$OUT/obj/$(echo "$1" | tr / _).o"' sh
+"$CXX" -x c -O1 -w -DZSTD_DISABLE_ASM -c third_party/zstd/zstd.c -o $OUT/obj/zstd.o
 "$CXX" $OUT/obj/*.o -o $OUT/simpbuild -lpthread -ldl
 
 # From here on simpbuild.sb says how. (Run from its own copy: a build replaces build/sb-release/simpbuild.)

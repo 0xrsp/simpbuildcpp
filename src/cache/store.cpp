@@ -197,10 +197,8 @@ bool store_open(Store* s, const char* dir, char* err, u32 cap) {
         store_path(s, sp, sizeof(sp), CACHE_SENTINEL_NAME);
         if (sp[0]) s->clone_cluster = disk_clone_unit(sp);
     }
-    char mode[128];
-    if (env_get("SIMPBUILD_STORE", mode, sizeof(mode))) s->modes = store_modes_parse(mode);
-    s->zlevel = 3;
-    if (env_get("SIMPBUILD_ZLEVEL", mode, sizeof(mode)) && atoi(mode) > 0 && atoi(mode) <= 19) s->zlevel = atoi(mode);
+    char links[64];
+    s->blobs = DISK_CAN_LINK && (!env_get("SIMPBUILD_LINKS", links, sizeof(links)) || strcmp(links, "0") != 0);
     s->max_bytes = 20 * GiB;
     char ms[64];
     u64 v = 0;

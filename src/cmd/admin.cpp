@@ -2,6 +2,7 @@
 #include "cmd/cmd.h"
 #include "cmd/cmd_util.h"
 #include "cache/store.h"
+#include "os/disk.h"
 #include "os/os.h"
 #include "zc/str.h"
 #include <stdarg.h>
@@ -69,6 +70,10 @@ int cmd_stats(int argc, char** argv) {
                s.max_bytes ? 100.0 * (double)st.total_bytes / (double)s.max_bytes : 0.0);
     format_size(st.object_bytes, a, sizeof(a));
     out_printf("objects          %llu (%s)\n", (unsigned long long)st.objects, a);
+    if (s.blobs) {
+        format_size(st.linked_bytes, a, sizeof(a));
+        out_printf("in worktrees     %llu (%s, not counted in the size)\n", (unsigned long long)st.linked, a);
+    }
     out_printf("manifests        %llu\n", (unsigned long long)st.manifests);
 
     u64 hits = st.count[EV_HIT], misses = st.count[EV_MISS], nostore = st.count[EV_NOSTORE];
@@ -136,9 +141,10 @@ int cmd_trim(int argc, char** argv) {
         err_printf("simpbuild: trim: bad size '%s' (examples: 20G, 512M, 64K)\n", size);
         return 2;
     }
-    char idle[32];
+    if (store_has_old(&s)) out_printf("converting the objects of an older version, this can take a minute or two\n");
+    store_convert(&s);
     u32 packed = 0;
-    const u64 saved = store_freeze(&s, cmd_env("SIMPBUILD_IDLE_MS", idle, sizeof(idle)) ? (u64)atoll(idle) : 3600000, &packed);
+    const u64 saved = store_pack_idle(&s, &packed);
     if (packed) {
         char sv[64];
         format_size(saved, sv, sizeof(sv));
@@ -160,6 +166,7 @@ int cmd_config(int argc, char** argv) {
     format_size(s.max_bytes, a, sizeof(a));
     out_printf("cache dir        %s\n", s.dir);
     out_printf("max size         %s\n", a);
+    out_printf("hard links       %s\n", s.blobs ? "on" : DISK_CAN_LINK ? "off (SIMPBUILD_LINKS=0)" : "off (Linux only)");
     if (s.clone_cluster > 0) {
         format_size(s.clone_cluster, csz, sizeof(csz));
         out_printf("block clone      " CLONE_FILE_SYSTEM " (%s clusters)\n", csz);

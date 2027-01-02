@@ -22,6 +22,7 @@ static bool open_temp(Store* s, const char* name) {
     test_temp_path8(name, p, sizeof(p));
     bool ok = store_open(s, p, err, sizeof(err));
     if (!ok) check_failed(__FILE__, __LINE__, "store_open: %s", err);
+    s->blobs = false;
     return ok;
 }
 

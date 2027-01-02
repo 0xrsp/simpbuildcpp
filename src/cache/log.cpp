@@ -146,12 +146,15 @@ struct SizeWalk {
 static void size_cb(void* user, const char* sub, const char*, const DiskEntry* e) {
     SizeWalk* w = (SizeWalk*)user;
     const u64 size = e->size;
-    w->st->total_bytes += size;
+    const bool linked = w->results && e->links > 1;
+    if (!linked) w->st->total_bytes += size;
     if (name_ends_with(e->name, ".tmp")) return;
     if (w->results) {
         if (name_ends_with(e->name, ".obj") || name_ends_with(e->name, ".zst")) {
             w->st->objects++;
-            w->st->object_bytes += size;
+            w->st->object_bytes += linked ? 0 : size;
+            w->st->linked += linked;
+            w->st->linked_bytes += linked ? size : 0;
         }
     } else if (sub[0]) {
         w->st->manifests++;

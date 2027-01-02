@@ -110,6 +110,8 @@ acquired. Every build of every worktree / agent on the machine shares the same N
 
 ## 7. Cache layout
 
+(Linux: §15.)
+
 `SIMPBUILD_DIR`, default `%LOCALAPPDATA%\simpbuild`:
 ```
 m\<2 hex>\<key1 hex>            manifest (text, format in src/cache/store.h)
@@ -580,35 +582,42 @@ first thing to do there is `tools/bootstrap.sh --check` and the tests.
   the PCH. They always run uncached, as does everything with `-arch` in `simpbuild cc`: what the cache doesn't know, it
   passes through.
 
-## 15. Less disk space (experiment, `SIMPBUILD_STORE`)
+## 15. The cache on Linux: shared, packed objects
 
-Off unless set; then any of these joined with `+`, Linux only for the links:
+ext4 has no block clones, so every hit used to be another copy: 53 worktrees held 3.9 GB of objects, nearly all of them in the
+cache too. On Linux the cache is laid out differently from §7 (Windows and macOS keep that one; `SIMPBUILD_LINKS=0` brings it back):
 
-| word | what it does |
-|---|---|
-| `dedupe` | an object is stored once per content (`o\<hh>\<sha256>.obj`), however many results have it |
-| `link` | `simpbuild build` hard-links objects between cache and worktree, read-only; `simpbuild cc` still copies |
-| `symlink` | the same with symlinks; `clean` refuses them and a trim leaves them dangling |
-| `zall` | every cached object is compressed (zstd), a hit unpacks it |
-| `zidle` | with `link`: objects that no worktree links to are compressed, and unpacked when one wants them |
-| `ztext` | manifests and `.out` files are compressed |
+```
+o\<2 hex>\<sha256>.obj          object, named by its content, read-only; a worktree's object is a hard link to it
+o\<2 hex>\<sha256>.zst          the same object, packed (zstd), while no worktree links to it
+r\<2 hex>\<result hex>.out      the line of §7, whose sha256 names the object, then the driver's blob, packed
+m\<2 hex>\<key1 hex>            manifest, packed
+```
 
-Six mochibox worktrees (five versions), debug, ext4, cache + objects in MB; "idle" = one worktree left, then a trim:
+- Only `simpbuild build` links: it compares recorded mtimes for "different", so an object older than its source is fine. Ninja
+  wants it newer, so `simpbuild cc` copies. So does everything when cache and worktree are on different file systems.
+- A linked object keeps its mtime for good (another one would relink the other worktrees). The `.out`'s is the LRU time.
+- Objects are 0444, so nothing changes one in place for everybody. clang refuses to write over those: a read-only output is
+  deleted before its command runs. An older simpbuild doesn't do that and fails with "Operation not permitted".
+- `link count == 1` means idle. After an hour (ctime: the last link made or removed) it is packed, by `simpbuild trim` or in the
+  1-in-200 check after a store, at most 250 ms of packing each time. A hit unpacks it again, with its old mtime.
+- The size limit counts what only the cache holds: an object that a worktree links to frees nothing, so a trim leaves it.
+- zstd 1.5.7 is in `third_party/zstd`, its single-file form, unchanged (BSD).
+- A cache of the layout before is used as it is, object by object; `simpbuild trim` converts all of it.
 
-| mode | six worktrees | idle |
+Measured on six mochibox worktrees of five versions, debug, cache + objects in MB ("idle": one worktree left, then a trim):
+
+| | six worktrees | idle |
 |---|---|---|
-| copy (today) | 555 | 250 |
-| dedupe | 534 | 229 |
-| zall | 455 | 150 |
-| dedupe+zall | 447 | 142 |
-| symlink | 203 | 190 |
-| link | 188 | 188 |
-| link+zidle | 188 | 129 |
-| dedupe+link | 167 | 167 |
-| dedupe+link+zidle | 167 | 116 |
-| dedupe+link+zidle+ztext | 143 | 91 |
-| the same, `-gz=zstd` | 108 | 77 |
+| copies (before) | 555 | 250 |
+| objects by content | 534 | 229 |
+| all packed | 455 | 150 |
+| by content, all packed | 447 | 142 |
+| symlinks (a trim leaves them dangling, `clean` refuses them) | 203 | 190 |
+| hard links | 188 | 188 |
+| hard links, idle packed | 188 | 129 |
+| hard links, by content | 167 | 167 |
+| hard links, by content, idle packed | 167 | 116 |
+| the same, manifests and `.out` packed: what is used | 143 | 91 |
 
-A warm new worktree takes 0.41-0.50 s in all of them. `simpbuild trim` converts an existing cache: 8.6 GB -> 2.0 GB in 68 s.
-Recommended: `dedupe+link+zidle+ztext`. Before it can be the default: the Windows and macOS halves, and the old tests that look
-for `r\*.obj`.
+A warm new worktree took 0.41-0.50 s with all of them. A real cache of 8.6 GB became 2.0 GB.

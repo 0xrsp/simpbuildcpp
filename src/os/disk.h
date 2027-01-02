@@ -110,7 +110,7 @@ constexpr bool DISK_CAN_LINK = true;
 #else
 constexpr bool DISK_CAN_LINK = false;
 #endif
-bool disk_link_over(const char* from, const char* to, bool symbolic, u32* code);
+bool disk_link_over(const char* from, const char* to, u32* code);
 bool disk_links(const char* path, u64* links);
 bool disk_make_read_only(const char* path);
 bool disk_read_only(void* h);

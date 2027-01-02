@@ -523,7 +523,7 @@ void* disk_open_log(const char* path, DiskLogMode mode, u32* code) {
     return h;
 }
 
-bool disk_link_over(const char*, const char*, bool, u32* code) {
+bool disk_link_over(const char*, const char*, u32* code) {
     if (code) *code = DISK_FAILED;
     return false;
 }
@@ -737,7 +737,7 @@ bool disk_move_temp(void* h, const char* tmp8, const char* to, u32* code) {
     return true;
 }
 
-bool disk_link_over(const char* from, const char* to, bool symbolic, u32* code) {
+bool disk_link_over(const char* from, const char* to, u32* code) {
     char tmp[PATH_CAP];
     bool made_dir = false;
     for (u32 attempt = 0; attempt < 6; attempt++) {
@@ -745,7 +745,7 @@ bool disk_link_over(const char* from, const char* to, bool symbolic, u32* code) 
             if (code) *code = DISK_TOO_LONG;
             return false;
         }
-        if ((symbolic ? symlink(from, tmp) : link(from, tmp)) == 0) {
+        if (link(from, tmp) == 0) {
             const bool ok = rename(tmp, to) == 0;
             if (!ok && code) *code = (u32)errno;
             unlink(tmp);

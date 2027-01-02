@@ -2,6 +2,7 @@
 // (in-process worker threads sharing Store, toolchain fingerprint, file-identity table, and batched event log).
 // Golden rules: never break a build (any internal failure runs the compiler as given) and never return a wrong object.
 #include "cc/args.h"
+#include "os/disk.h"
 #include "cmd/cmd_util.h"
 #include "zc/fileio.h"
 #include "zc/str.h"
@@ -590,7 +591,7 @@ bool compile(Cc* c, i32* exit_code, char* why, u32 cap) {
     cc_run_cmdline(&c->args, &rs, &cmdline);
     if (!cmdline.data) return fail(c, why, cap, "out of memory");
 
-    store_before_compile(c->store, c->obj_abs);
+    disk_delete_read_only(c->obj_abs);
     Slot slot = {};
     slot_acquire(&slot);
     RunResult rr = {};
@@ -796,7 +797,7 @@ int run_passthrough_cmd(Cc* c, const char* cmdline, const char* why, bool take_s
     if (c->req->caller_depfile_abs && c->req->caller_depfile_abs[0])
         file_delete(c->req->caller_depfile_abs);
     Slot slot = {};
-    if (c->store_ok && c->obj_abs[0]) store_before_compile(c->store, c->obj_abs);
+    if (c->obj_abs[0]) disk_delete_read_only(c->obj_abs);
     if (take_slot) slot_acquire(&slot);
     i32 code = 1;
     char err[512] = "";
@@ -837,7 +838,7 @@ void cc_shared_init(CcShared* s, const char* root_opt, const char* base_cwd) {
     }
     if (!s->disabled) {
         s->store_ok = store_open(&s->store, nullptr, s->store_err, sizeof(s->store_err));
-        s->store.may_link = true;
+        s->store.may_link = s->store.blobs;
     }
     if (root_opt) str_copy(s->default_root_opt, sizeof(s->default_root_opt), root_opt);
     if (s->remap_enabled) {

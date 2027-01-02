@@ -51,7 +51,15 @@ tools/bootstrap.sh
 build/sb-release/simpbuild build -c release simpbuild-tests && build/sb-release/simpbuild-tests
 ```
 
-Copy `build/sb-release/simpbuild` to a directory on `PATH`. The rest of this page is written for Windows: on Linux the
+Install it (this also works while builds run):
+
+```
+install -m 755 build/sb-release/simpbuild ~/.local/bin/simpbuild.new && mv ~/.local/bin/simpbuild.new ~/.local/bin/simpbuild
+```
+
+Worktrees share their objects with the cache as read-only hard links, and objects that none of them uses are compressed
+([docs/DESIGN.md §15](docs/DESIGN.md)). Coming from a version without that, run `simpbuild trim` once to convert the cache, and
+don't go back to the older one: it can't rebuild a linked object. `SIMPBUILD_LINKS=0` turns the links off instead. The rest of this page is written for Windows: on Linux the
 default target is the machine itself, `clang` / `clang++` compiles are cached (`gcc` and `clang-cl` run uncached), and
 nothing has to be told where the sources are when linking. All differences: [docs/DESIGN.md §13](docs/DESIGN.md).
 
@@ -159,6 +167,7 @@ exe app windows
 | `SIMPBUILD_ROOT` | auto (`.git`) | Worktree root when `--root=` is omitted |
 | `SIMPBUILD_REMAP` | `1` | Set to `0` to disable root remapping (no cross-worktree sharing) |
 | `SIMPBUILD_CLONE` | `1` | Set to `0` to disable Copy-on-Write block cloning (ReFS; Linux: btrfs, XFS) |
+| `SIMPBUILD_LINKS` | `1` | Linux: set to `0` to copy objects instead of hard-linking them between cache and worktrees |
 | `SIMPBUILD_DISABLE` | `0` | Set to `1` to bypass cache, job slots and logging |
 
 ## What is cached

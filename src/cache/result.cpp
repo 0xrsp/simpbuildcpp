@@ -158,12 +158,11 @@ bool copy_to_temp(void* src, u64 size_hint, u32 clone_cluster, const char* targe
     return true;
 }
 
-static bool put_modes(Store* s, const Digest& result, const char* obj_path, const char* out8, const void* text,
-                      u32 text_len, char* err, u32 cap) {
+static bool put_blob(Store* s, const char* obj_path, const char* out8, const void* text, u32 text_len, char* err, u32 cap) {
     Digest d;
     u64 size = 0;
     u32 code = 0;
-    if (!blob_put(s, result, obj_path, &d, &size, &code)) {
+    if (!blob_put(s, obj_path, &d, &size, &code)) {
         set_err(err, cap, obj_path, code);
         return false;
     }
@@ -172,8 +171,7 @@ static bool put_modes(Store* s, const Digest& result, const char* obj_path, cons
     const int hn = snprintf(head, sizeof(head), "%s%llu %s\n", OUT_MAGIC, (unsigned long long)size, hex);
     Vec<char> body = {};
     bool ok = vec_append(&body, head, (u32)hn);
-    if (ok && (s->modes & SM_ZTEXT) && text_len) ok = text_pack((const char*)text, text_len, s->zlevel, &body);
-    else if (ok && text_len) ok = vec_append(&body, (const char*)text, text_len);
+    if (ok && text_len) ok = text_pack((const char*)text, text_len, &body);
     if (ok) ok = disk_write_atomic(out8, body.data, body.count, err, cap);
     vec_free(&body);
     return ok;
@@ -188,7 +186,7 @@ bool store_result_put(Store* s, const Digest& result, const char* obj_path, cons
         set_err(err, cap, s->dir, DISK_TOO_LONG);
         return false;
     }
-    if (s->modes) return put_modes(s, result, obj_path, out8, text, text_len, err, cap);
+    if (s->blobs) return put_blob(s, obj_path, out8, text, text_len, err, cap);
     void* src = disk_open_shared(obj_path, DISK_READ, &code);
     if (src == DISK_NONE) {
         set_err(err, cap, obj_path, code);
@@ -254,7 +252,7 @@ bool parse_out_header(const char* data, u32 len, u64* size, Digest* d, u32* text
     return true;
 }
 
-static bool get_modes(Store* s, const Digest& result, const char* dest, const char* out8, Vec<char>* text, char* err,
+static bool get_blob(Store* s, const Digest& result, const char* dest, const char* out8, Vec<char>* text, char* err,
                       u32 cap) {
     u32 len = 0, off = 0, code = 0;
     u64 size = 0;
@@ -293,7 +291,7 @@ bool store_result_get(Store* s, const Digest& result, const char* dest_obj, Vec<
     char obj8[PATH_CAP], out8[PATH_CAP], tmp8[PATH_CAP];
     u32 code = 0;
     if (!result_paths(s, result, obj8, out8)) return false;
-    if (s->modes) return get_modes(s, result, dest_obj, out8, text, err, cap);
+    if (s->blobs) return get_blob(s, result, dest_obj, out8, text, err, cap);
     bool can_touch = true;
     void* src = disk_open_shared(obj8, DISK_READ | DISK_TOUCH, &code);
     if (src == DISK_NONE && disk_denied(code)) {    // read-only cache: no LRU touch
